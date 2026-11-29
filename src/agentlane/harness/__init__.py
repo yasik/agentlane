@@ -23,7 +23,6 @@ from ._events import (
     RunToolEndEvent,
     RunToolStartEvent,
 )
-from ._handoff import DelegationKind
 from ._hooks import RunnerHooks
 from ._json_file_state_store import JsonFileStateStore
 from ._lifecycle import AgentDescriptor, DefaultAgentTool, DefaultHandoff
@@ -40,13 +39,6 @@ from ._run import (
 )
 from ._runner import Runner
 from ._snapshot import AgentSnapshot
-from ._spawn_model import (
-    SpawnModelConfig,
-    SpawnModelContext,
-    SpawnModelProvider,
-    SpawnModelRejected,
-    SpawnModelSelection,
-)
 from ._state_store import StateStore
 from ._stream import RunStream
 from ._task import Task
@@ -75,7 +67,6 @@ __all__ = [
     "AgentSnapshot",
     "DefaultAgentTool",
     "DefaultHandoff",
-    "DelegationKind",
     "HarnessEventType",
     "INHERIT_TOOLS",
     "InheritTools",
@@ -110,11 +101,6 @@ __all__ = [
     "RestrictTools",
     "RestrictToolsBuilder",
     "ShimState",
-    "SpawnModelConfig",
-    "SpawnModelContext",
-    "SpawnModelProvider",
-    "SpawnModelRejected",
-    "SpawnModelSelection",
     "StateStore",
     "RunStream",
     "RunToolApprovalEvent",

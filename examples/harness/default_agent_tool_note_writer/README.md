@@ -3,7 +3,7 @@
 This example shows the default spawned-helper path in a portfolio operations
 scenario.
 
-The model sees one normal tool named `agent` with this schema:
+The model sees one normal tool named `agent` with these required arguments:
 
 1. `name`
 2. `task`

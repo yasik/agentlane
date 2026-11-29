@@ -22,7 +22,7 @@ from ._run import RunResult
 
 
 class DelegationKind(LowercaseStrEnum):
-    """Delegation behavior used by child policies and runtime addresses."""
+    """Child agent families used in delegated runtime addresses."""
 
     HANDOFF = "handoff"
     """Used in child addresses when delegation transfers control of the conversation."""
@@ -56,6 +56,19 @@ class DefaultAgentToolInput(BaseModel):
         description=(
             "Complete delegated task instruction, including necessary context "
             "and expected output."
+        ),
+    )
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Exact model name for the helper. Omit to use the configured default.",
+    )
+    reasoning_effort: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Reasoning effort supported by the requested model, such as low, medium, "
+            "or high. Omit to use the configured default."
         ),
     )
 

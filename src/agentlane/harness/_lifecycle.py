@@ -21,7 +21,7 @@ import asyncio
 import re
 from asyncio import Future, get_running_loop
 from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
@@ -55,7 +55,6 @@ from ._handoff import (
     normalize_delegation_tool_name,
 )
 from ._hooks import RunnerHooks, coerce_runner_hooks
-from ._model_args import snapshot_model_args
 from ._run import (
     RunHistoryItem,
     RunInput,
@@ -175,9 +174,6 @@ class AgentDescriptor:
 
     def __post_init__(self) -> None:
         """Normalize descriptor invariants at construction time."""
-        if self.model_args is not None:
-            self.model_args = snapshot_model_args(self.model_args)
-
         if self.name.strip() == "":
             self.name = _generated_agent_name()
 
@@ -231,7 +227,7 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
     """Declarative tool schema for one generic spawned helper agent.
 
     The model sees one normal tool, typically named ``agent``. Its arguments
-    define the delegated helper's name and task instruction. The runner
+    define the helper's name, task, and optional model and effort. The runner
     parses those arguments into ``DefaultAgentToolInput`` and sends the task
     instruction to the spawned child agent.
     """
@@ -243,6 +239,7 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
         description: str = DEFAULT_AGENT_TOOL_DESCRIPTION,
         instructions: str | None = None,
         model: Model[ModelResponse] | None = None,
+        model_factory: Callable[[str], Model[ModelResponse]] | None = None,
         model_args: dict[str, Any] | None = None,
         output_schema: type[BaseModel] | OutputSchema[Any] | None = None,
         tools: ToolConfig = INHERIT_TOOLS,
@@ -254,6 +251,7 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
         )
         self.instructions = instructions
         self.model = model
+        self.model_factory = model_factory
         self.model_args = model_args
         self.output_schema = output_schema
         self.tools = tools

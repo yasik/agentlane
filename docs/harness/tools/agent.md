@@ -6,13 +6,47 @@ Constructor parameters configure spawned helpers and are not visible to the
 model:
 
 1. `model: Model[ModelResponse] | None = None`
-2. `model_args: dict[str, Any] | None = None`
-3. `output_schema: type[BaseModel] | OutputSchema[Any] | None = None`
+2. `model_factory: Callable[[str], Model[ModelResponse]] | None = None`
+3. `model_args: dict[str, Any] | None = None`
+4. `output_schema: type[BaseModel] | OutputSchema[Any] | None = None`
 
 Model-facing call parameters (the arguments the model sets per call):
 
 1. `name: str`
 2. `task: str`
+3. `model: str | None = None`
+4. `reasoning_effort: str | None = None`
+
+## Model and effort
+
+A prompt can request a specific helper model and effort. The parent supplies
+those values in the `agent` call:
+
+```json
+{
+  "name": "Helper",
+  "task": "Solve the problem and return the result.",
+  "model": "provider/model-name",
+  "reasoning_effort": "medium"
+}
+```
+
+Configure `model_factory` to construct a client from the exact model name. The
+function is synchronous and returns `Model[ModelResponse]`. It owns connection
+settings such as credentials and endpoint. Supplying a model name without a
+factory raises `ModelBehaviorError` before the child runs.
+
+When `model` is omitted or null, the helper uses the tool's configured client,
+or the parent's client if no tool client is set. Child arguments come from
+`model_args`, or from the parent when `model_args` is unset. An explicit
+`reasoning_effort` replaces that argument in a copy of the child settings;
+omitting it preserves the defaults. Supported effort values depend on the
+model and provider. Both fields accept nonempty strings or null.
+
+The runner binds the configured child to its exact agent ID. Later messages to
+that live child reuse its configuration. Child shims can still adjust request
+arguments. See the runnable
+[model settings example](../../../examples/harness/agent_model_settings/README.md).
 
 ## Permissions
 

@@ -6,7 +6,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import ModelStreamEvent, Tools
-from agentlane.runtime import BaseAgent, CancellationToken, Engine, RuntimeEngine
+from agentlane.runtime import CancellationToken, RuntimeEngine
 
 from ._lifecycle import AgentDescriptor, LifecycleRunner
 from ._run import RunInput, RunResult, RunState
@@ -48,39 +48,21 @@ class AgentDelivery:
         run_input: RunInput,
         parent_tools: Tools | None,
     ) -> DeliveryOutcome:
-        """Bind one child configuration until runtime messaging dispatches it."""
+        """Bind the child's configuration to its exact id, then deliver input."""
         self._check_cancelled()
-        runtime = self._runtime()
-        delivery_token = self.cancellation_token or CancellationToken()
-        factory = type(self.agent).create_factory(
+        type(self.agent).bind(
+            self._runtime(),
+            recipient,
             runner=self.runner,
             descriptor=descriptor,
             parent_tools=parent_tools,
         )
 
-        def create_child(engine: Engine) -> BaseAgent:
-            if delivery_token.is_cancelled:
-                raise asyncio.CancelledError
-            return factory(engine)
-
-        # Keep construction lazy so an aborted delivery retains no unused child.
-        # The full id prevents simultaneous spawns from sharing a type factory.
-        runtime.register_pending_factory(
-            recipient,
-            create_child,
+        return await self.agent.send_message(
+            run_input,
+            recipient=recipient,
+            cancellation_token=self.cancellation_token,
         )
-
-        try:
-            return await self.agent.send_message(
-                run_input,
-                recipient=recipient,
-                cancellation_token=delivery_token,
-            )
-        except asyncio.CancelledError:
-            delivery_token.cancel()
-            raise
-        finally:
-            runtime.discard_pending_factory(recipient)
 
     async def stream_handoff(
         self,
@@ -135,10 +117,10 @@ class AgentDelivery:
 
         raise RuntimeError(
             "Harness sub-agent delegation requires an engine that supports "
-            "runtime factory registration."
+            "runtime instance registration."
         )
 
     def _check_cancelled(self) -> None:
-        """Stop cancelled spawns before registration or child construction."""
+        """Do not construct a child for a delivery already cancelled."""
         if self.cancellation_token is not None and self.cancellation_token.is_cancelled:
             raise asyncio.CancelledError
