@@ -5,6 +5,51 @@ from unittest.mock import MagicMock
 
 from agentlane_braintrust import BraintrustProcessor
 
+from agentlane.tracing import FunctionSpanData, GenerationSpanData
+
+
+def test_tool_started_after_generation_ends_keeps_its_braintrust_parent() -> None:
+    """A late tool starts under the finished generation and keeps its call ID."""
+    logger = MagicMock()
+    root = logger.start_span.return_value
+    generation_log = root.start_span.return_value
+    tool_log = generation_log.start_span.return_value
+    processor = BraintrustProcessor(logger=logger)
+    trace = _make_mock_trace()
+    processor.on_trace_start(trace)
+    generation = MagicMock(
+        span_id="generation",
+        trace_id="trace-1",
+        parent_id=None,
+        span_data=GenerationSpanData(tool_call_ids=["call_1"]),
+        started_at=None,
+        ended_at=None,
+        error=None,
+    )
+    tool = MagicMock(
+        span_id="tool",
+        trace_id="trace-1",
+        parent_id=generation.span_id,
+        span_data=FunctionSpanData(name="echo", tool_call_id="call_1"),
+        started_at=None,
+        ended_at=None,
+        error=None,
+    )
+
+    processor.on_span_start(generation)
+    processor.on_span_end(generation)
+    generation_log.end.assert_called_once()
+    processor.on_span_start(tool)
+    processor.on_span_end(tool)
+    processor.on_trace_end(trace)
+
+    root.start_span.assert_called_once()
+    assert generation_log.start_span.call_args.kwargs["id"] == tool.span_id
+    assert generation_log.log.call_args.kwargs["metadata"]["tool_call_ids"] == [
+        "call_1"
+    ]
+    assert tool_log.log.call_args.kwargs["metadata"]["tool_call_id"] == "call_1"
+
 
 def _make_mock_trace(
     trace_id: str = "trace-1",

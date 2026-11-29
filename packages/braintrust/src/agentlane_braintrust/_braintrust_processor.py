@@ -113,6 +113,7 @@ class BraintrustProcessor(TracingProcessor):
 
         # Track active spans
         self._spans: dict[str, braintrust.Span] = {}
+        self._finished_generations: dict[str, dict[str, braintrust.Span]] = {}
 
         # Track first input and last output for trace summary
         self._first_input: Any | None = None
@@ -198,6 +199,7 @@ class BraintrustProcessor(TracingProcessor):
             return
 
         span = self._spans.pop(trace.trace_id)
+        self._finished_generations.pop(trace.trace_id, None)
 
         # Build log data
         if trace.first_input is not None or trace.last_output is not None:
@@ -289,6 +291,11 @@ class BraintrustProcessor(TracingProcessor):
         return {
             "input": span.span_data.input,
             "output": span.span_data.output,
+            **(
+                {"metadata": {"tool_call_id": span.span_data.tool_call_id}}
+                if span.span_data.tool_call_id
+                else {}
+            ),
         }
 
     def _generation_log_data(self, span: Span[GenerationSpanData]) -> dict[str, Any]:
@@ -337,6 +344,11 @@ class BraintrustProcessor(TracingProcessor):
             "metadata": {
                 "model": span.span_data.model,
                 "model_config": span.span_data.model_config,
+                **(
+                    {"tool_call_ids": span.span_data.tool_call_ids}
+                    if span.span_data.tool_call_ids
+                    else {}
+                ),
             },
             "metrics": metrics,
         }
@@ -359,13 +371,15 @@ class BraintrustProcessor(TracingProcessor):
 
     def on_span_start(self, span: Span[Any]) -> None:
         """Handle span start by creating a nested Braintrust span."""
-        # Find parent span
-        if span.parent_id is not None and span.parent_id in self._spans:
-            parent = self._spans[span.parent_id]
-        elif span.trace_id in self._spans:
-            parent = self._spans[span.trace_id]
-        else:
-            # No parent found, skip
+        # A tool can start after its requesting generation has ended.
+        parent = self._spans.get(span.trace_id)
+        if span.parent_id is not None:
+            finished = self._finished_generations.get(span.trace_id, {})
+            parent = self._spans.get(span.parent_id) or finished.get(
+                span.parent_id, parent
+            )
+
+        if parent is None:
             LOGGER.warning(f"No parent found for span {span.span_id}")
             return
 
@@ -414,6 +428,15 @@ class BraintrustProcessor(TracingProcessor):
             return
 
         bt_span = self._spans.pop(span.span_id)
+
+        # Keep the SDK parent handle for tools dispatched later in this trace.
+        if (
+            isinstance(span.span_data, GenerationSpanData)
+            and span.trace_id in self._spans
+        ):
+            self._finished_generations.setdefault(span.trace_id, {})[
+                span.span_id
+            ] = bt_span
 
         # Prepare event data
         event = {"error": span.error, **self._log_data(span)}

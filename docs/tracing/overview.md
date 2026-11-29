@@ -26,6 +26,12 @@ That makes tracing useful for both debugging and operations. You can see how a
 request moved through a system, and you can also aggregate metrics about that
 system over time.
 
+The harness records one agent span per run and one generation span per model
+round. Each tool span is a child of the generation that requested the tool.
+The generation ends when the model call finishes. A tool can start after that
+point or continue into the next round. Use the tool call ID to match a tool
+span to a specific call in the model response.
+
 `ToolExecutor` uses the active model's `ModelTracing` mode when the harness
 runs tools. `ModelTracing.ENABLED_WITHOUT_DATA` records function spans with
 the tool name and timing, and leaves their input and output fields empty.
