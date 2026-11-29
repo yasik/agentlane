@@ -37,7 +37,7 @@ from agentlane.models import (
 )
 from agentlane.models.run import DefaultRunContext
 from agentlane.runtime import CancellationToken
-from agentlane.tracing import Span, agent_span, generation_span
+from agentlane.tracing import GenerationSpanData, Span, agent_span, generation_span
 
 from ._agent_delivery import AgentDelivery
 from ._cancellation import (
@@ -369,8 +369,13 @@ class RunLoop:
     ) -> RunResult:
         while True:
             turn = await self._prepare_turn()
-            response, completed = await self._call_model(model, turn, span)
-            result = await self._finish_turn(turn, response, completed, span)
+
+            # Time the model call and keep its span as the parent for later tools.
+            model_span = generation_span(
+                parent=span, disabled=model.tracing.is_disabled()
+            )
+            response, completed = await self._call_model(model, turn, model_span)
+            result = await self._finish_turn(turn, response, completed, model_span)
             if result is not None:
                 return result
 
@@ -451,7 +456,7 @@ class RunLoop:
         self,
         model: Model[ModelResponse],
         turn: PreparedTurn,
-        span: Span[Any],
+        model_span: Span[GenerationSpanData],
     ) -> tuple[ModelResponse, ModelStreamEvent]:
         # A successor already uses the accepted projection, including context
         # that transforms added without persisting it. Do not rewrite or validate
@@ -468,9 +473,7 @@ class RunLoop:
             self._request_messages = messages
 
         # Record the model round separately from the agent's tools and other work.
-        with generation_span(
-            parent=span, disabled=model.tracing.is_disabled()
-        ) as model_span:
+        with model_span:
             # Use terminal calls only when the model does not need live events.
             if self.emit is None and not model.requires_streaming:
                 response = await self._run_with_retry(
@@ -489,7 +492,7 @@ class RunLoop:
                 def dispatch(call: ToolCall) -> None:
                     # Record the ID before the tool starts. The stream may end early.
                     model_span.span_data.tool_call_ids.append(call.id)
-                    self._dispatch_async_call(call, tools=turn.tools, span=span)
+                    self._dispatch_async_call(call, tools=turn.tools, span=model_span)
 
                 # Consume live events even when the caller does not request them.
                 response, completed = await self._stream_model_call(

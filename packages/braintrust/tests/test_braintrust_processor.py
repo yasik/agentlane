@@ -8,15 +8,15 @@ from agentlane_braintrust import BraintrustProcessor
 from agentlane.tracing import FunctionSpanData, GenerationSpanData
 
 
-def test_model_and_tool_export_matching_call_ids() -> None:
-    """The exporter makes the same call ID available on both spans."""
+def test_tool_started_after_generation_ends_keeps_its_braintrust_parent() -> None:
+    """A late tool starts under the finished generation and keeps its call ID."""
     logger = MagicMock()
     root = logger.start_span.return_value
-    generation_log = MagicMock()
-    tool_log = MagicMock()
-    root.start_span.side_effect = [generation_log, tool_log]
+    generation_log = root.start_span.return_value
+    tool_log = generation_log.start_span.return_value
     processor = BraintrustProcessor(logger=logger)
-    processor.on_trace_start(_make_mock_trace())
+    trace = _make_mock_trace()
+    processor.on_trace_start(trace)
     generation = MagicMock(
         span_id="generation",
         trace_id="trace-1",
@@ -29,7 +29,7 @@ def test_model_and_tool_export_matching_call_ids() -> None:
     tool = MagicMock(
         span_id="tool",
         trace_id="trace-1",
-        parent_id=None,
+        parent_id=generation.span_id,
         span_data=FunctionSpanData(name="echo", tool_call_id="call_1"),
         started_at=None,
         ended_at=None,
@@ -38,9 +38,13 @@ def test_model_and_tool_export_matching_call_ids() -> None:
 
     processor.on_span_start(generation)
     processor.on_span_end(generation)
+    generation_log.end.assert_called_once()
     processor.on_span_start(tool)
     processor.on_span_end(tool)
+    processor.on_trace_end(trace)
 
+    root.start_span.assert_called_once()
+    assert generation_log.start_span.call_args.kwargs["id"] == tool.span_id
     assert generation_log.log.call_args.kwargs["metadata"]["tool_call_ids"] == [
         "call_1"
     ]

@@ -593,7 +593,7 @@ def _run_echo_tool_call(
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_runner_records_each_model_round_under_the_agent_span(streaming: bool) -> None:
-    """Each tool span matches the model round by call ID."""
+    """Each tool is a child of the generation that requested it."""
     recorder = _run_echo_tool_call(ModelTracing.ENABLED, streaming=streaming)
 
     assert [span.span_data.type for span in recorder.spans] == [
@@ -617,7 +617,12 @@ def test_runner_records_each_model_round_under_the_agent_span(streaming: bool) -
         == ["call_2"]
     )
     assert final_model.span_data.tool_call_ids == []
-    assert all(span.parent_id == run.span_id for span in recorder.spans[:-1])
+    assert all(
+        model.parent_id == run.span_id
+        for model in (first_model, next_model, final_model)
+    )
+    assert first_tool.parent_id == first_model.span_id
+    assert next_tool.parent_id == next_model.span_id
 
 
 def test_runner_tool_spans_absent_when_model_tracing_disabled() -> None:
@@ -632,19 +637,20 @@ def test_runner_records_async_tool_ids_once_when_final_response_repeats_them() -
         ModelTracing.ENABLED, streaming=True, dispatch_tool_calls=True
     )
 
-    generation_call_ids = [
-        span.span_data.tool_call_ids
-        for span in recorder.spans
-        if span.span_data.type == "generation"
+    generations = [
+        span for span in recorder.spans if span.span_data.type == "generation"
     ]
-    tool_call_ids = [
-        span.span_data.tool_call_id
-        for span in recorder.spans
-        if span.span_data.type == "function"
-    ]
+    tools = [span for span in recorder.spans if span.span_data.type == "function"]
 
-    assert generation_call_ids == [["call_1"], ["call_2"], []]
-    assert tool_call_ids == ["call_1", "call_2"]
+    assert [span.span_data.tool_call_ids for span in generations] == [
+        ["call_1"],
+        ["call_2"],
+        [],
+    ]
+    assert [(tool.span_data.tool_call_id, tool.parent_id) for tool in tools] == [
+        ("call_1", generations[0].span_id),
+        ("call_2", generations[1].span_id),
+    ]
 
 
 def test_runner_retries_retryable_model_failures() -> None:
