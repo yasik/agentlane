@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-11-29
+
+Harness traces now show how long each model call took and which tools it requested.
+
+### Changed
+
+- Each model call gets a generation span that ends when the call finishes. Tool spans stay under the generation that requested them, including in Braintrust when a tool runs after its parent span ends ([`6f90f82`](https://github.com/yasik/agentlane/commit/6f90f82)).
+
+### Added
+
+- Exported generation spans include `tool_call_ids` when the model requests tools. Each corresponding function span includes its `tool_call_id` so consumers can match it to the model response ([`6f90f82`](https://github.com/yasik/agentlane/commit/6f90f82)).
+
 ## [0.26.0] - 2026-11-10
 
 AgentLane `0.26.0` adds optional revision checks for storage patches. Backends that implement this capability can reject concurrent changes and let the patch tool retry with fresh file content. Applications supply the storage backend; backends without revision support remain unprotected.
@@ -486,6 +498,7 @@ AgentLane `0.3.0` is the initial public release. It ships the runtime and distri
 - Final pre-release cleanup removed dead code and added repo-level `vulture` configuration for ongoing dead-code checks ([`f009e5d`](https://github.com/yasik/agentlane/commit/f009e5d523a84d3e6747329522582d3196906534))
 
 [Unreleased]: https://github.com/yasik/agentlane/compare/v0.26.0...HEAD
+[0.27.0]: https://github.com/yasik/agentlane/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/yasik/agentlane/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/yasik/agentlane/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/yasik/agentlane/compare/v0.23.0...v0.24.0
