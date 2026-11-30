@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import os
-from collections.abc import Callable
 
 import structlog
 from agentlane_litellm import Client
@@ -13,21 +12,7 @@ from agentlane.harness.agents import DefaultAgent
 from agentlane.models import Config, Model, ModelResponse, Tools
 
 
-def openrouter_model(name: str) -> Model[ModelResponse]:
-    """Construct the requested client with the application's connection settings."""
-    return Client(
-        Config(
-            api_key=os.environ["OPENROUTER_API_KEY"],
-            model=f"openrouter/{name.removeprefix('openrouter/')}",
-            timeout=60,
-        )
-    )
-
-
-def create_agent(
-    parent: Model[ModelResponse],
-    model_factory: Callable[[str], Model[ModelResponse]],
-) -> DefaultAgent:
+def create_agent(parent: Model[ModelResponse]) -> DefaultAgent:
     """Give the parent an agent tool that accepts explicit model settings."""
     return DefaultAgent(
         runner=Runner(max_turns=4),
@@ -41,7 +26,7 @@ def create_agent(
                 "After both helpers return, reply with only the sum of their results."
             ),
             tools=Tools(
-                tools=[DefaultAgentTool(model_factory=model_factory, tools=None)],
+                tools=[DefaultAgentTool(tools=None)],
                 tool_choice="required",
                 parallel_tool_calls=True,
                 tool_call_limits={"agent": 2},
@@ -51,15 +36,22 @@ def create_agent(
 
 
 async def run_demo() -> None:
-    """Run two helper tasks with real clients."""
+    """Run two helper tasks through one configured client."""
     logging.basicConfig(level=logging.WARNING)
     structlog.configure(
         wrapper_class=structlog.make_filtering_bound_logger(logging.WARNING)
     )
+    parent_model = os.environ["OPENROUTER_MODEL"].removeprefix("openrouter/")
     agent = create_agent(
-        openrouter_model(os.environ["OPENROUTER_MODEL"]), openrouter_model
+        Client(
+            Config(
+                api_key=os.environ["OPENROUTER_API_KEY"],
+                model=f"openrouter/{parent_model}",
+                timeout=60,
+            )
+        )
     )
-    model = os.environ["HELPER_MODEL"]
+    model = "openrouter/" + os.environ["HELPER_MODEL"].removeprefix("openrouter/")
     effort = os.environ.get("HELPER_EFFORT", "medium")
     question = (
         f"Run two helper agents, both using {model} with {effort} reasoning effort. "

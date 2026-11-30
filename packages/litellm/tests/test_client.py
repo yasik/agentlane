@@ -1,6 +1,7 @@
 """Tests for the imported LiteLLM client wrapper."""
 
 import asyncio
+import contextlib
 import json
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -31,6 +32,7 @@ from agentlane.runtime import CancellationToken
 from agentlane.tracing import (
     DefaultTraceProvider,
     TracingProcessor,
+    generation_span,
     get_trace_provider,
     set_trace_provider,
     trace,
@@ -125,6 +127,111 @@ def test_litellm_rejects_native_responses_history(streaming: bool) -> None:
 
     with pytest.raises(ValueError, match="Native Responses history"):
         asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("provided_span", [False, True])
+async def test_shared_client_model_overrides_are_request_local(
+    streaming: bool, provided_span: bool
+) -> None:
+    requests: list[dict[str, Any]] = []
+    ready = asyncio.Event()
+    children = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal children
+        assert request.url.host == "configured.example"
+        assert request.headers["authorization"] == "Bearer test"
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["model"] != "gpt-5":
+            children += 1
+            if children == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        response = _make_model_response("ok").model_dump(mode="json")
+        if streaming:
+            response["object"] = "chat.completion.chunk"
+            choice = response["choices"][0]
+            choice["delta"] = choice.pop("message")
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
+            )
+        return httpx2.Response(200, json=response)
+
+    original_provider = get_trace_provider()
+    provider = DefaultTraceProvider()
+    processor = _CollectingTracingProcessor()
+    provider.register_processor(processor)
+    set_trace_provider(provider)
+    try:
+        async with openai.AsyncOpenAI(
+            api_key="test",
+            base_url="https://configured.example/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        ) as native:
+            client = Client(
+                Config(
+                    api_key="test",
+                    model="openai/gpt-5",
+                    max_retries=0,
+                    tracing=ModelTracing.ENABLED,
+                ),
+                reasoning_effort="low",
+            )
+            defaults = {"client": native, "timeout": openai.Timeout(2.0)}
+
+            async def call(overrides: dict[str, Any]) -> None:
+                arguments = {**defaults, **overrides}
+                with (
+                    generation_span() if provided_span else contextlib.nullcontext()
+                ) as span:
+                    if streaming:
+                        events = [
+                            event
+                            async for event in client.stream_response(
+                                [{"role": "user", "content": "hello"}],
+                                extra_call_args=arguments,
+                                parent_span=span,
+                            )
+                        ]
+                        assert events[-1].response is not None
+                    else:
+                        result = await client.get_response(
+                            [{"role": "user", "content": "hello"}],
+                            extra_call_args=arguments,
+                            parent_span=span,
+                        )
+                        assert result.choices[0].message.content == "ok"
+                assert arguments == {**defaults, **overrides}
+
+            with trace("request-local-model"):
+                await call({})
+                await asyncio.gather(
+                    call({"model": "openai/gpt-5-mini", "reasoning_effort": "medium"}),
+                    call({"model": "openai/gpt-5-nano", "reasoning_effort": "high"}),
+                )
+                await call({})
+            assert client.get_model() == "openai/gpt-5"
+    finally:
+        set_trace_provider(original_provider)
+
+    observed = [(request["model"], request["reasoning_effort"]) for request in requests]
+    assert observed[0] == observed[-1] == ("gpt-5", "low")
+    assert sorted(observed[1:-1]) == [("gpt-5-mini", "medium"), ("gpt-5-nano", "high")]
+    assert sorted(
+        span.span_data.model
+        for span in processor.spans
+        if span.span_data.type == "generation"
+    ) == [
+        "openai/gpt-5",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "openai/gpt-5-nano",
+    ]
 
 
 async def _echo_handler(

@@ -1,6 +1,5 @@
 """Agent delegation tool for first-party harness base tools."""
 
-from collections.abc import Callable
 from typing import Any
 
 from pydantic import BaseModel
@@ -24,7 +23,6 @@ _TOOL_PROMPT_GUIDELINE = (
 def agent_tool(
     *,
     model: Model[ModelResponse] | None = None,
-    model_factory: Callable[[str], Model[ModelResponse]] | None = None,
     model_args: dict[str, Any] | None = None,
     output_schema: type[BaseModel] | OutputSchema[Any] | None = None,
 ) -> HarnessToolDefinition:
@@ -32,8 +30,6 @@ def agent_tool(
 
     Args:
         model: Optional model override for spawned helper agents.
-        model_factory: Construct the exact client named in a helper tool call.
-            Required when the parent supplies a model name.
         model_args: Optional model arguments for spawned helper agents.
         output_schema: Optional structured-output schema for spawned helpers.
 
@@ -45,7 +41,6 @@ def agent_tool(
             name=DEFAULT_AGENT_TOOL_NAME,
             description=_TOOL_DESCRIPTION,
             model=model,
-            model_factory=model_factory,
             model_args=model_args,
             output_schema=output_schema,
         ),

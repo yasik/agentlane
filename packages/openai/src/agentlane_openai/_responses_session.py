@@ -52,12 +52,11 @@ class ResponsesSession:
     def __init__(
         self,
         connection: AsyncResponsesConnection,
-        model: str,
         async_tools: frozenset[str],
         record_response: Callable[[Span[Any], OpenAIResponse], None],
     ) -> None:
         self._connection = connection
-        self._model = model
+        self._model: str | None = None
         self._async_tools = async_tools
         self._record_response = record_response
 
@@ -123,6 +122,10 @@ class ResponsesSession:
         call_args: dict[str, Any],
     ) -> list[ResponseInputItem]:
         """Validate history ownership before the next response starts."""
+        # A native continuation belongs to the model that started this run.
+        if self._model is not None and call_args["model"] != self._model:
+            raise ValueError("Cannot change the model within the same native run.")
+
         # Reject options that would give the SDK separate ownership of run history.
         for key in (
             "conversation",
@@ -175,8 +178,8 @@ class ResponsesSession:
 
         # Retain the full history locally while sending only the required input.
         self._request_input = list(input_data)
+        self._model = call_args["model"]
         await self._connection.response.create(
-            model=self._model,
             input=cast(ResponseInputParam, delta),
             **call_args,
         )

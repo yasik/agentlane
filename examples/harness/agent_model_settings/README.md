@@ -4,10 +4,11 @@ This example asks two helper agents to use the model and reasoning effort
 named in the user prompt. One computes `17 * 19`; the other computes `23 * 7`.
 The parent adds their results and returns `484`.
 
-`DefaultAgentTool(model_factory=openrouter_model, tools=None)` exposes optional
-`model` and `reasoning_effort` arguments. The factory constructs the requested
-client with the application's OpenRouter connection settings. The harness
-applies the effort to the child request and binds the child to its own ID.
+`DefaultAgentTool(tools=None)` exposes optional `model` and `reasoning_effort`
+arguments. The parent and both helpers share one configured LiteLLM client.
+The harness applies the requested model and effort to each child's request
+arguments and binds the child to its own ID. The client's OpenRouter
+credentials, timeout, and parent model defaults remain unchanged.
 
 ## Run
 
@@ -22,5 +23,6 @@ export HELPER_EFFORT=medium
 uv run --extra litellm python examples/harness/agent_model_settings/main.py
 ```
 
-`HELPER_EFFORT` defaults to `medium`. All model calls use real clients through
-the normal `DefaultAgent.run()` path.
+The example adds the LiteLLM `openrouter/` prefix to both model IDs if needed.
+`HELPER_EFFORT` defaults to `medium`. All model calls use the real shared
+client through the normal `DefaultAgent.run()` path.

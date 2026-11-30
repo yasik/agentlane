@@ -152,6 +152,112 @@ async def test_native_connections_are_run_local_and_close_on_failure() -> None:
 
 
 @pytest.mark.asyncio
+async def test_native_runs_use_independent_model_overrides() -> None:
+    client = ResponsesClient(
+        Config(api_key="test", model="parent-model"),
+        websocket=True,
+        reasoning_effort="low",
+        service_tier="priority",
+    )
+    connections: list[Connection] = []
+
+    @asynccontextmanager
+    async def connect(**kwargs: Any) -> AsyncGenerator[Connection, None]:
+        del kwargs
+        connection = Connection()
+        connections.append(connection)
+
+        async def create(**request: Any) -> None:
+            await asyncio.sleep(0)
+            connection.events.put_nowait(
+                ResponseCompletedEvent(
+                    type="response.completed",
+                    sequence_number=0,
+                    response=make_response(
+                        request["model"], response_id=f"resp_{request['model']}"
+                    ),
+                )
+            )
+
+        connection.response.create.side_effect = create
+        try:
+            yield connection
+        finally:
+            connection.closed = True
+
+    cast(Any, client)._openai_client.responses.connect = connect
+
+    async def run(arguments: dict[str, Any] | None) -> object:
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(model=client, model_args=arguments)
+        )
+        return (await agent.run("Solve it")).final_output
+
+    results = await asyncio.gather(
+        run({"model": "child-a", "reasoning_effort": "medium"}),
+        run({"model": "child-b", "reasoning_effort": "high"}),
+    )
+    assert tuple(results) == ("child-a", "child-b")
+    assert await run(None) == "parent-model"
+    requests = [
+        connection.response.create.await_args.kwargs for connection in connections
+    ]
+    assert [
+        (request["model"], request["reasoning"]["effort"]) for request in requests
+    ] == [
+        ("child-a", "medium"),
+        ("child-b", "high"),
+        ("parent-model", "low"),
+    ]
+    assert all(
+        request["service_tier"] == "priority" and "previous_response_id" not in request
+        for request in requests
+    )
+    assert all(connection.closed for connection in connections)
+    assert client.get_model() == "parent-model"
+
+
+@pytest.mark.asyncio
+async def test_native_session_rejects_model_change_after_request() -> None:
+    client = ResponsesClient(
+        Config(api_key="test", model="parent-model"), websocket=True
+    )
+    connection = Connection()
+    connection.events.put_nowait(
+        ResponseCompletedEvent(
+            type="response.completed",
+            sequence_number=0,
+            response=make_response("first"),
+        )
+    )
+    connection.events.put_nowait(
+        ResponseCompletedEvent(
+            type="response.completed",
+            sequence_number=1,
+            response=make_response("unexpected second response"),
+        )
+    )
+
+    def connect(**kwargs: Any) -> Connection:
+        del kwargs
+        return connection
+
+    cast(Any, client)._openai_client.responses.connect = connect
+    async with client.open_run() as bound:
+        messages: list[MessageDict] = [{"role": "user", "content": "Solve it"}]
+        _ = [
+            event
+            async for event in bound.stream_response(messages, {"model": "child-a"})
+        ]
+        with pytest.raises(ValueError, match="model.*same.*run"):
+            _ = [
+                event
+                async for event in bound.stream_response(messages, {"model": "child-b"})
+            ]
+    assert connection.response.create.await_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "outcome",
     ["completed", "steered", "disconnect", "rejected", "rejected_before_acceptance"],

@@ -236,6 +236,7 @@ class Client(Model[TResponseType]):
         # Note: max_retries/num_retries=0 disables litellm's internal retry.
         # We handle retries ourselves via the retry_on_errors decorator.
         self._common_params = {
+            "model": self._model,
             "api_key": config.api_key,
             "base_url": config.base_url,
             "timeout": config.timeout,
@@ -278,16 +279,17 @@ class Client(Model[TResponseType]):
 
         conversation: list[MessageDict] = [*messages]
         schema_retry_count = 0
+        model = (extra_call_args or {}).get("model", self._common_params["model"])
 
         if parent_span is not None:
-            parent_span.span_data.model = self._model
+            parent_span.span_data.model = model
             parent_span.span_data.model_config = self._trace_settings
             span_ctx: contextlib.AbstractContextManager[Span[Any]] = (
                 contextlib.nullcontext(parent_span)
             )
         else:
             span_ctx = generation_span(
-                model=self._model,
+                model=model,
                 model_config=self._trace_settings,
                 disabled=self._tracing.is_disabled(),
             )
@@ -421,16 +423,17 @@ class Client(Model[TResponseType]):
                 raise ValueError(NATIVE_RESPONSES_HISTORY_ERROR)
 
             trace_events: list[dict[str, Any]] = []
+            model = (extra_call_args or {}).get("model", self._common_params["model"])
 
             if parent_span is not None:
-                parent_span.span_data.model = self._model
+                parent_span.span_data.model = model
                 parent_span.span_data.model_config = self._trace_settings
                 span_ctx: contextlib.AbstractContextManager[Span[Any]] = (
                     contextlib.nullcontext(parent_span)
                 )
             else:
                 span_ctx = generation_span(
-                    model=self._model,
+                    model=model,
                     model_config=self._trace_settings,
                     disabled=self._tracing.is_disabled(),
                 )
@@ -788,7 +791,6 @@ class Client(Model[TResponseType]):
             if self._rate_limiter is not None:
                 async with self._rate_limiter:
                     result = await _litellm_acompletion(
-                        model=self._model,
                         messages=provider_messages(messages),
                         **call_args,
                     )
@@ -800,7 +802,6 @@ class Client(Model[TResponseType]):
                     return result
 
             return await _litellm_acompletion(
-                model=self._model,
                 messages=provider_messages(messages),
                 **call_args,
             )
@@ -828,7 +829,6 @@ class Client(Model[TResponseType]):
         )
         async def _llm_call() -> ModelResponse | CustomStreamWrapper:
             return await _litellm_astream_completion(
-                model=self._model,
                 messages=provider_messages(messages),
                 **call_args,
             )

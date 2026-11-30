@@ -21,7 +21,7 @@ import asyncio
 import re
 from asyncio import Future, get_running_loop
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, Self
 
@@ -239,7 +239,6 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
         description: str = DEFAULT_AGENT_TOOL_DESCRIPTION,
         instructions: str | None = None,
         model: Model[ModelResponse] | None = None,
-        model_factory: Callable[[str], Model[ModelResponse]] | None = None,
         model_args: dict[str, Any] | None = None,
         output_schema: type[BaseModel] | OutputSchema[Any] | None = None,
         tools: ToolConfig = INHERIT_TOOLS,
@@ -251,7 +250,6 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
         )
         self.instructions = instructions
         self.model = model
-        self.model_factory = model_factory
         self.model_args = model_args
         self.output_schema = output_schema
         self.tools = tools

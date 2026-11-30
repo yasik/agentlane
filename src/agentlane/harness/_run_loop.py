@@ -1379,28 +1379,23 @@ class RunLoop:
 
         try:
             # Apply explicit helper settings without changing shared defaults.
-            child_model = tool_definition.model or self.model
-            if parsed_input.model is not None:
-                if tool_definition.model_factory is None:
-                    raise ModelBehaviorError(
-                        "An explicit helper model requires DefaultAgentTool.model_factory."
-                    )
-                child_model = tool_definition.model_factory(parsed_input.model)
-
             child_model_args = (
                 dict(tool_definition.model_args)
                 if tool_definition.model_args is not None
                 else _model_args(self.runner_task)
             )
-            if parsed_input.reasoning_effort is not None:
-                child_model_args = {
-                    **(child_model_args or {}),
-                    "reasoning_effort": parsed_input.reasoning_effort,
-                }
+            for key, value in (
+                ("model", parsed_input.model),
+                ("reasoning_effort", parsed_input.reasoning_effort),
+            ):
+                if value is not None:
+                    if child_model_args is None:
+                        child_model_args = {}
+                    child_model_args[key] = value
 
             child_descriptor = AgentDescriptor(
                 name=parsed_input.name,
-                model=child_model,
+                model=tool_definition.model or self.model,
                 instructions=tool_definition.resolved_instructions(),
                 model_args=child_model_args,
                 schema=tool_definition.output_schema,

@@ -6,9 +6,8 @@ Constructor parameters configure spawned helpers and are not visible to the
 model:
 
 1. `model: Model[ModelResponse] | None = None`
-2. `model_factory: Callable[[str], Model[ModelResponse]] | None = None`
-3. `model_args: dict[str, Any] | None = None`
-4. `output_schema: type[BaseModel] | OutputSchema[Any] | None = None`
+2. `model_args: dict[str, Any] | None = None`
+3. `output_schema: type[BaseModel] | OutputSchema[Any] | None = None`
 
 Model-facing call parameters (the arguments the model sets per call):
 
@@ -31,16 +30,18 @@ those values in the `agent` call:
 }
 ```
 
-Configure `model_factory` to construct a client from the exact model name. The
-function is synchronous and returns `Model[ModelResponse]`. It owns connection
-settings such as credentials and endpoint. Supplying a model name without a
-factory raises `ModelBehaviorError` before the child runs.
+The helper reuses the tool's configured client, or the parent's client if no
+tool client is set. Its backend, credentials, endpoint, timeout, and rate
+limiter stay the same. The requested model must be available through that
+client. Use the adapter's model names: for example,
+`openrouter/anthropic/<model-id>` with LiteLLM, or an API model or deployment
+name on the configured OpenAI endpoint.
 
-When `model` is omitted or null, the helper uses the tool's configured client,
-or the parent's client if no tool client is set. Child arguments come from
-`model_args`, or from the parent when `model_args` is unset. An explicit
-`reasoning_effort` replaces that argument in a copy of the child settings;
-omitting it preserves the defaults. Supported effort values depend on the
+Child arguments come from `model_args`, or from the parent when `model_args`
+is unset. Explicit `model` and `reasoning_effort` values replace those
+arguments in a copy of the child settings. The shared client and parent
+settings remain unchanged, including during parallel helper calls. Omitted
+or null values preserve the defaults. Supported effort values depend on the
 model and provider. Both fields accept nonempty strings or null.
 
 The runner binds the configured child to its exact agent ID. Later messages to
