@@ -37,6 +37,13 @@ client. Use the adapter's model names: for example,
 `openrouter/anthropic/<model-id>` with LiteLLM, or an API model or deployment
 name on the configured OpenAI endpoint.
 
+LiteLLM rejects a model override that changes the configured provider, including
+when the client has a fixed `base_url`. An OpenRouter client can use different
+model families through `openrouter/anthropic/<model-id>` and
+`openrouter/openai/<model-id>`. To use another provider, configure a separate
+client on the tool with `agent_tool(model=client)` or
+`DefaultAgentTool(model=client)`.
+
 Child arguments come from `model_args`, or from the parent when `model_args`
 is unset. Explicit `model` and `reasoning_effort` values replace those
 arguments in a copy of the child settings. The shared client and parent

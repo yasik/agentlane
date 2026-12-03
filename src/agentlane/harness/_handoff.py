@@ -61,7 +61,10 @@ class DefaultAgentToolInput(BaseModel):
     model: str | None = Field(
         default=None,
         min_length=1,
-        description="Exact model name for the helper. Omit to use the configured default.",
+        description=(
+            "Exact model name for the helper, using its configured provider. "
+            "Omit to use the configured default."
+        ),
     )
     reasoning_effort: str | None = Field(
         default=None,

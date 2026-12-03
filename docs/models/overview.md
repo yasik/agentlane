@@ -213,6 +213,13 @@ client configuration. Use model names accepted by the configured adapter and
 endpoint. Generic [helper agents](../harness/tools/agent.md#model-and-effort)
 use this argument to apply the model named in a tool call.
 
+LiteLLM model overrides must keep the configured provider. The adapter rejects
+a provider change before sending a request, even with a fixed `base_url`.
+This check uses the provider after LiteLLM model aliases are resolved.
+OpenRouter model families can change through the same provider prefix, such as
+`openrouter/anthropic/<model-id>` and `openrouter/openai/<model-id>`. Use a
+separate client to select another provider.
+
 ### OpenAI Responses adapter
 
 `agentlane_openai.ResponsesClient` delegates requests to the native OpenAI SDK.

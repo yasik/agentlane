@@ -9,6 +9,10 @@ from typing import Any, cast
 import litellm
 import structlog
 from litellm import CustomStreamWrapper
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+    get_llm_provider,
+)
 from pydantic import BaseModel
 
 from agentlane.models import (
@@ -152,6 +156,27 @@ async def _litellm_astream_completion(
     """Call LiteLLM's async completion API in streaming mode."""
     acompletion: Any = getattr(litellm, "acompletion")  # noqa: B009
     return cast(ModelResponse | CustomStreamWrapper, await acompletion(**kwargs))
+
+
+def _model_provider(arguments: dict[str, Any]) -> str:
+    """Resolve routing without starting provider authentication."""
+    model = arguments["model"]
+    custom_provider = arguments.get("custom_llm_provider")
+
+    # Completion resolves one alias before selecting a provider.
+    if litellm.model_alias_map and model in litellm.model_alias_map:
+        model = litellm.model_alias_map[model]
+
+    # These providers start OAuth in the SDK resolver; metadata needs no login.
+    declared = declared_authenticating_provider(model, custom_provider)
+    if declared is not None:
+        return declared
+
+    return get_llm_provider(
+        model=model,
+        custom_llm_provider=custom_provider,
+        api_base=arguments.get("api_base") or arguments.get("base_url"),
+    )[1]
 
 
 class Factory(BaseFactory[TResponseType]):
@@ -528,6 +553,16 @@ class Client(Model[TResponseType]):
                 for key in output_keys:
                     call_args.pop(key, None)
             call_args.update(extra_call_args)
+
+        # A model choice must not redirect shared credentials or task content.
+        # Keep this boundary even when the caller configured a fixed endpoint.
+        if call_args["model"] != self._common_params["model"] and _model_provider(
+            call_args
+        ) != _model_provider(self._common_params):
+            raise ValueError(
+                "A model override must use the configured LiteLLM provider. "
+                "Configure a separate client to use another provider."
+            )
 
         # If max_retries is greater than 0, set it to 0
         # This is to disable retries for the LiteLLM call and
