@@ -1,9 +1,10 @@
 """Tests for the imported LiteLLM client wrapper."""
 
 import asyncio
+import contextlib
 import json
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import litellm
@@ -31,6 +32,7 @@ from agentlane.runtime import CancellationToken
 from agentlane.tracing import (
     DefaultTraceProvider,
     TracingProcessor,
+    generation_span,
     get_trace_provider,
     set_trace_provider,
     trace,
@@ -125,6 +127,291 @@ def test_litellm_rejects_native_responses_history(streaming: bool) -> None:
 
     with pytest.raises(ValueError, match="Native Responses history"):
         asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("provided_span", [False, True])
+@pytest.mark.parametrize("base_url", [None, "https://configured.example/v1"])
+async def test_shared_client_model_overrides_are_request_local(
+    streaming: bool, provided_span: bool, base_url: str | None
+) -> None:
+    requests: list[dict[str, Any]] = []
+    ready = asyncio.Event()
+    children = 0
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal children
+        assert request.url.host == (
+            "configured.example" if base_url else "api.openai.com"
+        )
+        assert request.headers["authorization"] == "Bearer test"
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["model"] != "gpt-5":
+            children += 1
+            if children == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        response = _make_model_response("ok").model_dump(mode="json")
+        if streaming:
+            response["object"] = "chat.completion.chunk"
+            choice = response["choices"][0]
+            choice["delta"] = choice.pop("message")
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
+            )
+        return httpx2.Response(200, json=response)
+
+    original_provider = get_trace_provider()
+    provider = DefaultTraceProvider()
+    processor = _CollectingTracingProcessor()
+    provider.register_processor(processor)
+    set_trace_provider(provider)
+    try:
+        async with openai.AsyncOpenAI(
+            api_key="test",
+            base_url=base_url,
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+        ) as native:
+            client = Client(
+                Config(
+                    api_key="test",
+                    model="openai/gpt-5",
+                    base_url=base_url,
+                    max_retries=0,
+                    tracing=ModelTracing.ENABLED,
+                ),
+                reasoning_effort="low",
+            )
+            defaults = {"client": native, "timeout": openai.Timeout(2.0)}
+
+            async def call(overrides: dict[str, Any]) -> None:
+                arguments = {**defaults, **overrides}
+                with (
+                    generation_span() if provided_span else contextlib.nullcontext()
+                ) as span:
+                    if streaming:
+                        events = [
+                            event
+                            async for event in client.stream_response(
+                                [{"role": "user", "content": "hello"}],
+                                extra_call_args=arguments,
+                                parent_span=span,
+                            )
+                        ]
+                        assert events[-1].response is not None
+                    else:
+                        result = await client.get_response(
+                            [{"role": "user", "content": "hello"}],
+                            extra_call_args=arguments,
+                            parent_span=span,
+                        )
+                        assert result.choices[0].message.content == "ok"
+                assert arguments == {**defaults, **overrides}
+
+            with trace("request-local-model"):
+                await call({})
+                await asyncio.gather(
+                    call({"model": "openai/gpt-5-mini", "reasoning_effort": "medium"}),
+                    call({"model": "openai/gpt-5-nano", "reasoning_effort": "high"}),
+                )
+                await call({})
+            assert client.get_model() == "openai/gpt-5"
+    finally:
+        set_trace_provider(original_provider)
+
+    observed = [(request["model"], request["reasoning_effort"]) for request in requests]
+    assert observed[0] == observed[-1] == ("gpt-5", "low")
+    assert sorted(observed[1:-1]) == [("gpt-5-mini", "medium"), ("gpt-5-nano", "high")]
+    assert sorted(
+        span.span_data.model
+        for span in processor.spans
+        if span.span_data.type == "generation"
+    ) == [
+        "openai/gpt-5",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "openai/gpt-5-nano",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("base_url", [None, "https://configured.example/v1"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-sonnet-4-20250514",
+        "deepseek/deepseek-chat",
+        "github_copilot/gpt-4o",
+        "chatgpt/gpt-4o",
+        "claude-sonnet-4-20250514",
+        "openrouter/foreign-alias",
+        "openrouter/oauth-alias",
+    ],
+)
+async def test_model_override_cannot_change_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    base_url: str | None,
+    model: str,
+) -> None:
+    completion = AsyncMock(return_value=_make_model_response("unexpected"))
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(
+        litellm,
+        "model_alias_map",
+        {
+            "openrouter/foreign-alias": "anthropic/claude-sonnet-4-20250514",
+            "openrouter/oauth-alias": "github_copilot/gpt-4o",
+        },
+    )
+    authentication = Mock(side_effect=AssertionError("Unexpected authentication"))
+    for config in (litellm.GithubCopilotConfig, litellm.ChatGPTConfig):
+        monkeypatch.setattr(
+            config, "get_openai_compatible_provider_info", authentication
+        )
+    client = Client(
+        Config(
+            api_key="sentinel-key", model="openrouter/openai/gpt-4o", base_url=base_url
+        )
+    )
+    messages: list[MessageDict] = [{"role": "user", "content": "delegated task"}]
+
+    with pytest.raises(ValueError, match="provider"):
+        if streaming:
+            async for _ in client.stream_response(messages, {"model": model}):
+                pass
+        else:
+            await client.get_response(messages, {"model": model})
+
+    completion.assert_not_called()
+    authentication.assert_not_called()
+    assert client.get_model() == "openrouter/openai/gpt-4o"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("base_url", [None, "https://configured.example/v1"])
+async def test_openrouter_model_override_keeps_provider_and_credentials(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, base_url: str | None
+) -> None:
+    completion = AsyncMock(return_value=_make_model_response("ok"))
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    client = Client(
+        Config(
+            api_key="sentinel-key", model="openrouter/openai/gpt-4o", base_url=base_url
+        )
+    )
+    messages: list[MessageDict] = [{"role": "user", "content": "delegated task"}]
+    arguments = {"model": "openrouter/anthropic/claude-sonnet-4"}
+
+    if streaming:
+        async for _ in client.stream_response(messages, arguments):
+            pass
+    else:
+        await client.get_response(messages, arguments)
+
+    request = completion.call_args.kwargs
+    assert request["model"] == "openrouter/anthropic/claude-sonnet-4"
+    assert request["api_key"] == "sentinel-key"
+    assert request["api_base"] == request["base_url"] == base_url
+    assert client.get_model() == "openrouter/openai/gpt-4o"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("base_url", [None, "https://configured.example/v1"])
+async def test_model_override_preserves_configured_provider_for_deployment_names(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, base_url: str | None
+) -> None:
+    completion = AsyncMock(return_value=_make_model_response("ok"))
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    client = Client(
+        Config(api_key="sentinel-key", model="parent-deployment", base_url=base_url),
+        custom_llm_provider="openai",
+    )
+    messages: list[MessageDict] = [{"role": "user", "content": "delegated task"}]
+    arguments = {"model": "helper-deployment"}
+
+    if streaming:
+        async for _ in client.stream_response(messages, arguments):
+            pass
+    else:
+        await client.get_response(messages, arguments)
+
+    request = completion.call_args.kwargs
+    assert request["model"] == "helper-deployment"
+    assert request["custom_llm_provider"] == "openai"
+    assert request["api_key"] == "sentinel-key"
+    assert request["api_base"] == request["base_url"] == base_url
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("base_url", [None, "https://configured.example/v1"])
+@pytest.mark.parametrize(
+    "model", ["openrouter/anthropic/claude-sonnet-4", "openai/helper-alias"]
+)
+async def test_model_override_resolves_aliases_for_both_models(
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+    base_url: str | None,
+    model: str,
+) -> None:
+    completion = AsyncMock(return_value=_make_model_response("ok"))
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    monkeypatch.setattr(
+        litellm,
+        "model_alias_map",
+        {
+            "openai/parent-alias": "openrouter/openai/gpt-4o",
+            "openai/helper-alias": "openrouter/anthropic/claude-sonnet-4",
+        },
+    )
+    client = Client(
+        Config(api_key="sentinel-key", model="openai/parent-alias", base_url=base_url)
+    )
+    messages: list[MessageDict] = [{"role": "user", "content": "delegated task"}]
+
+    if streaming:
+        async for _ in client.stream_response(messages, {"model": model}):
+            pass
+    else:
+        await client.get_response(messages, {"model": model})
+
+    assert completion.call_args.kwargs["model"] == model
+    assert client.get_model() == "openai/parent-alias"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("provider", ["github_copilot", "chatgpt"])
+async def test_same_provider_model_override_does_not_authenticate_during_validation(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, provider: str
+) -> None:
+    completion = AsyncMock(return_value=_make_model_response("ok"))
+    monkeypatch.setattr(litellm, "acompletion", completion)
+    authentication = Mock(side_effect=AssertionError("Unexpected authentication"))
+    for config in (litellm.GithubCopilotConfig, litellm.ChatGPTConfig):
+        monkeypatch.setattr(
+            config, "get_openai_compatible_provider_info", authentication
+        )
+    client = Client(Config(api_key="sentinel-key", model=f"{provider}/gpt-4o"))
+    messages: list[MessageDict] = [{"role": "user", "content": "delegated task"}]
+    model = f"{provider}/gpt-4o-mini"
+
+    if streaming:
+        async for _ in client.stream_response(messages, {"model": model}):
+            pass
+    else:
+        await client.get_response(messages, {"model": model})
+
+    authentication.assert_not_called()
+    assert completion.call_args.kwargs["model"] == model
 
 
 async def _echo_handler(

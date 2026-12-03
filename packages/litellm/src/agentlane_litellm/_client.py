@@ -9,6 +9,10 @@ from typing import Any, cast
 import litellm
 import structlog
 from litellm import CustomStreamWrapper
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+    get_llm_provider,
+)
 from pydantic import BaseModel
 
 from agentlane.models import (
@@ -154,6 +158,27 @@ async def _litellm_astream_completion(
     return cast(ModelResponse | CustomStreamWrapper, await acompletion(**kwargs))
 
 
+def _model_provider(arguments: dict[str, Any]) -> str:
+    """Resolve routing without starting provider authentication."""
+    model = arguments["model"]
+    custom_provider = arguments.get("custom_llm_provider")
+
+    # Completion resolves one alias before selecting a provider.
+    if litellm.model_alias_map and model in litellm.model_alias_map:
+        model = litellm.model_alias_map[model]
+
+    # These providers start OAuth in the SDK resolver; metadata needs no login.
+    declared = declared_authenticating_provider(model, custom_provider)
+    if declared is not None:
+        return declared
+
+    return get_llm_provider(
+        model=model,
+        custom_llm_provider=custom_provider,
+        api_base=arguments.get("api_base") or arguments.get("base_url"),
+    )[1]
+
+
 class Factory(BaseFactory[TResponseType]):
     """Factory for creating LLM clients of the same model class. All
     clients created using this factory will share the same common
@@ -236,6 +261,7 @@ class Client(Model[TResponseType]):
         # Note: max_retries/num_retries=0 disables litellm's internal retry.
         # We handle retries ourselves via the retry_on_errors decorator.
         self._common_params = {
+            "model": self._model,
             "api_key": config.api_key,
             "base_url": config.base_url,
             "timeout": config.timeout,
@@ -278,16 +304,17 @@ class Client(Model[TResponseType]):
 
         conversation: list[MessageDict] = [*messages]
         schema_retry_count = 0
+        model = (extra_call_args or {}).get("model", self._common_params["model"])
 
         if parent_span is not None:
-            parent_span.span_data.model = self._model
+            parent_span.span_data.model = model
             parent_span.span_data.model_config = self._trace_settings
             span_ctx: contextlib.AbstractContextManager[Span[Any]] = (
                 contextlib.nullcontext(parent_span)
             )
         else:
             span_ctx = generation_span(
-                model=self._model,
+                model=model,
                 model_config=self._trace_settings,
                 disabled=self._tracing.is_disabled(),
             )
@@ -421,16 +448,17 @@ class Client(Model[TResponseType]):
                 raise ValueError(NATIVE_RESPONSES_HISTORY_ERROR)
 
             trace_events: list[dict[str, Any]] = []
+            model = (extra_call_args or {}).get("model", self._common_params["model"])
 
             if parent_span is not None:
-                parent_span.span_data.model = self._model
+                parent_span.span_data.model = model
                 parent_span.span_data.model_config = self._trace_settings
                 span_ctx: contextlib.AbstractContextManager[Span[Any]] = (
                     contextlib.nullcontext(parent_span)
                 )
             else:
                 span_ctx = generation_span(
-                    model=self._model,
+                    model=model,
                     model_config=self._trace_settings,
                     disabled=self._tracing.is_disabled(),
                 )
@@ -525,6 +553,16 @@ class Client(Model[TResponseType]):
                 for key in output_keys:
                     call_args.pop(key, None)
             call_args.update(extra_call_args)
+
+        # A model choice must not redirect shared credentials or task content.
+        # Keep this boundary even when the caller configured a fixed endpoint.
+        if call_args["model"] != self._common_params["model"] and _model_provider(
+            call_args
+        ) != _model_provider(self._common_params):
+            raise ValueError(
+                "A model override must use the configured LiteLLM provider. "
+                "Configure a separate client to use another provider."
+            )
 
         # If max_retries is greater than 0, set it to 0
         # This is to disable retries for the LiteLLM call and
@@ -788,7 +826,6 @@ class Client(Model[TResponseType]):
             if self._rate_limiter is not None:
                 async with self._rate_limiter:
                     result = await _litellm_acompletion(
-                        model=self._model,
                         messages=provider_messages(messages),
                         **call_args,
                     )
@@ -800,7 +837,6 @@ class Client(Model[TResponseType]):
                     return result
 
             return await _litellm_acompletion(
-                model=self._model,
                 messages=provider_messages(messages),
                 **call_args,
             )
@@ -828,7 +864,6 @@ class Client(Model[TResponseType]):
         )
         async def _llm_call() -> ModelResponse | CustomStreamWrapper:
             return await _litellm_astream_completion(
-                model=self._model,
                 messages=provider_messages(messages),
                 **call_args,
             )

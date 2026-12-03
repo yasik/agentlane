@@ -222,6 +222,84 @@ def test_native_options_do_not_mutate_caller_values() -> None:
     assert create.call_args.kwargs["service_tier"] == "priority"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_concurrent_model_overrides_preserve_client_and_trace(
+    streaming: bool,
+) -> None:
+    original_provider = get_trace_provider()
+    provider = DefaultTraceProvider()
+    processor = _CollectingTracingProcessor()
+    provider.register_processor(processor)
+    set_trace_provider(provider)
+    client = ResponsesClient(
+        Config(api_key="test-key", model="parent-model", tracing=ModelTracing.ENABLED),
+        reasoning_effort="low",
+        service_tier="priority",
+    )
+    requests: list[dict[str, Any]] = []
+
+    async def create(**kwargs: Any) -> object:
+        requests.append(kwargs)
+        await asyncio.sleep(0)
+        response = _make_response("done")
+        if streaming:
+            return _FakeAsyncStream(
+                [
+                    ResponseCompletedEvent.model_construct(
+                        type="response.completed", response=response
+                    ),
+                ]
+            )
+        return response
+
+    cast(Any, client)._openai_client.responses.create = create
+
+    async def call(arguments: dict[str, Any] | None) -> None:
+        messages: list[MessageDict] = [{"role": "user", "content": "Solve it"}]
+        if streaming:
+            events = [
+                event
+                async for event in client.stream_response(
+                    messages, extra_call_args=arguments
+                )
+            ]
+            assert events[-1].kind == ModelStreamEventKind.COMPLETED
+        else:
+            await client.get_response(messages, extra_call_args=arguments)
+
+    arguments = [
+        {"model": "child-a", "reasoning_effort": "medium"},
+        {"model": "child-b", "reasoning_effort": "high"},
+    ]
+    try:
+        with trace("model-overrides"):
+            await asyncio.gather(*(call(args) for args in arguments))
+            await call(None)
+    finally:
+        set_trace_provider(original_provider)
+
+    assert [
+        (request["model"], request["reasoning"]["effort"]) for request in requests
+    ] == [
+        ("child-a", "medium"),
+        ("child-b", "high"),
+        ("parent-model", "low"),
+    ]
+    assert all(request["service_tier"] == "priority" for request in requests)
+    assert client.get_model() == "parent-model"
+    assert arguments == [
+        {"model": "child-a", "reasoning_effort": "medium"},
+        {"model": "child-b", "reasoning_effort": "high"},
+    ]
+    spans = [span for span in processor.spans if span.span_data.type == "generation"]
+    assert [span.span_data.model for span in spans] == [
+        "child-a",
+        "child-b",
+        "parent-model",
+    ]
+
+
 def test_quota_failure_keeps_sdk_error_without_retry() -> None:
     client = ResponsesClient(Config(api_key="test-key", model="test"))
     error = RateLimitError(
