@@ -1,0 +1,11 @@
+# Run from the repository root. Supply --agent and --model on the command line.
+n_attempts: 1
+n_concurrent_trials: 1
+jobs_dir: evals/jobs
+retry:
+  max_retries: 0
+datasets:
+  - path: evals/tasks
+environment:
+  type: docker
+  delete: true

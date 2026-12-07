@@ -1,0 +1,11 @@
+{
+  "calls": [
+    {
+      "name": "agent",
+      "arguments": {
+        "model": "Model_k2",
+        "reasoning_effort": null
+      }
+    }
+  ]
+}

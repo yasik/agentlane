@@ -1,0 +1,38 @@
+{
+  "system": "Use the available tools when the user asks for weather or temperature conversion. For other requests, answer directly. Do not invent weather observations.",
+  "tools": [
+    {
+      "name": "lookup_weather",
+      "description": "Look up the current weather for a city.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string",
+            "description": "The city requested by the user."
+          }
+        },
+        "required": [
+          "city"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "convert_temperature",
+      "description": "Convert a temperature from Celsius to Fahrenheit.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "celsius": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "celsius"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+schema_version = "1.4"
+
+[task]
+name = "agentlane/greet-without-tools"
+description = "Answer a greeting without a tool call"
+
+[agent]
+timeout_sec = 120
+
+[environment]
+docker_image = "python:3.12-slim"
+
+[verifier]
+timeout_sec = 30

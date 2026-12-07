@@ -1,0 +1,11 @@
+{
+  "calls": [
+    {
+      "name": "agent",
+      "arguments": {
+        "model": "Model_r7",
+        "reasoning_effort": "high"
+      }
+    }
+  ]
+}

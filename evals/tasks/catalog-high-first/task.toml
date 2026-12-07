@@ -1,0 +1,14 @@
+schema_version = "1.4"
+
+[task]
+name = "agentlane/catalog-high-first"
+description = "Select high effort from the first catalog entry"
+
+[agent]
+timeout_sec = 120
+
+[environment]
+docker_image = "python:3.12-slim"
+
+[verifier]
+timeout_sec = 30

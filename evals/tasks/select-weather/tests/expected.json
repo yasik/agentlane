@@ -1,0 +1,10 @@
+{
+  "calls": [
+    {
+      "name": "lookup_weather",
+      "arguments": {
+        "city": "Prague"
+      }
+    }
+  ]
+}

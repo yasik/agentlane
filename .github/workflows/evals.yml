@@ -1,0 +1,57 @@
+name: Tool-call evals
+
+on:
+  pull_request:
+    paths:
+      - 'evals/**'
+      - '.github/workflows/evals.yml'
+      - 'src/agentlane/models/**'
+      - 'packages/litellm/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'Makefile'
+  workflow_dispatch:
+    inputs:
+      model:
+        description: LiteLLM model identifier
+        required: true
+        default: openai/gpt-4.1-nano
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+      - run: make eval-sync
+      - run: make eval-check
+
+  live:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57 # v8.0.0
+      - run: make eval-sync
+      - name: Run six model decisions
+        env:
+          EVAL_MODEL: ${{ inputs.model }}
+          PYTHONPATH: .
+          UV_PROJECT_ENVIRONMENT: evals/.venv
+          AGENTLANE_EVAL_API_KEY: ${{ secrets.AGENTLANE_EVAL_API_KEY }}
+        run: >-
+          uv run --no-sync harbor run --config evals/job.yaml
+          --agent evals.agent:ToolChoiceAgent --model "$EVAL_MODEL"
+          --ak api_key_env=AGENTLANE_EVAL_API_KEY
+      - name: Keep all trial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-call-evals
+          path: evals/jobs/

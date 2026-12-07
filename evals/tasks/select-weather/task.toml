@@ -1,0 +1,14 @@
+schema_version = "1.4"
+
+[task]
+name = "agentlane/select-weather"
+description = "Select the weather tool and copy the requested city"
+
+[agent]
+timeout_sec = 120
+
+[environment]
+docker_image = "python:3.12-slim"
+
+[verifier]
+timeout_sec = 30

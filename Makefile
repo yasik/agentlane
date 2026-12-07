@@ -21,8 +21,8 @@ sync-upgrade:
 format: format-python format-ts
 
 format-python:
-	uv run isort src packages tests .agents/skills/release/scripts
-	uv run black src packages tests .agents/skills/release/scripts
+	uv run isort src packages tests evals .agents/skills/release/scripts
+	uv run black src packages tests evals .agents/skills/release/scripts
 
 format-ts:
 	cd $(TS_BRIDGE_DIR) && bun run format
@@ -30,9 +30,9 @@ format-ts:
 lint: lint-python lint-ts lint-static
 
 lint-python:
-	uv run isort --check-only src packages tests .agents/skills/release/scripts
-	uv run black --check src packages tests .agents/skills/release/scripts
-	uv run ruff check src packages tests .agents/skills/release/scripts
+	uv run isort --check-only src packages tests evals .agents/skills/release/scripts
+	uv run black --check src packages tests evals .agents/skills/release/scripts
+	uv run ruff check src packages tests evals .agents/skills/release/scripts
 	uv run pyright
 
 lint-static:
@@ -84,3 +84,14 @@ check-ts: lint-ts typecheck-ts test-ts build-ts
 
 tree:
 	find . -maxdepth 4 -type d | sort
+
+.PHONY: eval-sync eval-check
+
+eval-sync:
+	UV_PROJECT_ENVIRONMENT=evals/.venv uv sync --locked --extra litellm
+	uv pip install --python evals/.venv/bin/python --no-deps -r evals/requirements.txt
+	uv pip check --python evals/.venv/bin/python
+
+eval-check:
+	UV_PROJECT_ENVIRONMENT=evals/.venv uv run --no-sync pyright --project evals/pyrightconfig.json
+	UV_PROJECT_ENVIRONMENT=evals/.venv uv run --no-sync python -m pytest evals/tests

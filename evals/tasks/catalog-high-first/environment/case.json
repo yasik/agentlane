@@ -1,0 +1,40 @@
+{
+  "system": "Configure one helper using only the available model-to-effort choices in the tool schema. Copy the model identifier exactly. Return model and reasoning_effort as separate tool arguments. If no model supports the requested effort, do not call the tool and explain briefly.",
+  "tools": [
+    {
+      "name": "agent",
+      "description": "Configure a fresh helper with a model and reasoning effort.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "enum": [
+              "Model_r7",
+              "Model_k2"
+            ],
+            "description": "Select the model using the requested effort. For \"high\" effort, use \"Model_r7\". For \"low\" effort, use \"Model_k2\". If no model supports the requested effort, do not call this tool."
+          },
+          "reasoning_effort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              null
+            ],
+            "description": "The effort requested by the user. It must be allowed for the selected model according to the model field description."
+          }
+        },
+        "required": [
+          "model",
+          "reasoning_effort"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

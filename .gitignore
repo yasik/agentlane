@@ -34,6 +34,7 @@ node_modules/
 # tmp
 docs/plans/*
 src/agentlane/harness/memory
+evals/jobs/
 
 # AI
 .superset
