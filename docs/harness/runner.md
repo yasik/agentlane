@@ -101,6 +101,12 @@ queued run input
 The lifecycle owns queueing and persistence around this loop. The runner owns
 the loop itself.
 
+The generic `agent` tool accepts explicit helper model and effort settings;
+see [agent](./tools/agent.md#model-and-effort). Child delivery uses `Task.bind()`
+to register each configured instance by its exact ID before sending input.
+Cancellation detected before binding prevents construction. An abort after
+binding can leave the child registered for the runtime's lifetime.
+
 ## Prepared Turns And Shims
 
 Before each model call, the runner works from one

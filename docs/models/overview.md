@@ -207,6 +207,19 @@ That is why `Config` stays narrow. It covers shared networking and control-plane
 concerns. Model-specific options are passed through per-call arguments instead
 of being forced into one large global settings object.
 
+The LiteLLM and OpenAI Responses adapters accept a per-call `model` argument.
+It overrides the configured model for that request and preserves the shared
+client configuration. Use model names accepted by the configured adapter and
+endpoint. Generic [helper agents](../harness/tools/agent.md#model-and-effort)
+use this argument to apply the model named in a tool call.
+
+LiteLLM model overrides must keep the configured provider. The adapter rejects
+a provider change before sending a request, even with a fixed `base_url`.
+This check uses the provider after LiteLLM model aliases are resolved.
+OpenRouter model families can change through the same provider prefix, such as
+`openrouter/anthropic/<model-id>` and `openrouter/openai/<model-id>`. Use a
+separate client to select another provider.
+
 ### OpenAI Responses adapter
 
 `agentlane_openai.ResponsesClient` delegates requests to the native OpenAI SDK.
@@ -365,7 +378,9 @@ a saved snapshot.
 
 WebSocket mode uses harness runs or `stream_response(...)` inside
 `async with model.open_run() as active_model`. Direct `get_response(...)`
-is not supported in this mode. Live harness runs own `previous_response_id`
+is not supported in this mode. Each run has its own connection. The first
+request sets the model for that run; later requests cannot change it.
+Live harness runs own `previous_response_id`
 and reject separate `conversation`, `context_management`, `background`,
 `stream`, and `stream_id` options. A history replacement requires a fresh
 request and is rejected while accepted steering is pending or an automatic

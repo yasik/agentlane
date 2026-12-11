@@ -58,6 +58,22 @@ class DefaultAgentToolInput(BaseModel):
             "and expected output."
         ),
     )
+    model: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Exact model name for the helper, using its configured provider. "
+            "Omit to use the configured default."
+        ),
+    )
+    reasoning_effort: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Reasoning effort supported by the requested model, such as low, medium, "
+            "or high. Omit to use the configured default."
+        ),
+    )
 
 
 def normalize_delegation_tool_name(value: str) -> str:

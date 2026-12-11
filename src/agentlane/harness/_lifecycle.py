@@ -227,7 +227,7 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
     """Declarative tool schema for one generic spawned helper agent.
 
     The model sees one normal tool, typically named ``agent``. Its arguments
-    define the delegated helper's name and task instruction. The runner
+    define the helper's name, task, and optional model and effort. The runner
     parses those arguments into ``DefaultAgentToolInput`` and sends the task
     instruction to the spawned child agent.
     """

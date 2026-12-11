@@ -254,7 +254,9 @@ class ResponsesClient(Model[TResponseType]):
 
         # Common parameters for API calls
         self._request_adapter = RequestAdapter(
-            kwargs, self._enforce_structured_output, self._async_tools
+            {"model": self._model, **kwargs},
+            self._enforce_structured_output,
+            self._async_tools,
         )
 
     @contextlib.asynccontextmanager
@@ -268,7 +270,7 @@ class ResponsesClient(Model[TResponseType]):
         async with self._openai_client.responses.connect(max_retries=0) as connection:
             bound = copy(self)
             session = ResponsesSession(
-                connection, self._model, self._async_tools, self._record_stream_response
+                connection, self._async_tools, self._record_stream_response
             )
             bound._session = session
             try:
@@ -315,7 +317,9 @@ class ResponsesClient(Model[TResponseType]):
         Args:
             messages: List of messages in OpenAI Chat Completions format.
                 These are converted to Responses API input format.
-            extra_call_args: Additional arguments to pass to the API call.
+            extra_call_args: Additional arguments to pass to the API call. A model
+                override uses the existing connection settings without changing
+                the configured client.
             schema: Optional Pydantic model or OutputSchema for structured output.
             tools: Optional tools configuration for function calling.
             cancellation_token: Optional cancellation token.
@@ -336,14 +340,16 @@ class ResponsesClient(Model[TResponseType]):
         conversation_input = messages_to_input(messages)
         schema_retry_count = 0
 
-        with self._generation_span(parent_span, messages) as span_generation:
-            output_schema = resolve_output_schema(schema)
-            call_args = self._request_adapter.build_call_args(
-                extra_call_args=extra_call_args,
-                schema=output_schema,
-                tools=tools,
-            )
+        output_schema = resolve_output_schema(schema)
+        call_args = self._request_adapter.build_call_args(
+            extra_call_args=extra_call_args,
+            schema=output_schema,
+            tools=tools,
+        )
 
+        with self._generation_span(
+            parent_span, messages, call_args["model"]
+        ) as span_generation:
             while True:
                 LOGGER.debug(
                     "Responses API call started",
@@ -456,13 +462,15 @@ class ResponsesClient(Model[TResponseType]):
             trace_events: list[dict[str, Any]] = []
             stream: AsyncStream[ResponseStreamEvent] | None = None
 
-            with self._generation_span(parent_span, messages) as span_generation:
-                call_args = self._request_adapter.build_call_args(
-                    extra_call_args=extra_call_args,
-                    schema=schema,
-                    tools=tools,
-                )
+            call_args = self._request_adapter.build_call_args(
+                extra_call_args=extra_call_args,
+                schema=schema,
+                tools=tools,
+            )
 
+            with self._generation_span(
+                parent_span, messages, call_args["model"]
+            ) as span_generation:
                 LOGGER.debug(
                     "Responses API stream started",
                 )
@@ -536,7 +544,7 @@ class ResponsesClient(Model[TResponseType]):
         input_data = session.prepare_input(messages, call_args)
 
         # Keep tracing and rate limits scoped to this logical response.
-        with self._generation_span(parent_span, messages) as span:
+        with self._generation_span(parent_span, messages, call_args["model"]) as span:
             async with contextlib.AsyncExitStack() as scope:
                 if self._rate_limiter is not None:
                     await scope.enter_async_context(self._rate_limiter)
@@ -614,7 +622,6 @@ class ResponsesClient(Model[TResponseType]):
         async def _api_call() -> AsyncStream[ResponseStreamEvent]:
             stream: AsyncStream[ResponseStreamEvent] = (
                 await self._openai_client.responses.create(
-                    model=self._model,
                     input=cast(ResponseInputParam, input_data),
                     stream=True,
                     **call_args,
@@ -657,7 +664,6 @@ class ResponsesClient(Model[TResponseType]):
                 result = cast(
                     OpenAIResponse,
                     await self._openai_client.responses.create(
-                        model=self._model,
                         input=cast(ResponseInputParam, input_data),
                         **call_args,
                     ),
@@ -740,16 +746,17 @@ class ResponsesClient(Model[TResponseType]):
         self,
         parent_span: Span[Any] | None,
         messages: list[MessageDict],
+        model: str,
     ) -> Generator[Span[Any], None, None]:
         if parent_span is not None:
-            parent_span.span_data.model = self._model
+            parent_span.span_data.model = model
             parent_span.span_data.model_config = self._trace_settings
 
         span_context = (
             contextlib.nullcontext(parent_span)
             if parent_span is not None
             else generation_span(
-                model=self._model,
+                model=model,
                 model_config=self._trace_settings,
                 disabled=self._tracing.is_disabled(),
             )

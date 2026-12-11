@@ -13,6 +13,48 @@ Model-facing call parameters (the arguments the model sets per call):
 
 1. `name: str`
 2. `task: str`
+3. `model: str | None = None`
+4. `reasoning_effort: str | None = None`
+
+## Model and effort
+
+A prompt can request a specific helper model and effort. The parent supplies
+those values in the `agent` call:
+
+```json
+{
+  "name": "Helper",
+  "task": "Solve the problem and return the result.",
+  "model": "provider/model-name",
+  "reasoning_effort": "medium"
+}
+```
+
+The helper reuses the tool's configured client, or the parent's client if no
+tool client is set. Its backend, credentials, endpoint, timeout, and rate
+limiter stay the same. The requested model must be available through that
+client. Use the adapter's model names: for example,
+`openrouter/anthropic/<model-id>` with LiteLLM, or an API model or deployment
+name on the configured OpenAI endpoint.
+
+LiteLLM rejects a model override that changes the configured provider, including
+when the client has a fixed `base_url`. An OpenRouter client can use different
+model families through `openrouter/anthropic/<model-id>` and
+`openrouter/openai/<model-id>`. To use another provider, configure a separate
+client on the tool with `agent_tool(model=client)` or
+`DefaultAgentTool(model=client)`.
+
+Child arguments come from `model_args`, or from the parent when `model_args`
+is unset. Explicit `model` and `reasoning_effort` values replace those
+arguments in a copy of the child settings. The shared client and parent
+settings remain unchanged, including during parallel helper calls. Omitted
+or null values preserve the defaults. Supported effort values depend on the
+model and provider. Both fields accept nonempty strings or null.
+
+The runner binds the configured child to its exact agent ID. Later messages to
+that live child reuse its configuration. Child shims can still adjust request
+arguments. See the runnable
+[model settings example](../../../examples/harness/agent_model_settings/README.md).
 
 ## Permissions
 

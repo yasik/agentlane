@@ -1402,15 +1402,26 @@ class RunLoop:
             return AGENT_THREAD_LIMIT_REACHED
 
         try:
+            # Apply explicit helper settings without changing shared defaults.
+            child_model_args = (
+                dict(tool_definition.model_args)
+                if tool_definition.model_args is not None
+                else _model_args(self.runner_task)
+            )
+            for key, value in (
+                ("model", parsed_input.model),
+                ("reasoning_effort", parsed_input.reasoning_effort),
+            ):
+                if value is not None:
+                    if child_model_args is None:
+                        child_model_args = {}
+                    child_model_args[key] = value
+
             child_descriptor = AgentDescriptor(
                 name=parsed_input.name,
                 model=tool_definition.model or self.model,
                 instructions=tool_definition.resolved_instructions(),
-                model_args=(
-                    dict(tool_definition.model_args)
-                    if tool_definition.model_args is not None
-                    else _model_args(self.runner_task)
-                ),
+                model_args=child_model_args,
                 schema=tool_definition.output_schema,
                 tools=tool_definition.tools,
                 shims=_child_shims(

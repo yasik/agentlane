@@ -1,5 +1,6 @@
 """Create child agents and deliver delegated input through the harness runtime."""
 
+import asyncio
 from collections.abc import Callable
 from typing import Any, Protocol, runtime_checkable
 
@@ -47,14 +48,14 @@ class AgentDelivery:
         run_input: RunInput,
         parent_tools: Tools | None,
     ) -> DeliveryOutcome:
-        """Register the child factory and deliver input through runtime messaging."""
-        self._runtime().register_factory(
-            recipient.type.value,
-            type(self.agent).create_factory(
-                runner=self.runner,
-                descriptor=descriptor,
-                parent_tools=parent_tools,
-            ),
+        """Bind the child's configuration to its exact id, then deliver input."""
+        self._check_cancelled()
+        type(self.agent).bind(
+            self._runtime(),
+            recipient,
+            runner=self.runner,
+            descriptor=descriptor,
+            parent_tools=parent_tools,
         )
 
         return await self.agent.send_message(
@@ -74,6 +75,7 @@ class AgentDelivery:
         control_stream: BaseRunStream[Any] | None,
     ) -> RunResult:
         """Transfer the run locally to another agent and stream its events."""
+        self._check_cancelled()
         runtime = self._runtime()
         bound_agent = type(self.agent).bind(
             runtime,
@@ -115,5 +117,10 @@ class AgentDelivery:
 
         raise RuntimeError(
             "Harness sub-agent delegation requires an engine that supports "
-            "runtime factory registration."
+            "runtime instance registration."
         )
+
+    def _check_cancelled(self) -> None:
+        """Do not construct a child for a delivery already cancelled."""
+        if self.cancellation_token is not None and self.cancellation_token.is_cancelled:
+            raise asyncio.CancelledError
