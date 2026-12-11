@@ -286,7 +286,7 @@ Payload-free tracing excludes native input and output.
 ### Steering and async tools
 
 The adapter uses OpenAI SDK `3.31.0`. The LiteLLM extras use the official
-development release `1.107.0.dev2`, which accepts SDK 3. HTTP is the default
+release `1.108.30`, which accepts SDK 3. HTTP is the default
 transport. Steering requires `websocket=True` and a model and account that
 support the provider feature.
 

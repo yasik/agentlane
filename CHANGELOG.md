@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.28.0] - 2026-12-10
+
+You can now choose how workspace tools run Bash commands.
+
+### Added
+
+- Pass a custom Bash executor to `WorkspaceToolsShim` with the `bash_executor` argument (9eeb39c).
+
+### Fixed
+
+- The LiteLLM extras now use version `1.108.30` because PyPI no longer serves the previous development release (v0.28.0).
+- The LiteLLM client clears unknown `service_tier` strings so that it can validate responses from providers such as OpenRouter (9eeb39c).
+
 ## [0.27.0] - 2026-11-29
 
 Harness traces now show how long each model call took and which tools it requested.
@@ -497,7 +512,8 @@ AgentLane `0.3.0` is the initial public release. It ships the runtime and distri
 
 - Final pre-release cleanup removed dead code and added repo-level `vulture` configuration for ongoing dead-code checks ([`f009e5d`](https://github.com/yasik/agentlane/commit/f009e5d523a84d3e6747329522582d3196906534))
 
-[Unreleased]: https://github.com/yasik/agentlane/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/yasik/agentlane/compare/v0.28.0...HEAD
+[0.28.0]: https://github.com/yasik/agentlane/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/yasik/agentlane/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/yasik/agentlane/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/yasik/agentlane/compare/v0.24.0...v0.25.0

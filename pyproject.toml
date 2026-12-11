@@ -1,6 +1,6 @@
 [project]
 name = "agentlane"
-version = "0.27.0"
+version = "0.28.0"
 description = "An event-based runtime and messaging framework for AI agents."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -49,13 +49,13 @@ claude-agent-sdk = [
   "claude-agent-sdk==0.2.141",
 ]
 litellm = [
-  "litellm==1.107.0.dev2",
+  "litellm==1.108.30",
 ]
 openai = []
 all = [
   "braintrust>=0.0.168",
   "claude-agent-sdk==0.2.141",
-  "litellm==1.107.0.dev2",
+  "litellm==1.108.30",
   "mcp>=2.2,<3",
 ]
 mcp = [
