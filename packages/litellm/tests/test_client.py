@@ -644,3 +644,62 @@ def test_litellm_client_stream_response_traces_serialized_events(
     assert generation_spans[0].span_data.events is not None
     assert generation_spans[0].span_data.events[0]["kind"] == "text_delta"
     assert generation_spans[0].span_data.events[-1]["kind"] == "completed"
+
+
+def test_litellm_client_sanitizes_non_openai_service_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-OpenAI upstream service_tier strings (e.g. 'asap') must normalize to None."""
+    client = Client(
+        Config(
+            api_key="test-key",
+            model="openrouter/deepseek/deepseek-v4.1-flash-1017",
+            tracing=ModelTracing.DISABLED,
+        )
+    )
+
+    class _FakeRawResp:
+        def __init__(self, service_tier: str | None) -> None:
+            self._service_tier = service_tier
+            self.choices: list[Any] = []
+            self.usage = None
+
+        def model_dump(self, *, mode: str = "json") -> dict[str, Any]:
+            _ = mode
+            return {
+                "id": "chatcmpl_tier",
+                "object": "chat.completion",
+                "created": 1234567890,
+                "model": "deepseek/deepseek-v4.1-flash-1017",
+                "service_tier": self._service_tier,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                        "logprobs": None,
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                },
+            }
+
+    monkeypatch.setattr(
+        litellm, "acompletion", AsyncMock(return_value=_FakeRawResp("asap"))
+    )
+    sanitized = asyncio.run(
+        client.get_response(messages=[{"role": "user", "content": "ping"}])
+    )
+    assert sanitized.service_tier is None
+    assert sanitized.choices[0].message.content == "ok"
+
+    monkeypatch.setattr(
+        litellm, "acompletion", AsyncMock(return_value=_FakeRawResp("auto"))
+    )
+    preserved = asyncio.run(
+        client.get_response(messages=[{"role": "user", "content": "ping"}])
+    )
+    assert preserved.service_tier == "auto"

@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ..shims import BoundShim, Shim, ShimBindingContext
+from ._bash_executor import BashExecutor
 from ._constants import DEFAULT_WORKSPACE_TOOLS_SHIM_NAME
 from ._permissions import ToolApprovalCallback, ToolPermissionPolicy
 from ._shim import HarnessToolsShim, base_harness_tools
@@ -21,6 +22,7 @@ class WorkspaceToolsShim(Shim):
         self,
         root: str | Path,
         *,
+        bash_executor: BashExecutor | None = None,
         permissions: ToolPermissionPolicy | None = None,
         approval_callback: ToolApprovalCallback | None = None,
         include: Iterable[str] | None = None,
@@ -31,6 +33,7 @@ class WorkspaceToolsShim(Shim):
         self._name = name
         definitions = base_harness_tools(
             cwd=self._root,
+            bash_executor=bash_executor,
             permissions=permissions,
             approval_callback=approval_callback,
             include=include,

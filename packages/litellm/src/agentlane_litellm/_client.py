@@ -958,6 +958,20 @@ class Client(Model[TResponseType]):
         This ensures strict type conformance and catches any schema mismatches.
         """
         data = cast(dict[str, Any], cast(Any, resp).model_dump(mode="json"))
+
+        # Some OpenRouter upstream providers return non-OpenAI service_tier strings
+        # (for example "asap") that fail ChatCompletion's strict Literal validation.
+        service_tier = data.get("service_tier")
+        if service_tier is not None and service_tier not in {
+            "auto",
+            "default",
+            "flex",
+            "scale",
+            "priority",
+            "fast",
+        }:
+            data["service_tier"] = None
+
         return ModelResponse.model_validate(data)
 
     def _validate_response_format(self, response_format: ResponseFormat | None) -> None:
