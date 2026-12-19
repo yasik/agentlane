@@ -1,7 +1,9 @@
 # Topologies: design for review
 
-Status: design approved for Stage 1, with communication revisions from its review.
-Implementation approval remains stage-specific; later stages have not started.
+Status: Stage 1 is committed. Stage 2 is authorized on `yasik/agent-environments`
+with paths and permissions as its scope. The application owns environment
+setup and lifecycle; the Docker implementation has been removed. Later stages
+have not started. See [Stage 2](agent-environments-stage-2.md).
 The [confirmed requirements](topologies.md#confirmed-scope) are the source of
 scope. Names, defaults, and mechanisms below are proposals unless already agreed.
 This design uses current AgentLane contracts and official provider documentation.
@@ -14,11 +16,10 @@ A topology owns membership, permitted delegation, task limits, completion, and
 retained results. The existing agent and runner continue to own model turns,
 tool execution, conversation state, and events.
 
-Keep environment placement outside the topology. The caller supplies one async
-context function that obtains a ready environment for an agent and releases it
-under the caller's policy. The topology controls when that context is needed.
-This permits prepared SPACE sandboxes and later Harbor integration without
-embedding either provider's lifecycle into topology logic.
+The application supplies tools configured for each agent's environment.
+AgentLane uses their paths, executors, and permission policies. The application
+owns provisioning, isolation, transport, and resource lifecycle. No topology API
+prescribes images, mounts, reserved directories, or an acquisition context.
 
 Keep communication independent: a generic durable HTTP server, a client, and
 four tools. The optional relay applies the agreed communication rules. The
@@ -28,8 +29,8 @@ topology owns unanimous completion; the server does not interpret task success.
 | --- | --- |
 | Model loop, tool execution, agent state | Existing harness |
 | Membership, limits, delegation, completion, result collection | `agentlane.topologies` |
-| Per-agent environment request and path access values | `agentlane.harness.sandboxes` |
-| Provisioning, path enforcement, process cleanup, scratch retention | Caller-supplied environment context; provider-specific setup |
+| Working paths and tool permission checks | Existing harness tools and permission interfaces |
+| Provisioning, OS isolation, transport, process cleanup, scratch retention | Application |
 | Channel/message types, HTTP client, ordinary communication tools | `agentlane.topologies.communication` |
 | Standalone server, database, process entry point, container recipe | `packages/communication/src/agentlane_comms` |
 | Optional swarm message policy | `agentlane.topologies.relay` |
@@ -47,7 +48,8 @@ topology is used once; a second execution raises a clear error. Repeated work
 within that execution retains agent state where the topology requires it.
 
 These are proposed client examples, not runnable APIs in the current checkout.
-`model`, `lead_model`, `worker_model`, and `open_environment` are caller-supplied.
+`model`, `lead_model`, and `worker_model` are caller-supplied.
+Per-agent tool binding is omitted here until its API is reviewed in Stage 3.
 The communication server is already running in a separate process or container.
 
 ```python
@@ -58,19 +60,11 @@ from agentlane.topologies import (
     create_role,
     create_swarm,
 )
-from agentlane.harness.sandboxes import PathAccess
-
-shared_inputs = [
-    PathAccess(source="/datasets/study", path="/inputs", access="read"),
-]
-
 swarm = create_swarm(
     goal="Explain the conflicting measurements and publish supporting evidence.",
     acceptance_criteria="Compare the supplied records and state uncertainty.",
     model=model,
     population=3,
-    paths=shared_inputs,
-    environment=open_environment,
     communication_url="http://127.0.0.1:8090",
     output_dir="./runs/study-001",
     limits=Limits(wall_seconds=900, model_calls=300),
@@ -81,8 +75,8 @@ print(result.status, result.final_output)
 ```
 
 Every factory also accepts the existing `tools` configuration and `shims`, plus
-`agent_type=DefaultAgent`. These configure host-side custom behavior. Environment
-tools come from the environment context. The topology builds ordinary
+`agent_type=DefaultAgent`. Applications configure tool paths, execution, and
+permissions through existing tool definitions. The topology builds ordinary
 `AgentDescriptor` values; it does not introduce a parallel descriptor type.
 A compatible subclass must accept the standard constructor dependencies and
 execute through the supplied descriptor, runner, and public event interface.
@@ -93,8 +87,6 @@ centralized = create_centralized(
     coordinator_model=lead_model,
     worker_model=worker_model,
     max_population=4,  # Lead plus at most three active workers.
-    paths=shared_inputs,
-    environment=open_environment,
     output_dir="./runs/centralized-001",
 )
 
@@ -128,8 +120,6 @@ review = create_role(
 hierarchy = create_hierarchical(
     goal="Produce an evidence-backed account of the measurement differences.",
     coordinator_model=lead_model,
-    paths=shared_inputs,
-    environment=open_environment,
     communication_url="http://127.0.0.1:8090",
     output_dir="./runs/hierarchy-001",
 ).add_roles(analysis, review)
@@ -141,186 +131,64 @@ Each role entry names one persistent agent. Names must be unique across the
 declared tree. Role builders accept local tools and shims; omitted model settings
 inherit from the parent role. Shared tool definitions are composed with explicit
 role-local definitions; duplicate tool names are rejected rather than silently
-overridden. Shared shims bind separately for each agent. Environment tools are
-always constructed per agent and never inherited from a parent environment.
+overridden. Shared shims bind separately for each agent. Each agent receives its
+own caller-configured tools and policies; delegation must not copy a parent's
+private tool configuration.
 Builders can change configuration until execution starts, then it is frozen.
 The declared tree determines hierarchy population; do not add another ambiguous
 `N` parameter. It also supplies reporting context, while delegation can target
 any declared role.
 
-## 3. Sandbox lifecycle and path policies
+## 3. Paths, permissions, and environment ownership
 
-### One acquisition boundary
+The application chooses and manages the environment. AgentLane receives tools
+configured to work there. Reuse `BashExecutor`, `ToolPermissionPolicy`, file
+reader/writer interfaces, `base_harness_tools`, and `HarnessToolsShim`. No new
+`EnvironmentRequest`, `PathAccess`, or environment acquisition API is required.
 
-The proposed public boundary is:
+Paths refer to the filesystem used by the configured tools. The framework does
+not translate host sources into guest mounts or reserve `/workspace`, `/published`,
+or `/tmp`. Applications can use those names, but choose their own layout.
+A custom Bash executor moves shell execution only; file tools must also be
+configured for the intended filesystem. The application supplies that integration.
 
-```text
-open_environment(request: EnvironmentRequest)
-    -> AsyncContextManager[Sequence[HarnessToolDefinition]]
-```
+The required access patterns remain:
 
-This is a signature sketch. The context yields the existing environment-tool
-definitions, not another shell or filesystem API. It must yield only after the
-requested access has been enforced. Unsupported policies fail before model work.
-
-`EnvironmentRequest` contains the stable agent ID, guest working directory,
-effective `PathAccess` list, and host run/publication destinations. `PathAccess`
-has a caller-owned source, an absolute guest path, and `read` or `read_write`
-access. The opener interprets the source in its deployment; the model sees only
-guest paths. The topology must not assume a source path exists on its own host.
-Host output destinations are separately identified and writable by the caller.
-Add no policy language beyond these two modes in the first release.
-
-The topology generates an agent's private `/workspace` and publication paths.
-Caller input mappings cannot replace those reserved paths. Validate overlapping
-caller mappings before acquiring resources. The intentional generated overlay
-for an agent's writable publication directory is the only initial exception.
-All contexts in a run receive the same publication source root, with stable
-agent subpaths. The opener maps those sources to the same storage, not independent
-copies. A lead opened before its workers must see their later publications.
-
-| Guest path | Swarm or hierarchy | Centralized |
+| Path purpose | Swarm or hierarchy | Centralized |
 | --- | --- | --- |
-| `/workspace` | Private read/write for this agent | Same |
-| `/inputs` in the example | Shared read-only input | Same |
-| `/published/<own-id>` | Read/write for this agent | Same |
-| `/published/<other-id>` | Read-only for other agents | Lead reads workers; workers have no peer access |
+| Private scratch | Read/write for its owner | Same |
+| Shared input | Read-only | Same |
+| Published output | Owner writes; peers read | Worker writes; lead reads |
 
-Policies apply to Bash as well as native file tools. A working directory, a
-prompt, or host-side file-tool checks alone cannot implement them. Provider
-configuration must prevent alternate paths and symlinks from bypassing access.
-Custom host tools remain trusted caller-supplied code and are outside this
-filesystem isolation promise.
+Reuse existing tool permission checks for these operations. The current
+`PathScopeToolPermissionPolicy` applies one operation set to all listed local
+paths. Per-path operation sets and logical storage paths require a narrow review
+of the existing permission module. Do not introduce a second permission system
+under topologies. The existing policy protocol permits application policies.
 
-### Acquisition, output preservation, and release
+A permission check can authorize a shell command; it cannot confine arbitrary
+shell effects. The application's operating-system configuration supplies any
+required process and filesystem isolation. AgentLane must not claim that setting
+a working directory or approving a command establishes that isolation.
 
-The topology reserves a centralized worker slot before acquisition. It opens the
-agent's context, binds its own environment tools, and starts the agent. A failed
-acquisition unwinds resources acquired by that context and releases the slot.
-Swarm environments must all be ready before peer model work starts. Hierarchy
-environments can open on first assignment and stay attached for the task.
-
-On exit, first stop the agent's model/tool activity. The environment context must
-then confirm that its commands can no longer change publications, preserve the
-publication area, and release only the resources it owns. If shutdown or export
-cannot be confirmed, report that failure and retain available recovery details.
-Do not delete the only remaining output copy. The caller's policy controls what
-happens to private scratch space.
-
-The preferred standalone layout stores publications in a durable task directory
-exposed with the permissions above. A remote provider may export them instead,
-but must provide the same live peer visibility and retention contract. Merely
-copying files at shutdown does not satisfy cross-peer reads during the run.
-
-Publications outlive a worker. Releasing a worker's active slot must not remove
-files the lead still needs. New workers get new identities and new writable
-publication directories, even when an underlying sandbox is reused. Reuse and
-reset of provider resources remain the opener's responsibility.
-
-The ownership rule is simple: borrowed resources are detached; resources created
-by the opener are released under its policy. The topology never deletes a
-caller-owned sandbox or shuts down a supplied communication server.
-
-### SPACE example and proof gate
-
-Existing `SpaceSandbox` attaches to a running sandbox. `space_harness_tools()`
-places environment tools there. Neither currently provisions path mappings,
-exports artifacts, nor proves filesystem access policy. `check()` verifies the
-tool environment and build, not the permissions in the table.
-
-Upstream SPACE documents separate writable sandbox filesystems and a supported
-API focused on lifecycle and command execution. The inspected documentation does
-not establish the shared-path setup required here. Treat it as a capability to
-prove, not as an available mount option. See the
-[SPACE architecture](https://github.com/perplexityai/SPACE/blob/main/docs/architecture.md)
-and [supported API](https://github.com/perplexityai/SPACE/blob/main/docs/api/index.md).
-
-The following sketch shows the boundary without inventing SPACE provider APIs.
-The two deployment helpers are caller code, not proposed AgentLane methods:
-
-```python
-from contextlib import asynccontextmanager
-from agentlane_space import space_harness_tools
-
-@asynccontextmanager
-async def open_environment(request):
-    # Caller setup acquires a sandbox with the requested paths already enforced.
-    async with acquire_prepared_space(request) as sandbox:
-        try:
-            await sandbox.check(cwd=request.cwd)
-            yield space_harness_tools(
-                sandbox,
-                cwd=request.cwd,
-                exclude=("agent",),
-            )
-        finally:
-            await finish_environment(sandbox, request)
-```
-
-`finish_environment` attempts command shutdown and publication preservation
-independently, so a stop failure does not skip collection of available evidence.
-An unconfirmed stop makes that evidence potentially changing, not a verified
-final export. `acquire_prepared_space` must retain the source if safe collection
-fails; it must not destroy publications on an exceptional exit. Preserve the
-original error and report cleanup errors alongside it.
-The standalone implementation stage must replace these sketch helpers with a
-documented, tested deployment recipe. Do not publish this sketch as a working
-SPACE integration.
-
-Before any topology depends on it, prove the layout with two prepared SPACE
-sandboxes and actual Bash and native file calls. The first proof uses no model.
-If supported SPACE setup cannot implement it with a small recipe, stop for a
-design amendment. Do not silently weaken isolation or promote Docker from P1.
+Topology execution owns agent membership, dispatch, cancellation, and retained
+results. It stops its own model and tool activity when work ends. The application
+owns external process cleanup, storage visibility, output retention, and sandbox
+release. Published outputs must remain available after a worker finishes. The
+later per-agent tool-binding API must preserve these requirements without taking
+over infrastructure lifecycle. No live sandbox recipe is a Stage 2 deliverable.
 
 ## 4. Harbor compatibility
 
-Harbor's external-agent interface permits the model loop to run outside the task
-environment and access it through `BaseEnvironment`. Its installed-agent path
-runs a CLI inside that environment. The external path fits this design; a task
-Dockerfile does not itself require nested sandboxes. See
-[Harbor custom agents](https://docs.harborframework.com/agents/custom-agents).
+Harbor integration remains a separate application adapter. It supplies tools
+for Harbor's environments and puts accepted outputs where task verification
+expects them. AgentLane does not build task images, clone environments, or create
+nested containers. The adapter owns any additional peer resources and cleanup.
 
-```text
-Harbor trial host
-  external AgentLane adapter
-    topology and model loops
-      environment context supplied by the adapter
-        peer environment A
-        peer environment B
-        peer environment C
-  Harbor-owned task environment
-    task services and final outputs for verification
-```
-
-This is a possible placement, not a claim that Harbor already provisions peer
-environments. Peer environments can be separate sibling or remote resources.
-The topology needs no Docker daemon access inside the task environment.
-
-The later adapter must preserve one Harbor trial and its grading contract:
-
-1. Receive the task instruction and Harbor-owned environment. Do not take over
-   deletion of that environment.
-2. Supply an opener that reproduces the task dependencies, services, data, and
-   path access for peers. A Dockerfile alone may not reproduce live task state.
-3. Run the topology under limits that fit within Harbor's deadline and leave
-   time for output collection. Account for all additional peer resources.
-4. Copy the accepted output files to the task locations expected by verification
-   before returning. The integration must define this mapping explicitly; a
-   report in a peer's private filesystem is insufficient.
-5. On trial cancellation, stop and release adapter-owned peers, preserve partial
-   evidence where possible, and leave Harbor's own resources to Harbor.
-
-Harbor supports task-defined sidecars, but that does not prove generic dynamic
-cloning of task environments. Separate verification receives declared artifacts,
-not arbitrary peer state or runtime mounts. Validate the selected integration
-against [multi-container tasks](https://docs.harborframework.com/tasks/multi-container)
-and [artifact collection](https://docs.harborframework.com/jobs/artifact-collection).
-
-The first Harbor deliverable should support one explicit task/environment shape
-and demonstrate equivalent single-agent and topology output placement. Do not
-claim support for arbitrary Harbor tasks or implement a general environment
-cloner. Harbor integration is a later reviewed stage, not a prerequisite for the
-standalone release. Its ownership constraints are accounted for now.
+Model loops remain on the host as agreed. The adapter must arrange suitable
+per-agent tool bindings and access policies. The exact deployment and output
+collection recipe belongs to that later integration; no live Harbor compatibility
+claim is made by this stage.
 
 ## 5. Execution, limits, events, and retained results
 
@@ -336,7 +204,8 @@ That permitted call can finish and execute its tools. A rejected extra invocatio
 stops the topology and cancels remaining work. Allow a separate bounded cleanup
 period, proposed as 30 seconds, solely
 to stop commands and preserve available outputs. It cannot run more model work.
-Report cleanup uncertainty if a provider cannot finish within that period.
+Report unsettled tool calls within that period. External resource cleanup remains
+the application's responsibility.
 
 Use one shared counter at the public `Model` invocation boundary. Reserve a call
 atomically before dispatch; count failed attempts and never refund a dispatched
@@ -396,7 +265,7 @@ of reporting a complete export.
 
 Give the lead one topology-owned `delegate` tool. Its arguments name a helper
 and describe the delegated task. The tool reserves one of `max_population - 1`
-slots, opens that helper's environment, builds its descriptor, and executes the
+slots, binds that helper's caller-configured tools, builds its descriptor, and executes the
 configured agent class. Concurrent tool calls can use separate slots. If no
 slot is available, return a clear tool result rather than spawning past the cap.
 With `max_population=1`, omit delegation and run only the lead.
@@ -407,19 +276,19 @@ The delegating agent receives the timeout and partial findings and decides its
 next action. A global task limit still terminates the whole task.
 
 Return the worker's result or error and partial findings to the lead. Preserve
-publications and close the environment before releasing the slot. The lead's
+publication references and settle tool activity before releasing the slot. The lead's
 instructions require verification before its final answer. This is an agent
 responsibility, not a hidden evaluator.
 
 Do not expose core generic spawning or handoff tools in topology-managed agents.
-They do not acquire the required environment and would bypass topology membership.
+They would bypass topology membership and per-agent tool configuration.
 Reject conflicting supplied tool definitions and shim-contributed delegation
 tools before model dispatch. Trusted custom host tools remain caller-owned.
 
 ### Hierarchical
 
 Create at most one agent instance per declared role and retain its conversation
-and environment until task end. The lead starts first. A `delegate(role, task)`
+and configured tools until task end. The lead starts first. A `delegate(role, task)`
 tool activates or queues work for any known role and returns the result to the
 delegator. Every delegator verifies its returned work; the lead owns the final
 answer. The role ledger and tree are supplied in instructions.
@@ -479,12 +348,13 @@ A permanent peer failure stops the whole swarm and preserves partial findings.
 
 Unanimity covers the exact proposal text and its named artifact references.
 References identify publication paths, not immutable file versions. After peer
-agreement, settle all agent activity, let environment exit stop remaining writers,
-and collect the published files. Do not claim that every peer approved their
-final bytes. Check that the named outputs exist and were preserved. Unconfirmed
-writer shutdown or export is a finalization failure, with the accepted text and
-partial findings retained, rather than a completed task. This needs no publication
-hashing, version store, or provider-specific inspection API. Flush relay statuses
+agreement, settle all agent activity and collect the published files through
+the caller's configured tools. Do not claim that every peer approved their
+final bytes. Check that the named outputs exist and were preserved. Unsettled
+tool calls or failed collection produce a finalization failure that retains the
+accepted text and partial findings. External writer shutdown remains the
+application's responsibility. This needs no publication hashing, version store,
+or provider-specific inspection API. Flush relay statuses
 before final snapshot collection. Return the accepted answer without another
 model pass only after finalization succeeds. Peer agreement ends peer work;
 `completed` is recorded only after successful output preservation and cleanup.
@@ -546,7 +416,7 @@ independently of graceful stop or snapshots.
 
 The first deployment is a private task service reached by trusted host clients.
 Agent sandboxes receive the tools, not management credentials or a route to the
-server. The opener must enforce that deployment boundary if direct HTTP bypass
+server. The application must enforce that deployment boundary if direct HTTP bypass
 must be prevented. Author binding and lane rules in tools are not server-side
 authentication. No multi-tenant authorization system is part of this release.
 
@@ -610,15 +480,15 @@ affected documentation; tests below are acceptance requirements, not results.
 | --- | --- | --- |
 | 0 — `yasik/topologies-design` | This design, requirements, and review decisions | None |
 | 1 — `yasik/communication` | Standalone durable server, client/tools, snapshot restore, container example | Approved design |
-| 2 — `yasik/agent-environments` | Small environment context contract and live two-SPACE-sandbox example | Approved environment design; independent of topology code |
+| 2 — `yasik/agent-environments` | Existing path and permission interfaces; review any per-path policy gaps | Application owns environment setup and lifecycle |
 | 3 — `yasik/topology-centralized` | Common execution/result/event/limit support and centralized factory | 2 |
 | 4 — `yasik/topology-swarm` | Concurrent peers, explicit channel reads, unanimous completion | 1, 3 |
 | 5 — `yasik/topology-hierarchical` | Role builder, persistent role execution, arbitrary known-role delegation | 1, 3 |
 | 6 — `yasik/swarm-relay` | Optional advisory coordination, lanes, buffering, pattern guard | 4 |
 
 Harbor integration is a separate follow-on branch, `yasik/harbor-topologies`,
-after its limited environment/verification design is approved. Docker remains
-P1 and Modal/E2B remain P2. No provider registry, scheduler, automatic merge,
+after its limited environment/verification design is approved. Environment
+providers are application choices. No provider registry, scheduler, automatic merge,
 external agent harness, token-budget system, or full topology restart mechanism
 is added as preparation for them.
 
@@ -632,36 +502,33 @@ and no automatic retry after a lost response.
 Export/restore all fields, including empty channels; invalid restore leaves no
 partial data. Verify real tool schemas, bound authors, and cancellation.
 
-**Stage 2:** Use actual tools in two sandboxes. Both read shared input; neither
-can modify it through Bash or file tools. Each can write its scratch and own
-publication; neither can read peer scratch or modify peer publications. Test
-absolute paths and symlink escapes. Release one environment and retain its
-publication and the other environment. Verify partial acquisition failure,
-cancellation, borrowed-resource preservation, and uncertain cleanup reporting.
-Open a lead before its workers, close one worker, then verify that the lead can
-still read its publication and a replacement worker cannot modify it.
-Record the supported setup recipe; mocked transport tests do not establish this.
+**Stage 2:** Remove framework-owned sandbox construction and lifecycle. Reuse
+existing paths, executors, and permission interfaces. Before extending the path
+policy, review per-path operation sets, overlapping scopes, and local versus
+logical path resolution. Verify any accepted policy change through existing
+tools. Do not claim these checks establish operating-system isolation.
 
 **Stage 3:** With concurrent delegation, active population never exceeds N.
-Failed acquisition and failed workers release slots after cleanup; new workers
-get distinct paths. Workers cannot spawn helpers, access peer files, or inherit
-the lead's sandbox. Errors and partial findings return to the lead. Run and event
-entry points produce equivalent results. Race model-call reservations to prove
+Failed tool setup and failed workers release slots after tool activity settles.
+Each worker receives its own configured paths and policies. Workers cannot spawn
+helpers or inherit the lead's private tool configuration. Errors and partial
+findings return to the lead. Run and event entry points produce equivalent
+results. Race model-call reservations to prove
 call N+1 does not dispatch. Verify deadlines and early stream close preserve
 partial outputs and do not turn cancellation into success.
 Continue a persistent conversation beyond 128 turns under a larger task cap.
 Verify that a tool timeout does not automatically repeat delegation or completion
 mutations and that provider run binding survives model wrapping.
 
-**Stage 4:** Peers start concurrently after environment setup. Individual returns
-continue the same conversations. Stale votes, plain channel text, and pending
+**Stage 4:** Peers start concurrently after their tool configuration is ready.
+Individual returns continue the same conversations. Stale votes, plain channel text, and pending
 parallel tools cannot finish the task. Every peer must
 accept the same proposal and settle its work. Accepted peers wait without model
 calls. A permanent failure stops all peers; a limit yields partial findings.
 Completion uses the accepted proposal verbatim and retains all agreed outputs.
 Verify current proposals remain retrievable regardless of channel traffic and
 that lost protocol-write acknowledgements cannot become successful phantom votes.
-Missing referenced files or uncertain writer shutdown must produce finalization
+Missing referenced files or unsettled tool calls must produce finalization
 failure with accepted text and available evidence retained.
 
 **Stage 5:** Repeated assignments preserve a role's identity, conversation, and
@@ -699,8 +566,8 @@ Current code supporting this design:
   `src/agentlane/harness/_lifecycle.py`.
 - `DefaultAgent` retains identity/state and serializes its runs in
   `src/agentlane/harness/agents/_default_agent.py`.
-- Existing generic delegation constructs children without an environment opener;
-  topology-owned ordinary tools therefore compose public agent execution rather
+- Existing generic delegation does not enforce topology membership or per-agent
+  tool configuration; topology-owned tools compose public agent execution rather
   than copying `src/agentlane/harness/_run_loop.py` internals.
 - Existing event serialization is in `src/agentlane/harness/_events.py`.
 - `packages/space/src/agentlane_space/_client.py` and `_tools.py` provide attach-only
@@ -709,8 +576,7 @@ Current code supporting this design:
   `docs/code-style/design.md`.
 
 Before each remaining implementation stage, review its concrete proposals:
-the environment context and its ownership obligations; the SPACE proof gate;
-the one-use client surface;
+per-agent tool configuration and path-policy gaps; the one-use client surface;
 the initial limit values; and the stage order. No new scope choice is implied by
 the proposed names. The Harbor placement is an integration design, not a tested
 compatibility claim.
@@ -722,7 +588,9 @@ compatibility claim.
 - [x] Begin an explicitly approved implementation stage.
 
 The following evidence records the design review before Stage 1 implementation.
-The [communication review](communication-review.md) records Stage 1 results.
+Its environment lifecycle proposals were superseded by the Stage 2 ownership
+correction above. The [communication review](communication-review.md) records
+Stage 1 results.
 
 Independent review covered core execution, environment lifecycle, communication,
 and scope. The final text resolves the findings: cleanup attempts preservation

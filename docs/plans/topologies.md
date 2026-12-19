@@ -4,8 +4,11 @@
 
 The scope interview decisions are recorded below. The brief and Yasik's
 confirmed decisions are the source of requirements. Yasik approved the design
-and Stage 1 implementation. Stage 1 has passed final review, and its commit is
-authorized. Later stages have not started.
+and Stage 1 implementation. Stage 1 is committed as `f55aa2a`. Stage 2 is authorized
+on `yasik/agent-environments`. Yasik clarified that the application owns all
+environment setup and lifecycle. Stage 2 reuses existing paths, executors, and
+permission interfaces; the Docker sandbox implementation has been removed.
+See the [Stage 2 plan](agent-environments-stage-2.md). Later stages have not started.
 
 The [design draft](topologies-design.md) now provides client examples, ownership
 contracts, stage branches, and acceptance checks. Review that draft for proposed
@@ -62,8 +65,9 @@ long-horizon scientific research, and production deployments.
   their provisioning point when designing execution setup.
 - The first release supports `DefaultAgent` and compatible subclasses only.
   External agent harnesses are out of scope.
-- Sandboxes provide isolation. Assess existing SPACE support first. Docker is
-  a possible P1 addition. Modal and E2B are P2 possibilities.
+- Applications supply and manage sandbox isolation. Docker, SPACE, Modal, E2B,
+  and other environment choices do not change AgentLane's responsibility for
+  tool paths and permission checks. Framework-owned provisioning is out of scope.
 - Each agent has its own sandbox for environment tools and commands. Model
   loops remain on the host. Explicitly supplied custom tools can run on the
   host; sandboxing arbitrary Python tool handlers is out of scope.
@@ -223,9 +227,8 @@ design work. A tool-only read-only check would not constrain shell writes.
   declared role tree. The hierarchy brief counts N subordinates, while centralized
   and swarm descriptions use N for total population. Resolve the public naming
   in the API design without reopening the approved population behavior.
-- Resolve sandbox ownership against Harbor's environment lifecycle before
-  choosing automatic provisioning or caller-prepared environments. Do not
-  assume per-agent sandboxes must run inside Harbor's task container.
+- Sandbox ownership is resolved: the application owns environment setup and
+  lifecycle. Harbor integration must not add provisioning to AgentLane.
 - Define the remaining execution details: cancellation and cleanup, peer
   availability between contributions, and how partial findings are returned.
   Keep the approved failure behavior for each topology intact.
@@ -236,10 +239,10 @@ design work. A tool-only read-only check would not constrain shell writes.
   Decide whether relay state is flushed before final snapshots and convergence.
 
 The design draft addresses these items with concrete proposals and acceptance
-checks. Sandbox lifecycle is proposed as a caller-supplied environment context;
-SPACE must pass a live path-policy proof before topology implementation depends
-on it. Environment implementation and provider capability claims remain subject
-to the review and acceptance checks for that stage.
+checks. The Stage 2 correction removes the environment acquisition API and
+framework-owned providers. Applications supply configured tools and paths.
+Remaining per-path permission gaps belong in the existing permission module
+and require a narrow design review.
 
 ### Design checks from the confirmed hierarchy behavior
 
@@ -252,8 +255,8 @@ check, not a new restriction on which roles can delegate to each other.
 ### Harbor environment boundary: research and open design
 
 Yasik identified that automatic sandbox creation inside topology execution
-could duplicate or nest the environment already supplied by Harbor. Keep
-sandbox lifecycle ownership open until this boundary is reviewed.
+could duplicate or nest the environment already supplied by Harbor. Ownership
+is now resolved: the application or Harbor adapter manages that lifecycle.
 
 Current Harbor documentation distinguishes installed agents, whose CLI runs
 inside the task environment, from external agents, whose model loop runs in
@@ -273,12 +276,10 @@ arbitrary private peer filesystem changes are not automatically inherited.
 The integration must define how accepted outputs reach the verifier's expected
 locations. See [verification](https://docs.harborframework.com/tasks/verifier).
 
-Proposed ownership, not yet approved: topology execution determines when an
-agent needs an environment and when its work ends. A caller-supplied environment
-integration determines how to obtain that environment and which resources to
-release. This could attach to caller-owned resources or create resources outside
-the task container, without placing provider-specific provisioning in topology
-logic. Keep the interface small; do not add a provider registry or resource pool.
+Confirmed ownership: topology execution determines when agent work runs and
+ends. The application supplies its tools, paths, and permission policies, and
+owns the environment and external resources. No acquisition context, provider
+registry, or resource pool is required in the framework.
 
 The Harbor stage must still establish how to reproduce task dependencies and
 services, expose shared data with the approved policies, publish accepted outputs,
@@ -292,8 +293,9 @@ The [design stage table](topologies-design.md#9-review-stages-and-branches) is t
 authoritative proposed sequence: design, communication, environments, centralized,
 swarm, hierarchical, and optional relay. It gives each stage its own branch,
 deliverable, dependencies, and acceptance checks. Harbor is a later integration;
-Docker stays P1 and Modal/E2B stay P2. Stage 1 has passed final review and its
-commit is authorized; later stages have not started.
+environment providers and lifecycle belong to applications. Stage 1 is committed.
+Stage 2 is being narrowed to existing paths and permission interfaces;
+later stages have not started.
 
 ## Checklist
 
@@ -301,7 +303,7 @@ commit is authorized; later stages have not started.
 - [x] Inspect the current harness and SPACE ownership boundaries.
 - [x] Record the scope interview decisions, including acceptance and retention.
 - [x] Draft the environment ownership proposal and Harbor compatibility boundary.
-- [ ] Resolve sandbox lifecycle ownership in design review.
+- [x] Resolve sandbox lifecycle ownership: the application owns it.
 - [x] Write small client examples and acceptance criteria for the proposed API.
 - [x] Confirm stage boundaries and review the design with Yasik.
 - [x] Begin the first implementation stage after explicit approval.
