@@ -7,6 +7,7 @@ from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import ModelStreamEvent, Tools
 from agentlane.runtime import CancellationToken, RuntimeEngine
 
+from ._hooks import RunnerHooks
 from ._lifecycle import AgentDescriptor, LifecycleRunner
 from ._run import RunInput, RunResult, RunState
 from ._stream import RunStream
@@ -27,17 +28,23 @@ class _StreamRunnableAgent(Protocol):
 
 
 class AgentDelivery:
-    """Own child registration, input delivery, and child stream cleanup."""
+    """Own child registration, input delivery, and child stream cleanup.
+
+    Every child gets the delegating agent's id as its parent and the run hooks
+    that the delegating run passes down.
+    """
 
     def __init__(
         self,
         agent: Task,
         runner: LifecycleRunner,
         cancellation_token: CancellationToken | None,
+        child_hooks: RunnerHooks | None = None,
     ) -> None:
         self.agent = agent
         self.runner = runner
         self.cancellation_token = cancellation_token
+        self.child_hooks = child_hooks
 
     async def send(
         self,
@@ -54,6 +61,8 @@ class AgentDelivery:
                 runner=self.runner,
                 descriptor=descriptor,
                 parent_tools=parent_tools,
+                hooks=self.child_hooks,
+                parent_task_id=self.agent.id,
             ),
         )
 
@@ -81,6 +90,8 @@ class AgentDelivery:
             runner=self.runner,
             descriptor=descriptor,
             parent_tools=parent_tools,
+            hooks=self.child_hooks,
+            parent_task_id=self.agent.id,
         )
         if not isinstance(bound_agent, _StreamRunnableAgent):
             raise RuntimeError(

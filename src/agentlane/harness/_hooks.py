@@ -106,6 +106,11 @@ class _MergedRunnerHooks(RunnerHooks):
     def __init__(self, hooks: Sequence[RunnerHooks]) -> None:
         self._hooks = tuple(hooks)
 
+    @property
+    def members(self) -> tuple[RunnerHooks, ...]:
+        """Return the composed hook instances in callback order."""
+        return self._hooks
+
     async def on_agent_start(
         self,
         task: Task,
@@ -166,6 +171,27 @@ def coerce_runner_hooks(
     if len(flattened_hooks) == 1:
         return flattened_hooks[0]
     return _MergedRunnerHooks(flattened_hooks)
+
+
+def runner_hooks_without(
+    hooks: RunnerHooks,
+    excluded: Sequence[RunnerHooks],
+) -> RunnerHooks:
+    """Return ``hooks`` without the given hook instances.
+
+    Args:
+        hooks: Normalized hooks from ``coerce_runner_hooks``.
+        excluded: Hook instances to remove, compared by identity.
+
+    Returns:
+        RunnerHooks: The remaining hooks, in their original order.
+    """
+    members = hooks.members if isinstance(hooks, _MergedRunnerHooks) else (hooks,)
+    excluded_ids = {id(hook) for hook in excluded}
+
+    return coerce_runner_hooks(
+        [hook for hook in members if id(hook) not in excluded_ids]
+    )
 
 
 def _flatten_runner_hooks(

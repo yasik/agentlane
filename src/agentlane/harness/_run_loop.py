@@ -65,7 +65,7 @@ from ._handoff import (
     delegated_result_text,
     require_handoff_result,
 )
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, runner_hooks_without
 from ._lifecycle import (
     AgentDescriptor,
     AgentTool,
@@ -287,7 +287,20 @@ class RunLoop:
         self.runner_task = runner_task
         self.model = model
         self.state = state
-        self.agent_delivery = AgentDelivery(agent, delegate_runner, cancellation_token)
+        self.shims = _shim_manager(self.agent)
+
+        # Pass run hooks to delegated children. Shim hooks follow shim
+        # inheritance instead, so a child that inherits a shim does not get
+        # its hooks twice.
+        self.agent_delivery = AgentDelivery(
+            agent,
+            delegate_runner,
+            cancellation_token,
+            child_hooks=runner_hooks_without(
+                hooks,
+                self.shims.runner_hooks if self.shims is not None else (),
+            ),
+        )
         self.agent_delegation = agent_delegation
         self.tool_executor = tool_executor
         self.hooks = hooks
@@ -306,7 +319,6 @@ class RunLoop:
         self.pending_calls: dict[str, _PendingToolCall] = {}
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
-        self.shims = _shim_manager(self.agent)
 
         # Build the harness retry policy once for models that do not own retries.
         self._retryable_run_once = retry_on_errors(

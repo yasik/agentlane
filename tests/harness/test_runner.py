@@ -2353,9 +2353,11 @@ async def test_handoff_reports_final_output_to_parent_end_hook(streaming: bool) 
     else:
         result = await runner.run(agent, state, hooks=hooks)
 
+    # The child reports its own end; the parent end hook gets the final output.
     assert result.final_output == "finished"
     assert [event for event in hooks.events if event[0] == "agent_end"] == [
-        ("agent_end", ("Parent", "finished"))
+        ("agent_end", ("Specialist", "finished")),
+        ("agent_end", ("Parent", "finished")),
     ]
 
 

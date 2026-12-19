@@ -1,0 +1,289 @@
+# Harness delegation visibility
+
+Status: approved by Yasik to run step by step, with a review after each step.
+Work moved from the harness session's worktree to branch
+`yasik/topology-centralized` (after `0827153`). Each step stays uncommitted
+until Yasik reviews it.
+
+## Steps
+
+Each step closes one gap from the Stage 3 review and ends with a review.
+
+1. [x] Run hooks reach delegated children; `Task.parent_task_id`; nested event
+       lineage (Stage 3 gap 2). Decision: propagation is on by default, with
+       no opt-out flag. Waiting for review.
+2. [ ] `RunnerHooks.on_agent_error` with the working state at the failure
+       (gap 1, source capture for RL and production).
+3. [ ] `MaxTurnsExceededError` and safe failure text with partial work for the
+       delegating model (gap 1, model-visible part).
+4. [ ] Thread limit: wait for a free helper slot instead of an immediate
+       "Solve the task yourself" result (gap 7). Design review first.
+5. [ ] Cancellation of a coordinator run: keep or report helper partial work
+       (gap 3). Test first, then fix if needed.
+6. [ ] Update the centralized topology guide and factory docstring for the
+       new hook behavior.
+
+Not in this series: private workspace paths for each helper (gap 5). That
+belongs to the hierarchical stage.
+
+## Use case
+
+The centralized topology (Stage 3) runs a coordinator that delegates to workers
+through the standard `agent` tool. Three consumers need more than the harness
+gives today:
+
+- Research experiments record tokens, cost, and call counts for each agent with
+  `RunnerHooks.on_llm_end` and `on_tool_call_end`.
+- RL post-training needs the message history of each worker, including workers
+  that fail.
+- Production needs error detail to decide whether to retry, reassign, or stop.
+
+Confirmed requirement: a failed delegated task returns its error and partial
+findings to the delegating agent. That agent decides what to do next.
+
+These gaps apply to every agent-as-tool and handoff user, so the fix belongs in
+the harness core, not in `agentlane.topologies`.
+
+## Current behavior (verified)
+
+Gap 1 — failure detail:
+
+- `delegated_result_text` in `_handoff.py` returns only
+  `Error: delegated agent call failed.` for every non-delivered outcome.
+- The runtime dispatcher keeps `str(exc)` in `DeliveryOutcome.error.message`,
+  but loses the exception type. The existing test
+  `test_delegated_failure_text_is_sanitized` intentionally hides that message,
+  because it can contain tracebacks, paths, or provider text.
+- Partial work is lost before delivery. `AgentLifecycle._drain_pending_inputs`
+  discards the working `RunState` when the runner raises, and
+  `RunLoop._finish_run` calls `on_agent_end(task, None)` without the state or
+  the error.
+
+Gap 2 — worker visibility (tests in
+`tests/harness/test_delegation_visibility.py`):
+
+- `DefaultAgent(hooks=...)` hooks do not reach children.
+  `AgentDelivery.send` creates the child without hooks.
+- Shim-contributed runner hooks reach `agent`-tool children, but only because
+  `_run_default_agent_tool` calls `child_shims(..., inherit_definitions=True)`
+  and the shim's `inherit_tools` returns `None`.
+- Shim hooks do not reach predefined `as_tool()` children or handoff children,
+  because those paths use `inherit_definitions=False`.
+- `_RunLineage` in `_events.py` already stamps `parent_task_id` and `is_root`,
+  but always names the stream root as the parent. This is correct only at
+  depth 1.
+- `packages/process_bridge_ts` already reads `parent_task_id` and `is_root`, so
+  child events in a parent stream are already supported downstream.
+
+## Behavior owner
+
+| Concern | Owner |
+| --- | --- |
+| Hook propagation to children | `RunLoop` (it owns the run hooks and the shim manager) and `AgentDelivery` (it creates the child) |
+| Parent identity of a child | `Task` (new read-only `parent_task_id`), set by `AgentDelivery` |
+| Failure capture at the source | `RunLoop._finish_run` (new `on_agent_error` hook call) |
+| Safe failure text for the model | `_handoff.py` (`delegated_result_text`) |
+| Event lineage | `_RunLineage` in `_events.py` |
+
+## Existing code to reuse
+
+- `RunnerHooks`, `coerce_runner_hooks`, and `_MergedRunnerHooks` for hook
+  composition.
+- `BoundShimManager.runner_hooks` to exclude shim hooks from propagation. Shim
+  hooks keep following the shim inheritance policy (`child_shims`).
+- `Task.create_factory` and `Task.bind` keyword pass-through to give the child
+  its hooks and parent id.
+- `RunEventEmitter.hooks` adapter: when the parent's event adapter is in the
+  propagated hooks, child hook callbacks become child events in the parent
+  stream with no new event machinery.
+- `render_request_messages` to read assistant text and tool results from the
+  failed child's history.
+
+## Design
+
+### 1. Run hooks observe the whole delegation tree
+
+A delegated child (`agent` tool, predefined agent tool, predefined handoff,
+default handoff) receives the parent run's hooks, except hooks that the
+parent's shims contribute. The propagated set includes `DefaultAgent(hooks=...)`
+hooks, hooks passed to a runner entry point, and the run-event adapter. Shim
+hooks reach a child only when the child inherits that shim, as today. This rule
+prevents duplicate callbacks.
+
+The child callbacks receive the child task, so `task.task_id` and `task.name`
+identify the worker.
+
+Behavior change: applications that pass hooks and use delegation now receive
+callbacks for child runs. `docs/harness/runner.md` already tells consumers to
+gate whole-run logic on `is_root`. Hook consumers use
+`task.parent_task_id is None` for the same purpose. Decision for review:
+propagation is on by default, with no opt-out flag. Reason: cost accounting
+that silently omits worker calls is the defect we are fixing. An opt-in flag
+would keep that defect as the default.
+
+### 2. Parent lineage
+
+`Task` gets a read-only `parent_task_id: AgentId | None` (default `None`).
+`Agent.__init__` accepts `parent_task_id`. `AgentDelivery` sets it to the
+delegating agent's id for every child.
+
+`_RunLineage` uses `task.parent_task_id` for non-root tasks, so nested
+delegation reports the real parent instead of the stream root. Root detection
+does not change.
+
+### 3. Failure capture: `RunnerHooks.on_agent_error`
+
+New hook with a no-op default, so existing subclasses do not change:
+
+```python
+async def on_agent_error(
+    self, task: Task, state: RunState, error: BaseException
+) -> None: ...
+```
+
+`RunLoop._finish_run` calls it when the run raises, including cancellation,
+after it removes ephemeral messages and before `on_agent_end(task, None)`.
+`state` is the run's working state at the failure. `_MergedRunnerHooks`
+forwards it. The run-event adapter does not emit a new event in this change.
+
+### 4. Safe failure text for the delegating model
+
+For each agent-as-tool call, `RunLoop` adds a private capture hook for the
+child id to the propagated hooks. After a failed delivery,
+`delegated_result_text(outcome, failure)` renders:
+
+```text
+Error: delegated agent run failed.
+Status: handler_error
+Error type: MaxTurnsExceededError
+Detail: Runner exceeded the configured turn limit of 8.
+Partial work (oldest first):
+[assistant] I checked the policy index first.
+[tool read] refund-policy.md: Refunds within 30 days ...
+```
+
+Rules:
+
+- `Status` is always `outcome.status`.
+- `Error type` is the exception class name, for example `RateLimitError` or
+  `ContextOverflowError`. It is present only when the capture recorded the
+  failure.
+- `Detail` is present only for harness-authored errors:
+  `ModelBehaviorError` and the new `MaxTurnsExceededError`. It uses the first
+  line, capped at 500 characters. Other messages, including provider messages
+  and `DeliveryOutcome.error.message`, never reach the model. The application
+  still gets the full exception through `on_agent_error`.
+- `Partial work` lists the child's assistant text and tool results after its
+  input, in order. It keeps the most recent 8,000 characters and marks a cut.
+  When there is no partial work, the section says `none`.
+- Successful delegation text does not change.
+
+`MaxTurnsExceededError(RuntimeError)` is exported from `agentlane.harness`. The
+turn-limit check raises it with the same message. Code that catches
+`RuntimeError` continues to work.
+
+Handoff failure semantics do not change: a failed handoff still raises
+through `require_handoff_result`.
+
+### Client example
+
+```python
+from agentlane.harness import RunnerHooks, RunResult, RunState, Task
+from agentlane.harness.agents import DefaultAgent
+from agentlane.models import ModelResponse
+
+
+class WorkerTelemetry(RunnerHooks):
+    def __init__(self) -> None:
+        self.tokens: dict[str, int] = {}
+        self.trajectories: dict[str, tuple[str | None, list[object]]] = {}
+
+    async def on_llm_end(self, task: Task, response: ModelResponse) -> None:
+        key = str(task.task_id)
+        usage = response.usage
+        self.tokens[key] = self.tokens.get(key, 0) + (usage.total_tokens if usage else 0)
+
+    async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
+        if result is not None and result.run_state is not None:
+            self._record(task, result.run_state)
+
+    async def on_agent_error(
+        self, task: Task, state: RunState, error: BaseException
+    ) -> None:
+        self._record(task, state)
+
+    def _record(self, task: Task, state: RunState) -> None:
+        parent = str(task.parent_task_id) if task.parent_task_id else None
+        self.trajectories[str(task.task_id)] = (parent, list(state.history))
+
+
+coordinator = DefaultAgent(runtime=runtime, runner=runner, descriptor=..., hooks=WorkerTelemetry())
+```
+
+## Out of scope (follow-ups)
+
+- A run event for agent failure (for example an `error_type` on
+  `RunAgentEndEvent`). Event-stream consumers such as the process bridge
+  cannot see a failed worker's history in this change.
+- `is_delegation` on tool events of a nested child. Only the root loop
+  registers delegation tool names.
+- Hook propagation across processes. `AgentDelivery` already requires a local
+  `RuntimeEngine`.
+
+## Implementation checklist
+
+- [x] Verify shim hook inheritance with tests (current behavior).
+- [ ] Add `Task.parent_task_id`; pass `parent_task_id` and hooks through
+      `AgentDelivery.send` and `AgentDelivery.stream_handoff`.
+- [ ] Compute propagated hooks in `RunLoop` (run hooks without shim hooks) and
+      use them on all four delegation paths.
+- [ ] Add `RunnerHooks.on_agent_error`; forward it in `_MergedRunnerHooks`; call
+      it from `RunLoop._finish_run`.
+- [ ] Add `MaxTurnsExceededError` and export it.
+- [ ] Add the capture hook and the new `delegated_result_text` rendering.
+- [ ] Use `task.parent_task_id` in `_RunLineage`.
+- [ ] Tests with scripted models: failure detail (max turns, model behavior,
+      provider-style error hides its message), partial work and truncation,
+      hooks reach each delegation path once, nested lineage, run events for
+      children, `on_agent_error` order.
+- [ ] Update existing assertions on `delegated agent call failed`.
+- [ ] Run `bash .agents/skills/code-change-verification/scripts/run.sh`.
+- [ ] Update `docs/harness/runner.md` (Run Events, hooks) and affected docs.
+      No `docs-keeper` agent is defined in this repository, so a subagent
+      follows `.agents/skills/docs-sync/SKILL.md` and `docs-portal`.
+- [ ] Record results in this file.
+
+## Step 1 results
+
+Changes:
+
+- `Task.parent_task_id` (keyword-only, default `None`); `Agent` forwards it.
+- `runner_hooks_without(...)` in `_hooks.py` removes shim hooks by identity.
+- `RunLoop` gives `AgentDelivery` the run hooks without its shim hooks.
+  `AgentDelivery.send` and `stream_handoff` pass those hooks and the parent id
+  to every child. All four delegation paths use these two methods.
+- `_RunLineage.of(task)` names the direct parent for child events.
+- Docs: `docs/harness/runner.md` (Run Events lineage, hooks for children),
+  `docs/harness/shims.md`, `docs/topologies/centralized.md`, factory
+  docstring, `_events.py` module docstring.
+
+Changed tests (intended behavior change):
+
+- `test_runner.py::test_handoff_reports_final_output_to_parent_end_hook`: the
+  handoff child now reports its own `agent_end` before the parent.
+- `test_run_events.py::test_default_agent_run_events_tag_agent_tool_calls_as_delegation`:
+  child events now appear in the parent stream with the root as parent.
+
+New tests: `tests/harness/test_delegation_visibility.py` (agent tool once,
+predefined agent tool, default handoff, depth-2 lineage in hooks and events)
+and `test_hooks_observe_helpers_with_coordinator_parent` in
+`tests/topologies/test_centralized.py`.
+
+Checks: full verification stack passed (2,179 passed, 1 skipped; TypeScript
+tests passed; markdownlint not installed, skipped). `trunk check`: no issues.
+`make -C website check`: passed. No live model calls.
+
+Risk: a custom `Agent` subclass whose constructor does not accept `hooks` and
+`parent_task_id` keyword arguments fails when it delegates. Today the same
+factory already passes `runner`, `descriptor`, and `parent_tools`, so such a
+subclass must already copy the `Agent` constructor.

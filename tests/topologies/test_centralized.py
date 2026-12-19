@@ -369,3 +369,36 @@ async def test_worker_tools_policy_limits_helper_tools() -> None:
         DEFAULT_AGENT_TOOL_NAME,
     }
     assert [t.name for t in worker_tools.normalized_tools] == ["read"]
+
+
+class _ParentRecorder(RunnerHooks):
+    def __init__(self) -> None:
+        self.parents: dict[str, str | None] = {}
+
+    async def on_agent_start(self, task: Task, state: RunState) -> None:
+        del state
+        parent = str(task.parent_task_id) if task.parent_task_id else None
+        self.parents[str(task.task_id)] = parent
+
+
+@pytest.mark.asyncio
+async def test_hooks_observe_helpers_with_coordinator_parent() -> None:
+    recorder = _ParentRecorder()
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[_delegate("worker")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Worker finding.")])
+    agent = create_centralized(lead, worker, max_population=2, hooks=recorder)
+
+    await agent.run("Complete the task.")
+
+    # The coordinator is the root, and the helper names it as its parent.
+    coordinator_id = str(agent.agent_id)
+    assert recorder.parents[coordinator_id] is None
+    helper_parents = [
+        parent for task, parent in recorder.parents.items() if task != coordinator_id
+    ]
+    assert helper_parents == [coordinator_id]

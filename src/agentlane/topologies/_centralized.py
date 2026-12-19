@@ -93,9 +93,9 @@ def create_centralized(
             retries.
         is_retryable: Predicate that selects retryable model errors. When
             omitted, the runner uses its standard HTTP status check.
-        hooks: Runner hooks for the coordinator. Helpers do not receive these
-            hooks. A runner hook that a shim contributes reaches a helper when
-            the helper inherits that shim.
+        hooks: Runner hooks for the coordinator and its helpers. Each
+            callback receives the task that runs it. A helper task has the
+            coordinator ID in ``parent_task_id``.
         state_store: Store for the coordinator conversation. The agent loads
             it at construction and saves it after each successful run. Helper
             conversations are not stored.

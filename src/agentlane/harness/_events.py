@@ -10,14 +10,14 @@ Lineage and scope semantics (see the "Run Events" section of
 - Every task-carrying event exposes ``parent_task_id`` and ``is_root``. The
   emitter stamps the first agent run's ``task_id`` as the stream root; events
   whose ``task_id`` matches it are root events (``is_root`` is ``True`` and
-  ``parent_task_id`` is ``None``). In the default single-agent-plus-delegation
-  topology every event in one stream is a root event, because a delegated child
-  runs in its own runtime turn and surfaces to the parent only as a tool call.
+  ``parent_task_id`` is ``None``). A delegated child receives the parent run's
+  hooks, so its events appear in the same stream with ``is_root`` set to
+  ``False`` and ``parent_task_id`` set to the task that delegated to it.
 - Tool start/end events for agent-as-tool and handoff delegation set
   ``is_delegation`` so consumers identify delegation without name heuristics.
-- ``RunAgentEndEvent`` fires for child tasks with that child's result when an
-  application shares run hooks across agents; treating it as "the whole run
-  ended" records child telemetry as root telemetry. Gate on ``is_root``.
+- ``RunAgentEndEvent`` fires for child tasks with that child's result;
+  treating it as "the whole run ended" records child telemetry as root
+  telemetry. Gate on ``is_root``.
 - State snapshots are root-stream-only by contract: a delegated child never
   emits ``RunStateSnapshotEvent`` into the parent stream.
 """
@@ -479,8 +479,8 @@ class _RunLineage:
 
     The first agent run observed in one stream is treated as the root. Every
     later event compares its ``task_id`` against that latched root: a match is a
-    root event; a mismatch (only possible when an application shares run hooks
-    across delegated agents) is a child event whose parent is the stream root.
+    root event; a mismatch is a child event. A child event names the task that
+    delegated to it, or the stream root when the task has no recorded parent.
     """
 
     def __init__(self) -> None:
@@ -491,10 +491,15 @@ class _RunLineage:
         if self._root_task_id is None:
             self._root_task_id = task_id
 
-    def of(self, task_id: str) -> tuple[str | None, bool]:
-        """Return ``(parent_task_id, is_root)`` for one task id."""
+    def of(self, task: Task) -> tuple[str | None, bool]:
+        """Return ``(parent_task_id, is_root)`` for one task."""
+        task_id = str(task.task_id)
         if self._root_task_id is None or task_id == self._root_task_id:
             return None, True
+
+        if task.parent_task_id is not None:
+            return str(task.parent_task_id), False
+
         return self._root_task_id, False
 
 
@@ -556,7 +561,7 @@ class RunEventEmitter:
     ) -> None:
         """Emit one structured plan-updated event."""
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunPlanUpdatedEvent(
                 task_name=_task_name(task),
@@ -578,7 +583,7 @@ class RunEventEmitter:
     ) -> None:
         """Emit one handoff-start event."""
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunHandoffStartEvent(
                 task_name=_task_name(task),
@@ -600,7 +605,7 @@ class RunEventEmitter:
     ) -> None:
         """Emit one handoff-end event."""
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunHandoffEndEvent(
                 task_name=_task_name(task),
@@ -635,7 +640,7 @@ class _RunEventHookAdapter(RunnerHooks):
         del state
         task_id = str(task.task_id)
         self._lineage.observe_root(task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunAgentStartEvent(
                 task_name=_task_name(task),
@@ -651,7 +656,7 @@ class _RunEventHookAdapter(RunnerHooks):
         result: RunResult | None,
     ) -> None:
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunAgentEndEvent(
                 task_name=_task_name(task),
@@ -668,7 +673,7 @@ class _RunEventHookAdapter(RunnerHooks):
         messages: list[MessageDict],
     ) -> None:
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunLLMStartEvent(
                 task_name=_task_name(task),
@@ -685,7 +690,7 @@ class _RunEventHookAdapter(RunnerHooks):
         response: ModelResponse,
     ) -> None:
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunLLMEndEvent(
                 task_name=_task_name(task),
@@ -702,7 +707,7 @@ class _RunEventHookAdapter(RunnerHooks):
         tool_call: ToolCall,
     ) -> None:
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         self._emit(
             RunToolStartEvent(
                 task_name=_task_name(task),
@@ -721,7 +726,7 @@ class _RunEventHookAdapter(RunnerHooks):
         result: object,
     ) -> None:
         task_id = str(task.task_id)
-        parent_task_id, is_root = self._lineage.of(task_id)
+        parent_task_id, is_root = self._lineage.of(task)
         outcome = tool_outcome(result)
         self._emit(
             RunToolEndEvent(

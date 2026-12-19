@@ -409,7 +409,8 @@ Shims may also contribute additional runner hooks through `runner_hooks()`.
 This is useful when a shim should register tracing, logging, database writes,
 script execution, or other lifecycle-triggered actions automatically with the
 bound agent runtime. A plain `Shim` subclass can override `runner_hooks()`
-directly; the default bound session forwards it automatically. Reserve a custom
+directly; the default bound session forwards it automatically. A shim hook
+reaches a delegated child only when the child inherits the shim. Reserve a custom
 `BoundShim` for cases that also need private per-agent in-memory state.
 
 A bound dynamic tool source can implement `inherit_tools(names)` to bind its

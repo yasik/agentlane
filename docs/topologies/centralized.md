@@ -46,11 +46,11 @@ the `agent` tool, including when a caller shim contributes that tool.
 The factory passes the following optional keyword arguments to the components
 that own them:
 
-| Argument                                      | Owner                    | Purpose                                                                                                                  |
-| --------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| `worker_tools`                                | `DefaultAgentTool.tools` | Tool policy for helpers. The default, `INHERIT_TOOLS`, gives helpers the coordinator's tools.                            |
-| `max_turns`, `max_attempts`, `is_retryable`   | `Runner`                 | Turn and retry limits. The defaults match the `Runner` defaults. The limits apply to the coordinator and to each helper. |
-| `hooks`, `state_store`, `agent_id`, `runtime` | `DefaultAgent`           | Coordinator hooks, persistent coordinator conversation state, a stable agent ID, and a runtime to reuse across runs.     |
+| Argument                                      | Owner                    | Purpose                                                                                                                                  |
+| --------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `worker_tools`                                | `DefaultAgentTool.tools` | Tool policy for helpers. The default, `INHERIT_TOOLS`, gives helpers the coordinator's tools.                                            |
+| `max_turns`, `max_attempts`, `is_retryable`   | `Runner`                 | Turn and retry limits. The defaults match the `Runner` defaults. The limits apply to the coordinator and to each helper.                 |
+| `hooks`, `state_store`, `agent_id`, `runtime` | `DefaultAgent`           | Hooks for the coordinator and helpers, persistent coordinator conversation state, a stable agent ID, and a runtime to reuse across runs. |
 
 The following example restricts the helper tools, raises the turn and retry
 limits, and saves the coordinator state to a JSON file:
@@ -77,9 +77,10 @@ helpers only the named coordinator tools, so it also removes the `agent` tool
 from the helper tool list. With the default policy, helpers see the `agent`
 tool. A helper call to it returns a depth-limit message and starts no agent.
 
-The `hooks` argument applies only to the coordinator. Helpers do not receive
-these hooks. A runner hook that a shim contributes applies to a helper when
-the helper inherits that shim.
+The `hooks` argument applies to the coordinator and to each helper. Each
+callback receives the task that runs it. To tell the coordinator from a helper,
+use `task.parent_task_id`: it is `None` for the coordinator and the coordinator
+ID for a helper.
 
 The factory does not set a wall-clock limit or a total model-call limit for
 the coordinator and its helpers. For a wall-clock limit, cancel the run with a

@@ -275,10 +275,11 @@ root task id and infer subagents by comparison:
   stream root.
 - `is_root: bool` — whether the event belongs to the stream's root run.
 
-The emitter latches the first agent run's `task_id` as the stream root. In the
-default single-agent-plus-delegation topology every event in one stream is a
-root event, because a delegated child runs in its own runtime turn and surfaces
-to the parent only as a tool call.
+The emitter latches the first agent run's `task_id` as the stream root. A
+delegated child receives the parent run's hooks, so its events appear in the
+same stream. A child event has `is_root` set to `False` and `parent_task_id`
+set to the task that delegated to it. At depth 2, a helper's parent is the
+child that started it, not the stream root.
 
 `RunToolStartEvent` / `RunToolEndEvent` additionally carry `is_delegation:
 bool`, set structurally for agent-as-tool and handoff calls (by runner
@@ -287,10 +288,9 @@ without an app-side tool-name registry.
 
 Two scope contracts matter for consumers that aggregate run telemetry:
 
-- `RunAgentEndEvent` fires for child tasks too, carrying that child's `result`,
-  when an application shares run hooks across agents. Treating it as "the whole
-  run ended" records child telemetry as root telemetry; gate root-only
-  aggregation on `is_root`.
+- `RunAgentEndEvent` fires for child tasks too, carrying that child's `result`.
+  Treating it as "the whole run ended" records child telemetry as root
+  telemetry; gate root-only aggregation on `is_root`.
 - State snapshots are root-stream-only by contract: a delegated child never
   emits `RunStateSnapshotEvent` into the parent stream.
 
@@ -311,7 +311,7 @@ cancellation contract is:
 1. **`aclose()` stops the underlying run.** When you pass a
    `cancellation_token` to `run_events(...)`, the runner wires
    `token.cancel` as the stream's `on_close` hook. Calling `await
-   stream.aclose()` therefore cancels that token, which propagates through the
+stream.aclose()` therefore cancels that token, which propagates through the
    async run chain and stops the in-flight provider request. `aclose()` also
    runs the stream's cleanup callbacks (cancelling the internal run task and any
    approval-forwarding task) and ends the iterator. Without a
@@ -393,7 +393,7 @@ to resume the conversation. The persisted `shim_state` survives across resumes.
 persist history that you copy from hooks or from `RunLLMStartEvent.messages`,
 because it can contain ephemeral messages.
 
-`turn_count` counts turns *started*, not completed: the runner increments it at
+`turn_count` counts turns _started_, not completed: the runner increments it at
 the start of each turn, before shims prepare the turn and before the model is
 called. While turn N is being prepared or executed, `turn_count` is `N`, so the
 first turn observes `turn_count == 1`; after the run finishes it equals the
@@ -535,6 +535,14 @@ instance:
 
 That keeps the runner model simple. It still receives one resolved hook object
 for the run, even when several hook implementations are active behind it.
+
+Hooks also run for delegated children: agent-as-tool calls, the `agent` tool,
+and handoffs. A child receives the parent run's hooks, except the hooks that
+the parent's shims contribute. Shim hooks reach a child only when the child
+inherits that shim, so no callback runs twice. Each callback receives the task
+that runs it. `task.parent_task_id` is `None` for the root task and names the
+delegating task for a child. Gate whole-run logic on that value, as you gate
+run events on `is_root`.
 
 The runner can also add an outer retry layer. That retry is intentionally
 narrow. Provider-specific retries still belong in the model client layer.
