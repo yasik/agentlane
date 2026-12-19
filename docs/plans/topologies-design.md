@@ -139,6 +139,9 @@ overridden. Shared shims bind separately for each agent. Each agent receives its
 own caller-configured tools and policies; delegation must not copy a parent's
 private tool configuration.
 Builders can change configuration until execution starts, then it is frozen.
+Builders compose structure, such as nested roles. Keyword arguments configure
+it. Do not add builders for settings alone; the centralized factory uses
+keyword arguments because it has no structure to compose.
 The declared tree determines hierarchy population; do not add another ambiguous
 `N` parameter. It also supplies reporting context, while delegation can target
 any declared role.
@@ -266,6 +269,11 @@ of reporting a complete export.
 ## 6. Topology mechanics
 
 ### Centralized
+
+The [Stage 3 plan](topology-centralized-stage-3.md) supersedes this section.
+The factory uses native `agent` delegation, a dedicated `Runner`, and caller
+options that pass to their existing owners. The proposal below is kept as a
+record of the earlier design.
 
 Give the lead one topology-owned `delegate` tool. Its arguments name a helper
 and describe the delegated task. The tool reserves one of `max_population - 1`
@@ -512,17 +520,15 @@ policy, review per-path operation sets, overlapping scopes, and local versus
 logical path resolution. Verify any accepted policy change through existing
 tools. Do not claim these checks establish operating-system isolation.
 
-**Stage 3:** With concurrent delegation, active population never exceeds N.
-Failed tool setup and failed workers release slots after tool activity settles.
-Each worker receives its own configured paths and policies. Workers cannot spawn
-helpers or inherit the lead's private tool configuration. Errors and partial
-findings return to the lead. Run and event entry points produce equivalent
-results. Race model-call reservations to prove
-call N+1 does not dispatch. Verify deadlines and early stream close preserve
-partial outputs and do not turn cancellation into success.
-Continue a persistent conversation beyond 128 turns under a larger task cap.
-Verify that a tool timeout does not automatically repeat delegation or completion
-mutations and that provider run binding survives model wrapping.
+**Stage 3:** With concurrent delegation, active population never exceeds N,
+and a finished helper releases its slot. Helpers cannot spawn helpers. At
+population one, no `agent` tool reaches the coordinator. Helpers use the worker
+model and the configured worker tool policy. Runner, hook, state, and identity
+options reach their existing owners. Run and event entry points return the same
+result type. The thin factory does not own execution limits, failure details,
+or per-helper workspaces. Worker failure details and worker hooks and events are
+harness work. Wall-clock and model-call limits stay with the caller. Design
+per-helper paths with the hierarchy stage or as separate harness work.
 
 **Stage 4:** Peers start concurrently after their tool configuration is ready.
 Individual returns continue the same conversations. Stale votes, plain channel text, and pending

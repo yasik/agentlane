@@ -33,9 +33,58 @@ any direct tool named `agent` in the supplied tool configuration.
 
 `max_population` must be a positive integer and defaults to four. It includes
 the coordinator, so at most `max_population - 1` generic helpers can be active.
+The value sets a maximum. The coordinator decides how many helpers to start.
+If you need a fixed number of helpers, state that number in `instructions`.
+The factory does not enforce a fixed helper count.
+
 A finished helper releases its slot. The runner's depth limit prevents helpers
 from spawning further helpers. At population one, the coordinator runs without
 the `agent` tool, including when a caller shim contributes that tool.
+
+## Configure helpers, limits, and state
+
+The factory passes the following optional keyword arguments to the components
+that own them:
+
+| Argument                                      | Owner                    | Purpose                                                                                                                  |
+| --------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| `worker_tools`                                | `DefaultAgentTool.tools` | Tool policy for helpers. The default, `INHERIT_TOOLS`, gives helpers the coordinator's tools.                            |
+| `max_turns`, `max_attempts`, `is_retryable`   | `Runner`                 | Turn and retry limits. The defaults match the `Runner` defaults. The limits apply to the coordinator and to each helper. |
+| `hooks`, `state_store`, `agent_id`, `runtime` | `DefaultAgent`           | Coordinator hooks, persistent coordinator conversation state, a stable agent ID, and a runtime to reuse across runs.     |
+
+The following example restricts the helper tools, raises the turn and retry
+limits, and saves the coordinator state to a JSON file:
+
+```python
+from agentlane.harness import RESTRICT_TOOLS, JsonFileStateStore
+from agentlane.topologies import create_centralized
+
+agent = create_centralized(
+    coordinator_model=lead_model,
+    worker_model=worker_model,
+    max_population=8,
+    tools=tools,
+    worker_tools=RESTRICT_TOOLS.only("read", "grep", "bash"),
+    max_turns=400,
+    max_attempts=3,
+    hooks=recorder,
+    state_store=JsonFileStateStore("runs/trial-1/coordinator.json"),
+)
+```
+
+`recorder` is your `RunnerHooks` instance. `RESTRICT_TOOLS.only(...)` gives
+helpers only the named coordinator tools, so it also removes the `agent` tool
+from the helper tool list. With the default policy, helpers see the `agent`
+tool. A helper call to it returns a depth-limit message and starts no agent.
+
+The `hooks` argument applies only to the coordinator. Helpers do not receive
+these hooks. A runner hook that a shim contributes applies to a helper when
+the helper inherits that shim.
+
+The factory does not set a wall-clock limit or a total model-call limit for
+the coordinator and its helpers. For a wall-clock limit, cancel the run with a
+`CancellationToken`. For a total model-call limit, wrap the `Model` clients
+that you pass to the factory.
 
 ## Stream follow-up work
 

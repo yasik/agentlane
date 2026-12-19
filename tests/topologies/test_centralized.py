@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -14,17 +15,24 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
+    RESTRICT_TOOLS,
     DefaultAgentTool,
+    JsonFileStateStore,
+    RunnerHooks,
     RunResult,
     RunState,
     RunToolEndEvent,
+    Task,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
-from agentlane.models import ToolCall, Tools
+from agentlane.messaging import AgentId
+from agentlane.models import MessageDict, ModelResponse, ToolCall, Tools
 from agentlane.models.run import RunContext
+from agentlane.runtime import CancellationToken
 from agentlane.topologies import create_centralized
+from agentlane.tracing import Span
 
 
 def _delegate(identifier: str, task: str = "Inspect this part.") -> ToolCall:
@@ -224,3 +232,140 @@ def test_population_must_be_a_positive_integer(population: int) -> None:
         create_centralized(
             SequenceModel([]), SequenceModel([]), max_population=population
         )
+
+
+class _FailOnceModel(SequenceModel):
+    """Fail the first request, then return queued responses."""
+
+    def __init__(self, responses: list[ModelResponse]) -> None:
+        super().__init__(responses)
+        self.failures = 0
+
+    async def get_response(
+        self,
+        messages: list[MessageDict],
+        extra_call_args: dict[str, object] | None = None,
+        schema: object | None = None,
+        tools: Tools | None = None,
+        cancellation_token: CancellationToken | None = None,
+        parent_span: Span[Any] | None = None,
+        **kwargs: object,
+    ) -> ModelResponse:
+        if self.failures == 0:
+            self.failures += 1
+            raise ConnectionError("temporary failure")
+        return await super().get_response(
+            messages,
+            extra_call_args=extra_call_args,
+            schema=schema,
+            tools=tools,
+            cancellation_token=cancellation_token,
+            parent_span=parent_span,
+            **kwargs,
+        )
+
+
+class _LlmStartRecorder(RunnerHooks):
+    def __init__(self) -> None:
+        self.task_names: list[str] = []
+
+    async def on_llm_start(self, task: Task, messages: list[MessageDict]) -> None:
+        del messages
+        self.task_names.append(task.id.type.value)
+
+
+@pytest.mark.asyncio
+async def test_runner_settings_apply_to_coordinator_runs() -> None:
+    echo_call = make_tool_call(tool_id="echo", name="echo", arguments='{"text":"x"}')
+    looping = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[echo_call]),
+            make_assistant_response("Not reached."),
+        ]
+    )
+    limited = create_centralized(
+        looping,
+        SequenceModel([]),
+        max_population=1,
+        tools=Tools(tools=(echo_tool("echo"),)),
+        max_turns=1,
+    )
+    with pytest.raises(RuntimeError, match="turn limit of 1"):
+        await limited.run("Complete the task.")
+
+    flaky = _FailOnceModel([make_assistant_response("Recovered.")])
+    retrying = create_centralized(
+        flaky,
+        SequenceModel([]),
+        max_population=1,
+        max_attempts=2,
+        is_retryable=lambda exc: isinstance(exc, ConnectionError),
+    )
+
+    result = await retrying.run("Complete the task.")
+
+    assert result.final_output == "Recovered."
+    assert flaky.failures == 1
+
+
+@pytest.mark.asyncio
+async def test_agent_options_reach_the_coordinator(tmp_path: Path) -> None:
+    store_path = tmp_path / "coordinator.json"
+    recorder = _LlmStartRecorder()
+    agent_id = AgentId.from_values("study-coordinator", "trial-1")
+    first_lead = SequenceModel([make_assistant_response("First answer.")])
+    first = create_centralized(
+        first_lead,
+        SequenceModel([]),
+        hooks=recorder,
+        state_store=JsonFileStateStore(store_path),
+        agent_id=agent_id,
+    )
+
+    await first.run("First task.")
+
+    assert first.agent_id == agent_id
+    assert recorder.task_names == ["study-coordinator"]
+    assert "include all context the helper needs" in json.dumps(first_lead.calls[0])
+
+    # A new agent with the same store continues the stored conversation.
+    second_lead = SequenceModel([make_assistant_response("Second answer.")])
+    second = create_centralized(
+        second_lead,
+        SequenceModel([]),
+        state_store=JsonFileStateStore(store_path),
+        agent_id=agent_id,
+    )
+
+    await second.run("Second task.")
+
+    assert "First answer." in json.dumps(second_lead.calls[0])
+
+
+@pytest.mark.asyncio
+async def test_worker_tools_policy_limits_helper_tools() -> None:
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[_delegate("reader")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Read it.")])
+    agent = create_centralized(
+        lead,
+        worker,
+        tools=Tools(tools=(echo_tool("read"), echo_tool("write"))),
+        worker_tools=RESTRICT_TOOLS.only("read"),
+    )
+
+    await agent.run("Complete the task.")
+
+    lead_tools = lead.call_tools[0]
+    worker_tools = worker.call_tools[0]
+    assert lead_tools is not None and worker_tools is not None
+    assert {t.name for t in lead_tools.normalized_tools} == {
+        "read",
+        "write",
+        DEFAULT_AGENT_TOOL_NAME,
+    }
+    assert [t.name for t in worker_tools.normalized_tools] == ["read"]

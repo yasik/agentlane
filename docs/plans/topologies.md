@@ -12,7 +12,8 @@ Stage 2 is committed as `c2ce907` and `a536d54`. Yasik authorized the
 [thin centralized factory](topology-centralized-stage-3.md) on
 `yasik/topology-centralized`. It reuses native delegation and existing agent APIs.
 Clarifications from the interview do not authorize additional execution systems.
-The factory changes remain uncommitted for review.
+The factory is committed as `6572823`. Its caller-option follow-up is uncommitted
+for review.
 
 The [design draft](topologies-design.md) now provides client examples, ownership
 contracts, stage branches, and acceptance checks. Review that draft for proposed
@@ -298,8 +299,8 @@ authoritative proposed sequence: design, communication, environments, centralize
 swarm, hierarchical, and optional relay. It gives each stage its own branch,
 deliverable, dependencies, and acceptance checks. Harbor is a later integration;
 environment providers and lifecycle belong to applications. Stage 1 is committed.
-Stage 2 is committed. The thin Stage 3 centralized factory is verified and
-uncommitted for review; swarm, hierarchy, and relay have not started.
+Stage 2 is committed. The thin Stage 3 centralized factory is committed; its
+caller-option follow-up is uncommitted for review; swarm, hierarchy, and relay have not started.
 
 ## Checklist
 
