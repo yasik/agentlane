@@ -1,9 +1,11 @@
 # Topologies: design for review
 
-Status: Stage 1 is committed. Stage 2 is authorized on `yasik/agent-environments`
-with paths and permissions as its scope. The application owns environment
-setup and lifecycle; the Docker implementation has been removed. Later stages
-have not started. See [Stage 2](agent-environments-stage-2.md).
+Status: Stages 1 and 2 are committed. Yasik authorized the minimal centralized
+factory in the [Stage 3 plan](topology-centralized-stage-3.md). It returns an
+existing `DefaultAgent` and uses native delegation. This supersedes the earlier
+separate execution layer, storage, result/event wrappers, and proposed shared
+extensions below. Interview clarifications do not authorize those additions.
+The simple factory changes remain uncommitted for review.
 The [confirmed requirements](topologies.md#confirmed-scope) are the source of
 scope. Names, defaults, and mechanisms below are proposals unless already agreed.
 This design uses current AgentLane contracts and official provider documentation.
@@ -49,7 +51,9 @@ within that execution retains agent state where the topology requires it.
 
 These are proposed client examples, not runnable APIs in the current checkout.
 `model`, `lead_model`, and `worker_model` are caller-supplied.
-Per-agent tool binding is omitted here until its API is reviewed in Stage 3.
+The centralized factory now takes model/tool/shim configuration and returns
+a normal agent; the task is passed to `agent.run(task)`. See the
+[centralized guide](../topologies/centralized.md). Other examples remain proposals.
 The communication server is already running in a separate process or container.
 
 ```python
@@ -244,9 +248,9 @@ output_dir/
   result.json
   events.jsonl
   communication.json       # When communication is used.
-  published/<agent-id>/...
 ```
 
+Caller-owned publications stay at their configured locations.
 Write events as execution proceeds; do not rely on a final in-memory dump.
 Reject an existing nonempty output directory to avoid overwriting prior runs.
 Keep partial evidence from events and publications: a failed `DefaultAgent` run

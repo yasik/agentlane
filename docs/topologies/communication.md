@@ -52,14 +52,14 @@ Its HTTP timeout defaults to 30 seconds; pass `timeout=` to change it.
 
 The client provides these operations:
 
-| Method | Behavior |
-| --- | --- |
-| `create_channel(name)` | Creates one channel or returns the channel with that name. |
-| `search_channels(query="")` | Returns channels in name order using a case-sensitive literal substring. An empty query lists all channels. |
+| Method                                          | Behavior                                                                                                                      |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `create_channel(name)`                          | Creates one channel or returns the channel with that name.                                                                    |
+| `search_channels(query="")`                     | Returns channels in name order using a case-sensitive literal substring. An empty query lists all channels.                   |
 | `read_messages(channel, limit=20, order="asc")` | Selects the latest N messages, then returns that selection in ascending or descending timestamp order. Missing channels fail. |
-| `post_message(channel, author=..., body=...)` | Commits a message and returns its stored record. The channel must exist. |
-| `snapshot()` | Returns every channel, including empty channels, with all messages in chronological order. |
-| `health()` | Checks that the server and its store respond. |
+| `post_message(channel, author=..., body=...)`   | Commits a message and returns its stored record. The channel must exist.                                                      |
+| `snapshot()`                                    | Returns every channel, including empty channels, with all messages in chronological order.                                    |
+| `health()`                                      | Checks that the server and its store respond.                                                                                 |
 
 Each stored message includes its `id`, `channel`, `author`, `body`, `kind`,
 and `created_at`. The server creates a UUID for each post and records its UTC

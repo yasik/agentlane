@@ -77,17 +77,17 @@ Build agent loops and extend their behavior:
 - [Shims](./harness/shims.md)
 - [Compaction](./harness/compaction.md)
 - [Tools](./harness/tools/README.md)
-    - [Design](./harness/tools/design.md)
-    - [Permissions](./harness/tools/permissions.md)
-    - [MCP](./harness/tools/mcp.md)
-    - [agent](./harness/tools/agent.md)
-    - [bash](./harness/tools/bash.md)
-    - [find](./harness/tools/find.md)
-    - [grep](./harness/tools/grep.md)
-    - [patch](./harness/tools/patch.md)
-    - [read](./harness/tools/read.md)
-    - [write](./harness/tools/write.md)
-    - [write_plan](./harness/tools/write-plan.md)
+  - [Design](./harness/tools/design.md)
+  - [Permissions](./harness/tools/permissions.md)
+  - [MCP](./harness/tools/mcp.md)
+  - [agent](./harness/tools/agent.md)
+  - [bash](./harness/tools/bash.md)
+  - [find](./harness/tools/find.md)
+  - [grep](./harness/tools/grep.md)
+  - [patch](./harness/tools/patch.md)
+  - [read](./harness/tools/read.md)
+  - [write](./harness/tools/write.md)
+  - [write_plan](./harness/tools/write-plan.md)
 - [Skills](./harness/skills.md)
 - [Markdown agent definitions](./harness/agent-definitions.md)
 - [Runner](./harness/runner.md)
@@ -104,8 +104,9 @@ Run environment tools in a sandbox managed by your app:
 
 ### Topologies
 
-Use communication primitives for groups of agents:
+Assemble agents and configure their communication:
 
+- [Centralized](./topologies/centralized.md)
 - [Communication](./topologies/communication.md)
 
 ### Process bridge

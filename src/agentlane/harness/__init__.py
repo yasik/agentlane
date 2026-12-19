@@ -1,6 +1,7 @@
 """Agentic harness primitives built on top of the runtime."""
 
 from ._agent import Agent
+from ._constants import DEFAULT_AGENT_TOOL_NAME
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -62,6 +63,7 @@ from ._tooling import (
 
 __all__ = [
     "ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX",
+    "DEFAULT_AGENT_TOOL_NAME",
     "Agent",
     "AgentDescriptor",
     "AgentSnapshot",
