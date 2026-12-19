@@ -42,6 +42,9 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+comms = [
+  "aiohttp>=3.13,<4",
+]
 braintrust = [
   "braintrust>=0.0.168",
 ]
@@ -53,6 +56,7 @@ litellm = [
 ]
 openai = []
 all = [
+  "aiohttp>=3.13,<4",
   "braintrust>=0.0.168",
   "claude-agent-sdk==0.2.141",
   "litellm==1.108.30",
@@ -91,6 +95,7 @@ packages = [
   "src/agentlane",
   "packages/braintrust/src/agentlane_braintrust",
   "packages/claude_agent_sdk/src/agentlane_claude_agent_sdk",
+  "packages/communication/src/agentlane_comms",
   "packages/litellm/src/agentlane_litellm",
   "packages/openai/src/agentlane_openai",
   "packages/process_bridge/src/agentlane_process_bridge",
@@ -101,6 +106,7 @@ packages = [
 "src" = ""
 "packages/braintrust/src" = ""
 "packages/claude_agent_sdk/src" = ""
+"packages/communication/src" = ""
 "packages/litellm/src" = ""
 "packages/openai/src" = ""
 "packages/process_bridge/src" = ""

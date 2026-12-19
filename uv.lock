@@ -32,6 +32,7 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
+    { name = "aiohttp" },
     { name = "braintrust" },
     { name = "claude-agent-sdk" },
     { name = "litellm" },
@@ -42,6 +43,9 @@ braintrust = [
 ]
 claude-agent-sdk = [
     { name = "claude-agent-sdk" },
+]
+comms = [
+    { name = "aiohttp" },
 ]
 litellm = [
     { name = "litellm" },
@@ -66,6 +70,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", marker = "extra == 'all'", specifier = ">=3.13,<4" },
+    { name = "aiohttp", marker = "extra == 'comms'", specifier = ">=3.13,<4" },
     { name = "braintrust", marker = "extra == 'all'", specifier = ">=0.0.168" },
     { name = "braintrust", marker = "extra == 'braintrust'", specifier = ">=0.0.168" },
     { name = "claude-agent-sdk", marker = "extra == 'all'", specifier = "==0.2.141" },
@@ -96,7 +102,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "wcmatch", specifier = ">=10.1,<11.0" },
 ]
-provides-extras = ["braintrust", "claude-agent-sdk", "litellm", "openai", "all", "mcp"]
+provides-extras = ["comms", "braintrust", "claude-agent-sdk", "litellm", "openai", "all", "mcp"]
 
 [package.metadata.requires-dev]
 dev = [

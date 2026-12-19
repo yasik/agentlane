@@ -102,6 +102,12 @@ Run environment tools in a sandbox managed by your app:
 - [Introduction](./harness/sandboxes/README.md)
 - [SPACE](./harness/sandboxes/space.md)
 
+### Topologies
+
+Use communication primitives for groups of agents:
+
+- [Communication](./topologies/communication.md)
+
 ### Process bridge
 
 Connect a TypeScript app to a Python backend:
