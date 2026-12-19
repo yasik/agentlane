@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.agents/hooks/trunk-check.sh",
+            "timeout": 600,
+            "statusMessage": "Running trunk check..."
+          }
+        ]
+      }
+    ]
+  }
+}

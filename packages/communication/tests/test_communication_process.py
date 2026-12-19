@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +26,7 @@ class _ServerProcess:
 @asynccontextmanager
 async def _running_process(
     database: Path, *options: str
-) -> AsyncIterator[_ServerProcess]:
+) -> AsyncGenerator[_ServerProcess]:
     process = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
