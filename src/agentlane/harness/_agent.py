@@ -55,6 +55,7 @@ class Agent(Task):
         parent_tools: Tools | None = None,
         run_state: RunState | None = None,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
+        parent_task_id: AgentId | None = None,
     ) -> None:
         """Initialize an agent bound to one runtime engine capability.
 
@@ -72,12 +73,15 @@ class Agent(Task):
                 resumable state instead of starting a new run.
             hooks: Optional runner hook or ordered hook list for lifecycle
                 callbacks, tests, and application-defined side effects.
+            parent_task_id: Id of the agent that delegated to this agent. The
+                harness sets it for delegated children.
         """
         resolved_descriptor = descriptor or AgentDescriptor()
         super().__init__(
             engine,
             bind_id=bind_id
             or AgentId.from_values(resolved_descriptor.name, uuid4().hex),
+            parent_task_id=parent_task_id,
         )
         self._runner = runner
         self._parent_tools = parent_tools

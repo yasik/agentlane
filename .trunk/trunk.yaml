@@ -1,0 +1,69 @@
+# This file controls the behavior of Trunk: https://docs.trunk.io/cli
+# To learn more about the format of this file, see https://docs.trunk.io/reference/trunk-yaml
+version: 0.1
+cli:
+  version: 1.31.0
+# Trunk provides extensibility via plugins. (https://docs.trunk.io/plugins)
+plugins:
+  sources:
+    - id: trunk
+      ref: v1.12.0
+      uri: https://github.com/trunk-io/plugins
+# Many linters and tools depend on runtimes - configure them here. (https://docs.trunk.io/runtimes)
+runtimes:
+  enabled:
+    - node@22.18.0
+    - python@3.14.4
+# This is the section where you manage your linters. (https://docs.trunk.io/check/configuration)
+lint:
+  enabled:
+    - actionlint@1.17.1
+    - bandit@1.9.4
+    - black@26.12.0
+    - checkov@3.4.15
+    - git-diff-check
+    - grype@0.124.0
+    - hadolint@2.17.0
+    - isort@9.0.2
+    - markdownlint@0.50.1
+    - mypy@2.5.0
+    - osv-scanner@2.8.0
+    - oxipng@10.2.1
+    - pinact@5.0.2
+    - prettier@3.10.3
+    - pyright@1.1.414
+    - ruff@0.17.8
+    - shellcheck@0.12.0
+    - shfmt@3.15.0
+    - svgo@4.1.0
+    - taplo@0.10.0
+    - trufflehog@3.100.2
+    - yamllint@1.38.0
+  definitions:
+    # Run mypy against the project environment so that it resolves the
+    # installed dependencies (pydantic, pytest, httpx) instead of typing them as Any.
+    - name: mypy
+      commands:
+        - name: lint
+          version: ">=1.20.0"
+          output: mypy
+          run:
+            mypy --python-executable=${workspace}/.venv/bin/python --ignore-missing-imports
+            --follow-imports=silent --show-error-codes --show-column-numbers --no-incremental
+            ${target}
+          run_from: ${root_or_parent_with_any_config}
+          batch: true
+          success_codes: [0, 1]
+          stdin: false
+  ignore:
+    # Tests use plain assert statements (bandit B101) by design.
+    - linters: [bandit]
+      paths:
+        - tests/**
+        - packages/*/tests/**
+actions:
+  enabled:
+    - trunk-announce
+    - trunk-check-pre-push
+    - trunk-fmt-pre-commit
+    - trunk-upgrade-available

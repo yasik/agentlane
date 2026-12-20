@@ -275,22 +275,24 @@ root task id and infer subagents by comparison:
   stream root.
 - `is_root: bool` — whether the event belongs to the stream's root run.
 
-The emitter latches the first agent run's `task_id` as the stream root. In the
-default single-agent-plus-delegation topology every event in one stream is a
-root event, because a delegated child runs in its own runtime turn and surfaces
-to the parent only as a tool call.
+The emitter latches the first agent run's `task_id` as the stream root. A
+delegated child receives the parent run's hooks, so its events appear in the
+same stream. A child event has `is_root` set to `False` and `parent_task_id`
+set to the task that delegated to it. At depth 2, the `parent_task_id` of a
+helper names the child that started it.
 
 `RunToolStartEvent` / `RunToolEndEvent` additionally carry `is_delegation:
 bool`, set structurally for agent-as-tool and handoff calls (by runner
 tool-definition type, not by name heuristics), so consumers identify delegation
-without an app-side tool-name registry.
+without an app-side tool-name registry. The runner classifies the tools of each
+task separately. A child's own agent tool is a delegation in the child's
+events, even when the root has a plain tool with the same name.
 
 Two scope contracts matter for consumers that aggregate run telemetry:
 
-- `RunAgentEndEvent` fires for child tasks too, carrying that child's `result`,
-  when an application shares run hooks across agents. Treating it as "the whole
-  run ended" records child telemetry as root telemetry; gate root-only
-  aggregation on `is_root`.
+- `RunAgentEndEvent` fires for child tasks too, carrying that child's `result`.
+  Treating it as "the whole run ended" records child telemetry as root
+  telemetry; gate root-only aggregation on `is_root`.
 - State snapshots are root-stream-only by contract: a delegated child never
   emits `RunStateSnapshotEvent` into the parent stream.
 
@@ -299,9 +301,14 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 For `DefaultAgent`, a cancelled `run(...)` reports a `RuntimeError` with
 delivery status `canceled`. The `run_stream(...)` and `run_events(...)`
 interfaces report cancellation with `asyncio.CancelledError`. Cancelled runs
-do not commit partial `RunState`. Cancelling a run on a shared runtime leaves
-that runtime available for later runs. Shim cleanup finishes before the next
-delivery for the same agent starts.
+do not commit partial `RunState`. The `on_agent_error` hook receives the
+working state instead; see [Hooks And Retries](#hooks-and-retries). Token
+cancellation stops an awaited model call in streamed and terminal runs, also
+when the `Model` client does not read its token. A blocking call in a worker
+thread is the exception; see
+[Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+Cancelling a run on a shared runtime leaves that runtime available for later
+runs. Shim cleanup finishes before the next delivery for the same agent starts.
 
 `run_events(...)` and `run_stream(...)` both return a stream handle that
 exposes `aclose()` (inherited from the shared
@@ -311,7 +318,7 @@ cancellation contract is:
 1. **`aclose()` stops the underlying run.** When you pass a
    `cancellation_token` to `run_events(...)`, the runner wires
    `token.cancel` as the stream's `on_close` hook. Calling `await
-   stream.aclose()` therefore cancels that token, which propagates through the
+stream.aclose()` therefore cancels that token, which propagates through the
    async run chain and stops the in-flight provider request. `aclose()` also
    runs the stream's cleanup callbacks (cancelling the internal run task and any
    approval-forwarding task) and ends the iterator. Without a
@@ -393,7 +400,7 @@ to resume the conversation. The persisted `shim_state` survives across resumes.
 persist history that you copy from hooks or from `RunLLMStartEvent.messages`,
 because it can contain ephemeral messages.
 
-`turn_count` counts turns *started*, not completed: the runner increments it at
+`turn_count` counts turns _started_, not completed: the runner increments it at
 the start of each turn, before shims prepare the turn and before the model is
 called. While turn N is being prepared or executed, `turn_count` is `N`, so the
 first turn observes `turn_count == 1`; after the run finishes it equals the
@@ -482,6 +489,11 @@ result back into a tool result for the caller's loop.
 Use this pattern when the caller should continue after the delegated work
 returns.
 
+When the child run fails, the tool result names the error and returns the
+child's partial work, so the caller model can retry, reassign, or stop. For the
+result format, see [Failed helper runs](./tools/agent.md#failed-helper-runs).
+A failed handoff raises an error, because the original agent does not resume.
+
 The first-party base `agent` tool is the generic spawned-helper form of this
 pattern. It accepts a one-word logging/tracing `name` plus a complete `task`
 instruction, spawns a fresh helper, and returns that helper's result as tool
@@ -489,7 +501,8 @@ text. Generic spawned helpers do not inherit the parent conversation or parent
 system prompt. They inherit parent direct tools by default and reuse the
 parent's descriptor shims, so shim-contributed tools and prompt guidance flow
 through the same prepared-turn path used by parent agents. The `Runner` carries
-process-local depth and live-agent limits to prevent runaway recursion.
+process-local depth and live-agent limits to prevent runaway recursion. For the
+result of a call at each limit, see [agent](./tools/agent.md).
 
 The runner resolves child-visible direct tools with `ToolConfig`.
 `INHERIT_TOOLS` merges parent and child-local tools, `OVERRIDE_TOOLS` replaces
@@ -535,6 +548,42 @@ instance:
 
 That keeps the runner model simple. It still receives one resolved hook object
 for the run, even when several hook implementations are active behind it.
+
+Hooks also run for delegated children: agent-as-tool calls, the `agent` tool,
+and handoffs. A child receives the parent run's hooks, except the hooks that
+the parent's shims contribute. Shim hooks reach a child only when the child
+inherits that shim, so no callback runs twice. Each callback receives the task
+that runs it. `task.parent_task_id` is `None` for the root task and names the
+delegating task for a child. Gate whole-run logic on that value, as you gate
+run events on `is_root`.
+
+When a run raises, including a cancelled run, the harness calls
+`on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
+`state` is the run's working state at the failure: the messages and responses
+that the run produced before the error. The harness discards that state after
+the hooks return, so copy what you keep. A failed delegated run reaches this
+hook with the child task, so you can keep a failed helper's history. An error
+that the hook raises does not replace the run error.
+
+When a run starts more model turns than `max_turns` allows, the runner raises
+`MaxTurnsExceededError`, a `RuntimeError` subclass exported from
+`agentlane.harness`.
+
+```python
+from agentlane.harness import RunnerHooks, RunState, Task
+
+
+class FailureRecorder(RunnerHooks):
+    def __init__(self) -> None:
+        self.failures: list[tuple[str, str, list[object]]] = []
+
+    async def on_agent_error(
+        self, task: Task, state: RunState, error: BaseException
+    ) -> None:
+        self.failures.append(
+            (str(task.task_id), type(error).__name__, list(state.history))
+        )
+```
 
 The runner can also add an outer retry layer. That retry is intentionally
 narrow. Provider-specific retries still belong in the model client layer.

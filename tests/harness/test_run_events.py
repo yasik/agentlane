@@ -561,11 +561,16 @@ def test_default_agent_run_events_tag_agent_tool_calls_as_delegation() -> None:
         assert tool_ends["agent"].is_delegation is True
         assert tool_starts["echo"].is_delegation is False
         assert tool_ends["echo"].is_delegation is False
-        # Every event in the parent stream is root: the delegated child runs as a
-        # subroutine and surfaces only as the tagged tool call.
-        assert all(
-            event.is_root for event in events if isinstance(event, _LINEAGE_EVENT_TYPES)
-        )
+        # The delegated child receives the run hooks, so its events appear in
+        # the parent stream as child events of the manager.
+        lineage_events = [
+            event for event in events if isinstance(event, _LINEAGE_EVENT_TYPES)
+        ]
+        root_id = lineage_events[0].task_id
+        child_events = [event for event in lineage_events if not event.is_root]
+        assert child_events
+        assert all(event.task_id != root_id for event in child_events)
+        assert all(event.parent_task_id == root_id for event in child_events)
         # Snapshot-root-only contract: the child emits no state snapshots into
         # the parent stream, so the parent's snapshot turn_counts stay monotonic.
         snapshot_turns = [

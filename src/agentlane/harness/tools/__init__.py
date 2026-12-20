@@ -16,7 +16,15 @@ from ._bash_executor import (
     LocalBashExecutor,
     resolve_bash_shell,
 )
-from ._constants import PLAN_TOOL_NAME
+from ._constants import (
+    BASH_TOOL_NAME,
+    FIND_TOOL_NAME,
+    GREP_TOOL_NAME,
+    PATCH_TOOL_NAME,
+    PLAN_TOOL_NAME,
+    READ_TOOL_NAME,
+    WRITE_TOOL_NAME,
+)
 from ._find import find_tool
 from ._gitignore import GitignoreMatcher
 from ._grep import grep_tool
@@ -67,19 +75,25 @@ __all__ = [
     "BASE_TOOL_NAMES",
     "BASH_MAX_BYTES",
     "BASH_MAX_LINES",
+    "BASH_TOOL_NAME",
     "BashExecutionRequest",
     "BashExecutionResult",
     "BashExecutor",
     "BashShellConfig",
     "FIND_DEFAULT_LIMIT",
+    "FIND_TOOL_NAME",
     "GREP_DEFAULT_LIMIT",
     "GREP_MAX_LINE_LENGTH",
+    "GREP_TOOL_NAME",
     "GitignoreMatcher",
     "HarnessToolDefinition",
     "HarnessToolsShim",
+    "PATCH_TOOL_NAME",
     "PLAN_TOOL_NAME",
     "PLAN_UPDATED_MESSAGE",
     "PlanUpdate",
+    "READ_TOOL_NAME",
+    "WRITE_TOOL_NAME",
     "WorkspaceToolsShim",
     "LS_DEFAULT_LIMIT",
     "LocalBashExecutor",

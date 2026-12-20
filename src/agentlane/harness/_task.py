@@ -15,19 +15,33 @@ class Task(BaseAgent):
     application-specific orchestration can stay open-ended.
     """
 
-    def __init__(self, engine: Engine, bind_id: AgentId | None = None) -> None:
+    def __init__(
+        self,
+        engine: Engine,
+        bind_id: AgentId | None = None,
+        *,
+        parent_task_id: AgentId | None = None,
+    ) -> None:
         """Initialize a task bound to one runtime engine capability.
 
         Args:
             engine: Runtime engine messaging capability exposed to this task.
             bind_id: Optional pre-bound task id, primarily for tests.
+            parent_task_id: Id of the task that delegated to this task. Use
+                ``None`` for a task that no other task started.
         """
         super().__init__(engine, bind_id=bind_id)
+        self._parent_task_id = parent_task_id
 
     @property
     def task_id(self) -> AgentId:
         """Return the runtime-bound task identity."""
         return self.id
+
+    @property
+    def parent_task_id(self) -> AgentId | None:
+        """Return the id of the delegating task, or ``None`` for a root task."""
+        return self._parent_task_id
 
     @classmethod
     def create_factory(cls, *args: Any, **kwargs: Any) -> Callable[[Engine], BaseAgent]:

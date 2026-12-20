@@ -25,6 +25,11 @@ Use this page when adding or changing first-party tools, especially tools under
 
 - Treat the tool name, description, argument schema, prompt snippet, prompt
   guidelines, and result text as a single model-facing contract.
+- Reference tool names through constants exported by the owning package, such
+  as `DEFAULT_AGENT_TOOL_NAME` from `agentlane.harness` or `READ_TOOL_NAME`
+  from `agentlane.harness.tools`. Use the configured `tool.name` when a caller
+  can change the name. Reuse these values in selectors, permission policies,
+  and generated prompts instead of duplicating name literals.
 - The `Tool.description` belongs in the JSON tool schema. Keep it short,
   action-oriented, and explicit about important limits or defaults.
 - When an established related tool exists in AgentLane or an adjacent project,

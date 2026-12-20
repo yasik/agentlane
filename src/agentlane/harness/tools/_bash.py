@@ -1,5 +1,6 @@
 """Bash tool implementation for first-party harness base tools."""
 
+import asyncio
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -182,17 +183,25 @@ async def _run_bash(
         cwd=cwd,
         timeout_seconds=args.timeout,
     )
-    permission_error = await evaluate_tool_permission(
-        ToolPermissionRequest(
-            tool_name=BASH_TOOL_NAME,
-            operation=ToolOperation.EXECUTE_COMMAND,
-            cwd=cwd,
-            command=args.command,
-        ),
-        policy=permissions,
-        approval_callback=approval_callback,
-        context=context,
+
+    # Approval can wait on the application, so cancellation must cover this step too.
+    permission_task = asyncio.create_task(
+        evaluate_tool_permission(
+            ToolPermissionRequest(
+                tool_name=BASH_TOOL_NAME,
+                operation=ToolOperation.EXECUTE_COMMAND,
+                cwd=cwd,
+                command=args.command,
+            ),
+            policy=permissions,
+            approval_callback=approval_callback,
+            context=context,
+        )
     )
+    cancellation_token.link_future(permission_task)
+    permission_error = await permission_task
+    if cancellation_token.is_cancelled:
+        raise asyncio.CancelledError
     if permission_error is not None:
         return permission_error
 

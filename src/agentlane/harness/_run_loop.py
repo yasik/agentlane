@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
@@ -52,12 +53,15 @@ from ._constants import (
     DEFAULT_HANDOFF_AGENT_NAME,
     MISSING_MODEL_CHOICE,
 )
+from ._errors import MaxTurnsExceededError
 from ._events import (
     RunEventEmitter,
     RunStateSnapshotBoundary,
+    run_event_emitters,
 )
 from ._handoff import (
     DefaultAgentToolInput,
+    DelegatedRunCapture,
     DelegationKind,
     default_handoff_task_message,
     default_handoff_tool_result,
@@ -65,7 +69,7 @@ from ._handoff import (
     delegated_result_text,
     require_handoff_result,
 )
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, runner_hooks_without
 from ._lifecycle import (
     AgentDescriptor,
     AgentTool,
@@ -102,7 +106,7 @@ class _AgentDelegationLimit(LowercaseStrEnum):
     """Returned when a child would exceed the configured delegation depth."""
 
     THREAD = "thread"
-    """Returned when all configured concurrent child slots are occupied."""
+    """Returned when all child slots are occupied and the caller holds a slot."""
 
 
 class _NextStep(Enum):
@@ -174,13 +178,25 @@ class RunnerTask(Protocol):
 
 @dataclass(slots=True)
 class AgentDelegationState:
-    """Process-local guard state for generic spawned agent calls."""
+    """Process-local guard state for generic spawned agent calls.
+
+    A caller that holds no slot, such as the root agent, waits for a free
+    slot. Waiting callers wake in arrival order. A spawned child holds a slot,
+    so it gets an immediate thread-limit result instead: if it waited, it
+    could wait for a slot that only it or its ancestors can release.
+
+    Each wait uses a future of the running event loop, so one runner works
+    across separate ``asyncio.run(...)`` calls. The checks and updates have no
+    ``await`` between them, so they need no lock.
+    """
 
     max_depth: int
     max_threads: int
     _live_agents: int = 0
     _depth_by_agent: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
-    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _waiters: deque[asyncio.Future[None]] = field(
+        default_factory=deque[asyncio.Future[None]]
+    )
 
     async def reserve_child(
         self,
@@ -188,28 +204,62 @@ class AgentDelegationState:
         parent_id: AgentId,
         child_id: AgentId,
     ) -> _AgentDelegationLimit | None:
-        """Reserve a live child slot and record its recursive depth."""
-        async with self._lock:
-            parent_depth = self._depth_by_agent.get(parent_id, 0)
-            child_depth = parent_depth + 1
-            if child_depth > self.max_depth:
-                return _AgentDelegationLimit.DEPTH
-            if self._live_agents >= self.max_threads:
+        """Reserve a live child slot and record its recursive depth.
+
+        Waits for a free slot when the parent holds no slot. Cancellation
+        ends the wait without a reservation.
+        """
+        parent_depth = self._depth_by_agent.get(parent_id, 0)
+        child_depth = parent_depth + 1
+        if child_depth > self.max_depth:
+            return _AgentDelegationLimit.DEPTH
+
+        # Only a caller that holds no slot can wait without a deadlock.
+        while self._live_agents >= self.max_threads:
+            if parent_id in self._depth_by_agent:
                 return _AgentDelegationLimit.THREAD
 
-            # Reserve the depth and thread slot together before the child starts.
-            self._live_agents += 1
-            self._depth_by_agent[child_id] = child_depth
+            await self._wait_for_release()
 
-            return None
+        # Reserve the depth and thread slot together before the child starts.
+        self._live_agents += 1
+        self._depth_by_agent[child_id] = child_depth
+
+        return None
 
     async def release_child(self, *, child_id: AgentId) -> None:
-        """Release a child slot after a delegated agent call finishes."""
-        async with self._lock:
-            if child_id in self._depth_by_agent:
-                del self._depth_by_agent[child_id]
-                if self._live_agents > 0:
-                    self._live_agents -= 1
+        """Release a child slot and wake the oldest caller that waits."""
+        if child_id not in self._depth_by_agent:
+            return
+
+        del self._depth_by_agent[child_id]
+        if self._live_agents > 0:
+            self._live_agents -= 1
+
+        self._wake_next_waiter()
+
+    async def _wait_for_release(self) -> None:
+        """Wait in line until a release wakes this caller."""
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            # Pass a wake-up that arrived with the cancellation to the next caller.
+            if waiter.done() and not waiter.cancelled():
+                self._wake_next_waiter()
+            raise
+        finally:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+
+    def _wake_next_waiter(self) -> None:
+        """Wake the oldest caller that still waits."""
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
 
 
 @dataclass(slots=True)
@@ -287,7 +337,20 @@ class RunLoop:
         self.runner_task = runner_task
         self.model = model
         self.state = state
-        self.agent_delivery = AgentDelivery(agent, delegate_runner, cancellation_token)
+        self.shims = _shim_manager(self.agent)
+
+        # Pass run hooks to delegated children. Shim hooks follow shim
+        # inheritance instead, so a child that inherits a shim does not get
+        # its hooks twice.
+        self.agent_delivery = AgentDelivery(
+            agent,
+            delegate_runner,
+            cancellation_token,
+            child_hooks=runner_hooks_without(
+                hooks,
+                self.shims.runner_hooks if self.shims is not None else (),
+            ),
+        )
         self.agent_delegation = agent_delegation
         self.tool_executor = tool_executor
         self.hooks = hooks
@@ -299,6 +362,10 @@ class RunLoop:
         self.run_events = run_events
         self.control_stream = control_stream
 
+        # Child loops have no emitter of their own but inherit the stream's
+        # event hooks, so they register their delegation tools through them.
+        self.event_emitters = run_event_emitters(hooks)
+
         # Keep tool budgets, pending results, and accepted input local to this run.
         self.transient_state = DefaultRunContext()
         self.tool_call_counts: dict[str, int] = {}
@@ -306,7 +373,6 @@ class RunLoop:
         self.pending_calls: dict[str, _PendingToolCall] = {}
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
-        self.shims = _shim_manager(self.agent)
 
         # Build the harness retry policy once for models that do not own retries.
         self._retryable_run_once = retry_on_errors(
@@ -382,7 +448,7 @@ class RunLoop:
     async def _prepare_turn(self) -> PreparedTurn:
         self.state.turn_count += 1
         if self.state.turn_count > self.max_turns:
-            raise RuntimeError(
+            raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
 
@@ -411,25 +477,28 @@ class RunLoop:
                 turn.tools, self.tool_call_counts, self.tool_round_trips
             )
 
-        # Classify delegation events against the final tool catalog.
-        if self.run_events is not None:
-            self.run_events.register_delegation_tool_names(
-                frozenset(
-                    tool.name
-                    for tool in (
-                        turn.tools.normalized_tools if turn.tools is not None else ()
-                    )
-                    if isinstance(
-                        tool,
-                        (
-                            AgentTool,
-                            DefaultAgentTool,
-                            HandoffTool,
-                            DefaultHandoffTool,
-                        ),
-                    )
+        # Classify this task's delegation events against its final tool catalog.
+        if self.event_emitters:
+            delegation_names = frozenset(
+                tool.name
+                for tool in (
+                    turn.tools.normalized_tools if turn.tools is not None else ()
+                )
+                if isinstance(
+                    tool,
+                    (
+                        AgentTool,
+                        DefaultAgentTool,
+                        HandoffTool,
+                        DefaultHandoffTool,
+                    ),
                 )
             )
+            for emitter in self.event_emitters:
+                emitter.register_delegation_tool_names(self.agent, delegation_names)
+
+        # Only the stream's root loop emits state snapshots.
+        if self.run_events is not None:
             self.run_events.state_snapshot(
                 RunStateSnapshotBoundary.TURN_PREPARED, self.state
             )
@@ -873,6 +942,13 @@ class RunLoop:
             except BaseException as exc:
                 cleanup_errors.append(exc)
 
+        # Give hooks the failed run's working state before the lifecycle drops it.
+        if run_error is not None:
+            try:
+                await self.hooks.on_agent_error(self.agent, self.state, run_error)
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+
         try:
             await self.hooks.on_agent_end(self.agent, result)
         except BaseException as exc:
@@ -932,14 +1008,19 @@ class RunLoop:
         """Execute one single model attempt (no retry logic here)."""
 
         await self.hooks.on_llm_start(self.agent, messages)
-        response = await model(
-            provider_messages(messages),
-            extra_call_args=model_args,
-            schema=self.runner_task.schema,
-            tools=tools,
-            cancellation_token=self.cancellation_token,
-            parent_span=parent_span,
-        )
+
+        # Stop the call on token cancellation, also for a model that ignores
+        # the token it receives.
+        async with cancellation_scope(self.cancellation_token):
+            response = await model(
+                provider_messages(messages),
+                extra_call_args=model_args,
+                schema=self.runner_task.schema,
+                tools=tools,
+                cancellation_token=self.cancellation_token,
+                parent_span=parent_span,
+            )
+
         await self.hooks.on_llm_end(self.agent, response)
 
         return response
@@ -1366,17 +1447,13 @@ class RunLoop:
             + tuple(child_descriptor.shims or ()),
         )
 
-        # Use runtime delivery so child registration and lifecycle stay centralized.
-        outcome = await self.agent_delivery.send(
+        return await self._deliver_agent_tool(
             recipient=delegated_agent_id(
                 self.agent.id, tool_name, kind=DelegationKind.TOOL
             ),
             descriptor=child_descriptor,
             run_input=run_input,
-            parent_tools=self.runner_task.base_tools,
         )
-
-        return delegated_result_text(outcome)
 
     async def _run_default_agent_tool(
         self,
@@ -1421,17 +1498,38 @@ class RunLoop:
                     inherit_definitions=True,
                 ),
             )
-            outcome = await self.agent_delivery.send(
+            return await self._deliver_agent_tool(
                 recipient=child_id,
                 descriptor=child_descriptor,
                 run_input=[parsed_input.task],
-                parent_tools=self.runner_task.base_tools,
             )
-
-            return delegated_result_text(outcome)
         finally:
             # Release the slot after success, failure, or cancellation.
             await self.agent_delegation.release_child(child_id=child_id)
+
+    async def _deliver_agent_tool(
+        self,
+        *,
+        recipient: AgentId,
+        descriptor: AgentDescriptor,
+        run_input: list[RunHistoryItem],
+    ) -> str:
+        """Run one agent-as-tool child and render its result or failure."""
+
+        # Capture a child failure at its source, where the error type and the
+        # partial state still exist.
+        capture = DelegatedRunCapture(recipient)
+
+        # Use runtime delivery so child registration and lifecycle stay centralized.
+        outcome = await self.agent_delivery.send(
+            recipient=recipient,
+            descriptor=descriptor,
+            run_input=run_input,
+            parent_tools=self.runner_task.base_tools,
+            extra_hooks=capture,
+        )
+
+        return delegated_result_text(outcome, capture.failure)
 
 
 def _resolved_child_descriptor(

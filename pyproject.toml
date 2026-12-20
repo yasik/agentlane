@@ -28,39 +28,33 @@ dependencies = [
   "faker>=40.18.0,<41.0.0",
 ]
 classifiers = [
-    "Typing :: Typed",
-    "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Operating System :: OS Independent",
-    "Topic :: Software Development :: Libraries :: Python Modules",
-    "License :: OSI Approved :: MIT License",
+  "Typing :: Typed",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "License :: OSI Approved :: MIT License",
 ]
 
 [project.optional-dependencies]
-braintrust = [
-  "braintrust>=0.0.168",
-]
-claude-agent-sdk = [
-  "claude-agent-sdk==0.2.141",
-]
-litellm = [
-  "litellm==1.108.30",
-]
+comms = ["aiohttp>=3.13,<4"]
+braintrust = ["braintrust>=0.0.168"]
+claude-agent-sdk = ["claude-agent-sdk==0.2.141"]
+litellm = ["litellm==1.108.30"]
 openai = []
 all = [
+  "aiohttp>=3.13,<4",
   "braintrust>=0.0.168",
   "claude-agent-sdk==0.2.141",
   "litellm==1.108.30",
   "mcp>=2.2,<3",
 ]
-mcp = [
-  "mcp>=2.2,<3",
-]
+mcp = ["mcp>=2.2,<3"]
 
 [project.urls]
 Repository = "https://github.com/yasik/agentlane"
@@ -72,14 +66,7 @@ disallow_untyped_defs = false
 disallow_untyped_calls = false
 
 [[tool.mypy.overrides]]
-module = [
-  "demjson3",
-  "demjson3.*",
-  "ripgrepy",
-  "ripgrepy.*",
-  "yaml",
-  "yaml.*",
-]
+module = ["demjson3", "demjson3.*", "ripgrepy", "ripgrepy.*", "yaml", "yaml.*"]
 ignore_missing_imports = true
 
 # The static website has its own build and is not part of any distribution.
@@ -91,6 +78,7 @@ packages = [
   "src/agentlane",
   "packages/braintrust/src/agentlane_braintrust",
   "packages/claude_agent_sdk/src/agentlane_claude_agent_sdk",
+  "packages/communication/src/agentlane_comms",
   "packages/litellm/src/agentlane_litellm",
   "packages/openai/src/agentlane_openai",
   "packages/process_bridge/src/agentlane_process_bridge",
@@ -101,6 +89,7 @@ packages = [
 "src" = ""
 "packages/braintrust/src" = ""
 "packages/claude_agent_sdk/src" = ""
+"packages/communication/src" = ""
 "packages/litellm/src" = ""
 "packages/openai/src" = ""
 "packages/process_bridge/src" = ""

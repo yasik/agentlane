@@ -306,6 +306,54 @@ def test_bash_tool_approval_callback_can_allow_command(tmp_path: Path) -> None:
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("pending_approval", [True, False])
+def test_bash_tool_cancels_approval_before_dispatch(
+    tmp_path: Path, pending_approval: bool
+) -> None:
+    class RequireApprovalPolicy:
+        def check(self, request: ToolPermissionRequest) -> ToolPermissionDecision:
+            del request
+
+            return ToolPermissionDecision.require_approval()
+
+    async def scenario() -> None:
+        executor = _FakeBashExecutor()
+        token = CancellationToken()
+        entered = asyncio.Event()
+
+        async def approve(
+            request: ToolPermissionRequest, decision: ToolPermissionDecision
+        ) -> ToolPermissionDecision:
+            del request, decision
+            entered.set()
+            if pending_approval:
+                await asyncio.Future[None]()
+            else:
+                # Cancel after the decision completes but before the caller resumes.
+                asyncio.get_running_loop().call_soon(token.cancel)
+
+            return ToolPermissionDecision.allow()
+
+        tool = _executable_tool(
+            bash_tool(
+                cwd=tmp_path,
+                executor=executor,
+                permissions=RequireApprovalPolicy(),
+                approval_callback=approve,
+            )
+        )
+        task = asyncio.create_task(tool.run(tool.args_type()(command="pwd"), token))
+        if pending_approval:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            token.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+
+        assert executor.requests == []
+
+    asyncio.run(scenario())
+
+
 def test_bash_tool_returns_nonzero_exit_code() -> None:
     output = _run_bash("printf 'before fail\\n'; exit 7")
 

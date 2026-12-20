@@ -40,6 +40,30 @@ class RunnerHooks:
         _ = task
         _ = result
 
+    async def on_agent_error(
+        self,
+        task: Task,
+        state: RunState,
+        error: BaseException,
+    ) -> None:
+        """Handle a failed agent run.
+
+        The harness calls this hook when a run raises, including a cancelled
+        run, and then calls ``on_agent_end`` with ``None``. A failed delegated
+        run reaches this hook with the child task.
+
+        Args:
+            task: Harness task or agent whose run failed.
+            state: Working run state at the failure. It holds the messages and
+                responses that the run produced before the error. The harness
+                discards this state after the hooks return, so copy the values
+                that you keep.
+            error: Exception that ended the run.
+        """
+        _ = task
+        _ = state
+        _ = error
+
     async def on_llm_start(
         self,
         task: Task,
@@ -106,6 +130,11 @@ class _MergedRunnerHooks(RunnerHooks):
     def __init__(self, hooks: Sequence[RunnerHooks]) -> None:
         self._hooks = tuple(hooks)
 
+    @property
+    def members(self) -> tuple[RunnerHooks, ...]:
+        """Return the composed hook instances in callback order."""
+        return self._hooks
+
     async def on_agent_start(
         self,
         task: Task,
@@ -121,6 +150,15 @@ class _MergedRunnerHooks(RunnerHooks):
     ) -> None:
         for hook in self._hooks:
             await hook.on_agent_end(task, result)
+
+    async def on_agent_error(
+        self,
+        task: Task,
+        state: RunState,
+        error: BaseException,
+    ) -> None:
+        for hook in self._hooks:
+            await hook.on_agent_error(task, state, error)
 
     async def on_llm_start(
         self,
@@ -166,6 +204,42 @@ def coerce_runner_hooks(
     if len(flattened_hooks) == 1:
         return flattened_hooks[0]
     return _MergedRunnerHooks(flattened_hooks)
+
+
+def runner_hooks_without(
+    hooks: RunnerHooks,
+    excluded: Sequence[RunnerHooks],
+) -> RunnerHooks:
+    """Return ``hooks`` without the given hook instances.
+
+    Args:
+        hooks: Normalized hooks from ``coerce_runner_hooks``.
+        excluded: Hook instances to remove, compared by identity.
+
+    Returns:
+        RunnerHooks: The remaining hooks, in their original order.
+    """
+    excluded_ids = {id(hook) for hook in excluded}
+
+    return coerce_runner_hooks(
+        [hook for hook in runner_hook_leaves(hooks) if id(hook) not in excluded_ids]
+    )
+
+
+def runner_hook_leaves(hooks: RunnerHooks) -> tuple[RunnerHooks, ...]:
+    """Return the hook instances in ``hooks``, with merged hooks expanded.
+
+    A delegated child composes the hooks it inherits with its own hooks, so
+    merged hooks can contain merged hooks.
+    """
+    if not isinstance(hooks, _MergedRunnerHooks):
+        return (hooks,)
+
+    leaves: list[RunnerHooks] = []
+    for hook in hooks.members:
+        leaves.extend(runner_hook_leaves(hook))
+
+    return tuple(leaves)
 
 
 def _flatten_runner_hooks(
