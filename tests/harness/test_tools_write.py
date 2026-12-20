@@ -8,6 +8,8 @@ from agentlane.harness import Agent, AgentDescriptor, Runner, RunState
 from agentlane.harness.shims import PreparedTurn, ShimBindingContext
 from agentlane.harness.tools import (
     HarnessToolsShim,
+    PathRule,
+    PathRulesToolPermissionPolicy,
     ToolOperation,
     ToolPathResolver,
     WorkspaceToolPermissionPolicy,
@@ -100,6 +102,31 @@ def test_write_tool_denies_create_outside_workspace_policy(tmp_path: Path) -> No
 
     assert output == f"permission denied: write is not allowed for `{outside}`"
     assert not outside.exists()
+
+
+def test_write_tool_follows_path_rules(tmp_path: Path) -> None:
+    shared = tmp_path / "shared"
+    scratch = tmp_path / "scratch"
+    shared.mkdir()
+    scratch.mkdir()
+    write = write_tool(
+        cwd=scratch,
+        permissions=PathRulesToolPermissionPolicy(
+            [
+                PathRule(shared, (ToolOperation.READ_FILE,)),
+                PathRule(scratch, (ToolOperation.CREATE_FILE,)),
+            ]
+        ),
+    )
+
+    allowed = run_tool(write, path="notes.txt", content="notes")
+    denied = run_tool(write, path=str(shared / "notes.txt"), content="notes")
+
+    assert allowed == f"Wrote 5 bytes to {scratch / 'notes.txt'}."
+    assert denied == (
+        f"permission denied: write is not allowed for `{shared / 'notes.txt'}`"
+    )
+    assert not (shared / "notes.txt").exists()
 
 
 def test_write_tool_denies_parent_directory_creation_before_side_effect(

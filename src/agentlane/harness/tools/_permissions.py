@@ -412,6 +412,107 @@ class PathScopeToolPermissionPolicy:
         return ToolPermissionDecision.allow()
 
 
+class PathRule:
+    """One file or directory and the path operations allowed under it.
+
+    Use rules with `PathRulesToolPermissionPolicy`. A rule with no operations
+    denies its path, so it can close a subtree inside a broader rule.
+    """
+
+    path: Path
+    operations: frozenset[ToolOperation]
+
+    def __init__(
+        self,
+        path: str | Path,
+        operations: Iterable[ToolOperation | str],
+    ) -> None:
+        # Resolve the scope once, the same as the other local path policies.
+        self.path = _real_path(Path(path))
+        self.operations = frozenset(
+            _coerce_operation(operation) for operation in operations
+        )
+
+
+class PathRulesToolPermissionPolicy:
+    """Path boundary with a separate operation set for each path.
+
+    Use this when an agent needs different access to different paths, such as
+    read-only shared input and a writable private workspace. The most specific
+    rule that contains the target path decides; a target that no rule contains
+    is denied. Rule paths match the same way as `PathScopeToolPermissionPolicy`
+    scopes: existing directories cover descendants, and existing files and
+    future paths cover only that exact path. Symlinks resolve to their targets
+    before matching.
+
+    Non-path operations, such as command execution, are denied unless listed
+    in `allowed_non_path_operations`, because path rules cannot bound them.
+    """
+
+    rules: tuple[PathRule, ...]
+    allowed_non_path_operations: frozenset[ToolOperation]
+
+    def __init__(
+        self,
+        rules: Iterable[PathRule],
+        *,
+        allowed_non_path_operations: Iterable[ToolOperation | str] = (),
+    ) -> None:
+        self.rules = tuple(rules)
+        self.allowed_non_path_operations = frozenset(
+            _coerce_operation(operation) for operation in allowed_non_path_operations
+        )
+
+        # Two rules for one path would make the deciding rule ambiguous.
+        paths = [rule.path for rule in self.rules]
+        if len(set(paths)) != len(paths):
+            raise ValueError("more than one rule names the same path")
+
+        # Rules bound paths, so they accept only path operations.
+        for rule in self.rules:
+            invalid = rule.operations.difference(_PATH_OPERATIONS)
+            if invalid:
+                raise ValueError(
+                    "path rules accept only path operations; got: "
+                    f"{_operation_names(invalid)}"
+                )
+
+        # Path operations belong in rules, not in the non-path opt-in.
+        invalid = self.allowed_non_path_operations.intersection(_PATH_OPERATIONS)
+        if invalid:
+            raise ValueError(
+                "allowed_non_path_operations accepts only non-path operations; "
+                f"got: {_operation_names(invalid)}"
+            )
+
+    def check(self, request: ToolPermissionRequest) -> ToolPermissionDecision:
+        # Path rules cannot bound commands or network access; the host opts in.
+        if request.operation not in _PATH_OPERATIONS:
+            if request.operation in self.allowed_non_path_operations:
+                return ToolPermissionDecision.allow()
+
+            return ToolPermissionDecision.deny()
+
+        if request.path is None:
+            return ToolPermissionDecision.deny()
+
+        matches = [
+            rule
+            for rule in self.rules
+            if _is_path_inside_scope(request.path, scope=rule.path)
+        ]
+        if not matches:
+            return ToolPermissionDecision.deny()
+
+        # Rules that contain one path lie on one ancestor chain, so the deepest
+        # rule path is the most specific.
+        rule = max(matches, key=lambda match: len(match.path.parts))
+        if request.operation not in rule.operations:
+            return ToolPermissionDecision.deny()
+
+        return ToolPermissionDecision.allow()
+
+
 async def evaluate_tool_permission(
     request: ToolPermissionRequest,
     *,
@@ -658,6 +759,11 @@ def _nearest_existing_parent(path: Path) -> Path:
 
 def _real_path(path: Path) -> Path:
     return path.expanduser().resolve(strict=False)
+
+
+def _operation_names(operations: Iterable[ToolOperation]) -> str:
+    """Return operation names in a stable order for error messages."""
+    return ", ".join(sorted(operation.value for operation in operations))
 
 
 def _coerce_operation(operation: ToolOperation | str) -> ToolOperation:

@@ -103,7 +103,8 @@ Use this page when adding or changing first-party tools, especially tools under
 - Keep single-root and multi-scope path policies separate. Use
   `WorkspaceToolPermissionPolicy` for a hard workspace boundary, and
   `PathScopeToolPermissionPolicy` when an app has explicitly approved files or
-  directories outside the current workspace.
+  directories outside the current workspace. Use
+  `PathRulesToolPermissionPolicy` when paths need different operation sets.
 - Document subtle constructor semantics where they affect safety. For example,
   `grants=None` should mean no grant allowlist, while `grants=()` should mean
   an empty allowlist that denies every grant-checked request.
