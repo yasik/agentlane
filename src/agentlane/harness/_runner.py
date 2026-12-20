@@ -44,7 +44,9 @@ class Runner:
                 generic spawned ``agent`` tool calls. A direct child has depth
                 1.
             agent_max_threads: Process-local live-agent cap for generic
-                spawned ``agent`` tool calls.
+                spawned ``agent`` tool calls. When all slots are busy, a call
+                from an agent that holds no slot waits for a free slot. A call
+                from a spawned agent returns a thread-limit result at once.
             is_retryable: Optional predicate for retry eligibility. Defaults
                 to the standard HTTP-status-code check in ``retry_on_errors``.
         """

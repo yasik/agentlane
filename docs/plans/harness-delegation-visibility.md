@@ -16,8 +16,9 @@ Each step closes one gap from the Stage 3 review and ends with a review.
        (gap 1, source capture for RL and production). Waiting for review.
 3. [x] `MaxTurnsExceededError` and safe failure text with partial work for the
        delegating model (gap 1, model-visible part). Waiting for review.
-4. [ ] Thread limit: wait for a free helper slot instead of an immediate
-       "Solve the task yourself" result (gap 7). Design review first.
+4. [x] Thread limit: wait for a free helper slot instead of an immediate
+       "Solve the task yourself" result (gap 7). Design approved without a
+       flag. Waiting for review.
 5. [ ] Cancellation of a coordinator run: keep or report helper partial work
        (gap 3). Test first, then fix if needed.
 6. [ ] Update the centralized topology guide and factory docstring for the
@@ -344,3 +345,99 @@ work kept with the first detail line only, `MaxTurnsExceededError` is a
 `RuntimeError`.
 
 Checks: full verification stack passed (2,188 passed, 1 skipped; TypeScript tests passed; markdownlint not installed, skipped). `trunk check`: no issues. `make -C website check`: passed. No live model calls.
+
+## Step 4 design: wait for a free helper slot
+
+### Problem
+
+`AgentDelegationState.reserve_child` returns `THREAD` at once when all live
+slots are busy. Parallel `agent` calls run through `asyncio.gather`, so a
+coordinator that asks for more helpers than `agent_max_threads` in one turn
+gets `Agent thread limit reached. Solve the task yourself.` for the extra
+calls. The model then does the work itself or spends turns on retries. In the
+centralized topology, `max_population` is meant as a limit on concurrent
+helpers, not as a limit on the number of tasks the coordinator can delegate.
+
+### Why plain waiting is not safe
+
+A caller that holds a slot must not wait for a slot. Example: limit 1,
+depth 2. Helper A holds the only slot and calls `agent`. A waits for a slot
+that only A can release, so the run stops forever.
+
+### Rule
+
+- A caller that holds no slot waits for a free slot, first in, first out.
+  The root agent and handoff children hold no slot.
+- A caller that holds a slot (a spawned helper at depth 1 or more) keeps the
+  immediate thread-limit result. This rule prevents the deadlock above: only
+  callers that hold nothing wait, and each slot holder finishes without
+  waiting on a slot.
+- The depth limit does not change: it still returns at once.
+- The wait ends when a slot is free or the run is cancelled. Cancellation
+  reserves nothing. There is no new timeout: the run's cancellation token
+  already bounds the wait.
+
+### Owner and changes
+
+- `AgentDelegationState` (in `_run_loop.py`) owns the rule. Add an
+  `asyncio.Condition` on the existing lock; `reserve_child` waits on it when
+  the parent holds no slot; `release_child` wakes one waiter.
+- No new public option. The decision for review is whether a
+  `Runner(agent_wait_for_slot=...)` flag is needed to keep the old
+  fail-fast behavior at the root. Recommendation: no flag, because no use case
+  needs the old behavior at the root.
+
+### Client view
+
+```python
+agent = create_centralized(lead_model, worker_model, max_population=3)
+# The coordinator calls `agent` 5 times in one turn. Two helpers run at once;
+# the other three start as slots become free. All 5 results return in the
+# same turn. Before: 3 results said "Solve the task yourself."
+```
+
+### Tests and docs
+
+- Change `test_active_worker_cap_releases_slots_for_later_delegation` and the
+  thread-limit test in `test_tools_agent.py`: root calls wait and all run.
+- New: a waiting call starts only after a slot is free (order check); a
+  depth-1 helper still gets the thread-limit result; a cancelled run with a
+  waiting call ends and releases no slot that it did not hold.
+- Docs: `docs/harness/tools/agent.md` (thread limit), `docs/harness/runner.md`,
+  `docs/topologies/centralized.md`, factory docstring for `max_population`.
+
+## Step 4 results
+
+Changes:
+
+- `AgentDelegationState.reserve_child` waits when the parent holds no slot
+  and returns `THREAD` when it holds one. Each wait is a future of the
+  running loop in a FIFO `deque`; `release_child` wakes the oldest waiter. A
+  waiter that is cancelled after its wake-up passes the wake-up on. The
+  checks and updates have no `await` between them, so the old lock is gone.
+- Why not `asyncio.Condition`: a first version used one. A check showed that
+  a long-lived condition binds to the first event loop, so a `Runner` reused
+  across separate `asyncio.run(...)` calls failed with "bound to a different
+  event loop" on the second wait. Per-wait futures do not bind the state to a
+  loop.
+- Fairness: a woken caller can lose the slot to a new caller that arrives
+  before it resumes; it then waits again at the end of the line. That needs
+  a new caller in the short time between the wake-up and the resume, so it is
+  rare. Strict order would need a direct slot hand-off; not needed now.
+- Docs: `docs/harness/tools/agent.md`, `Runner` docstring,
+  `AGENT_THREAD_LIMIT_REACHED` docstring, `docs/topologies/centralized.md`,
+  factory docstring for `max_population`.
+
+Changed tests (intended):
+
+- `test_agent_tool_rejects_at_thread_limit` is now
+  `test_root_agent_tool_call_waits_for_a_free_slot`: the second call starts
+  only after the first helper finishes, and both results return.
+- `test_active_worker_cap_releases_slots_for_later_delegation` is now
+  `test_extra_delegations_wait_for_a_free_worker_slot`.
+
+New tests: a helper that holds the only slot gets the thread-limit result
+without a deadlock; a cancelled wait reserves no slot, and a release wakes a
+waiting call. Each new or changed test fails with the old fail-fast code.
+
+New test also: `test_slot_waits_work_across_separate_event_loops`.

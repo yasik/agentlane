@@ -77,7 +77,15 @@ part of the tool schema. When the depth limit is reached, the tool result is:
 Agent depth limit reached. Solve the task yourself.
 ```
 
-When the live-agent thread limit is reached, the tool result is:
+When all `agent_max_threads` slots are busy, the result depends on the caller:
+
+- A call from an agent that holds no slot, such as the root agent, waits for a
+  free slot and then runs. A model can request more helpers in one turn than
+  the limit allows; the extra helpers start as earlier helpers finish. To set
+  a time limit on the wait, cancel the run with a `CancellationToken`.
+- A call from a spawned helper, which holds a slot, returns at once. If it
+  waited, it could wait for a slot that only it or its parent can release.
+  The tool result is:
 
 ```text
 Agent thread limit reached. Solve the task yourself.

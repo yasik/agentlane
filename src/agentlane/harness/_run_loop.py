@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
@@ -104,7 +105,7 @@ class _AgentDelegationLimit(LowercaseStrEnum):
     """Returned when a child would exceed the configured delegation depth."""
 
     THREAD = "thread"
-    """Returned when all configured concurrent child slots are occupied."""
+    """Returned when all child slots are occupied and the caller holds a slot."""
 
 
 class _NextStep(Enum):
@@ -176,13 +177,25 @@ class RunnerTask(Protocol):
 
 @dataclass(slots=True)
 class AgentDelegationState:
-    """Process-local guard state for generic spawned agent calls."""
+    """Process-local guard state for generic spawned agent calls.
+
+    A caller that holds no slot, such as the root agent, waits for a free
+    slot. Waiting callers wake in arrival order. A spawned child holds a slot,
+    so it gets an immediate thread-limit result instead: if it waited, it
+    could wait for a slot that only it or its ancestors can release.
+
+    Each wait uses a future of the running event loop, so one runner works
+    across separate ``asyncio.run(...)`` calls. The checks and updates have no
+    ``await`` between them, so they need no lock.
+    """
 
     max_depth: int
     max_threads: int
     _live_agents: int = 0
     _depth_by_agent: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
-    _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _waiters: deque[asyncio.Future[None]] = field(
+        default_factory=deque[asyncio.Future[None]]
+    )
 
     async def reserve_child(
         self,
@@ -190,28 +203,62 @@ class AgentDelegationState:
         parent_id: AgentId,
         child_id: AgentId,
     ) -> _AgentDelegationLimit | None:
-        """Reserve a live child slot and record its recursive depth."""
-        async with self._lock:
-            parent_depth = self._depth_by_agent.get(parent_id, 0)
-            child_depth = parent_depth + 1
-            if child_depth > self.max_depth:
-                return _AgentDelegationLimit.DEPTH
-            if self._live_agents >= self.max_threads:
+        """Reserve a live child slot and record its recursive depth.
+
+        Waits for a free slot when the parent holds no slot. Cancellation
+        ends the wait without a reservation.
+        """
+        parent_depth = self._depth_by_agent.get(parent_id, 0)
+        child_depth = parent_depth + 1
+        if child_depth > self.max_depth:
+            return _AgentDelegationLimit.DEPTH
+
+        # Only a caller that holds no slot can wait without a deadlock.
+        while self._live_agents >= self.max_threads:
+            if parent_id in self._depth_by_agent:
                 return _AgentDelegationLimit.THREAD
 
-            # Reserve the depth and thread slot together before the child starts.
-            self._live_agents += 1
-            self._depth_by_agent[child_id] = child_depth
+            await self._wait_for_release()
 
-            return None
+        # Reserve the depth and thread slot together before the child starts.
+        self._live_agents += 1
+        self._depth_by_agent[child_id] = child_depth
+
+        return None
 
     async def release_child(self, *, child_id: AgentId) -> None:
-        """Release a child slot after a delegated agent call finishes."""
-        async with self._lock:
-            if child_id in self._depth_by_agent:
-                del self._depth_by_agent[child_id]
-                if self._live_agents > 0:
-                    self._live_agents -= 1
+        """Release a child slot and wake the oldest caller that waits."""
+        if child_id not in self._depth_by_agent:
+            return
+
+        del self._depth_by_agent[child_id]
+        if self._live_agents > 0:
+            self._live_agents -= 1
+
+        self._wake_next_waiter()
+
+    async def _wait_for_release(self) -> None:
+        """Wait in line until a release wakes this caller."""
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.append(waiter)
+        try:
+            await waiter
+        except asyncio.CancelledError:
+            # Pass a wake-up that arrived with the cancellation to the next caller.
+            if waiter.done() and not waiter.cancelled():
+                self._wake_next_waiter()
+            raise
+        finally:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+
+    def _wake_next_waiter(self) -> None:
+        """Wake the oldest caller that still waits."""
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                return
 
 
 @dataclass(slots=True)

@@ -122,8 +122,10 @@ async def test_factory_reuses_agents_tools_shims_and_native_events() -> None:
 
 
 @pytest.mark.asyncio
-async def test_active_worker_cap_releases_slots_for_later_delegation() -> None:
+async def test_extra_delegations_wait_for_a_free_worker_slot() -> None:
     release = asyncio.Event()
+    first_started = asyncio.Event()
+    started: list[str] = []
 
     class HoldWorker(Shim):
         @property
@@ -135,14 +137,19 @@ async def test_active_worker_cap_releases_slots_for_later_delegation() -> None:
         ) -> None:
             del transient_state
             if state.instructions == "Worker guidance.":
+                started.append(str(state.history[-1]))
+                first_started.set()
                 await release.wait()
 
     lead = SequenceModel(
         [
             make_assistant_response(
-                None, tool_calls=[_delegate("one"), _delegate("two")]
+                None,
+                tool_calls=[
+                    _delegate("one", task="Part one."),
+                    _delegate("two", task="Part two."),
+                ],
             ),
-            make_assistant_response(None, tool_calls=[_delegate("replacement")]),
             make_assistant_response("Done."),
         ]
     )
@@ -161,24 +168,30 @@ async def test_active_worker_cap_releases_slots_for_later_delegation() -> None:
         worker_instructions="Worker guidance.",
     )
 
-    stream = await agent.run_events("Delegate independent work.")
-    rejected = 0
+    run = asyncio.create_task(agent.run("Delegate independent work."))
     try:
-        async with asyncio.timeout(5):
-            async for event in stream:
-                if isinstance(event, RunToolEndEvent) and "thread limit" in str(
-                    event.result
-                ):
-                    rejected += 1
-                    release.set()
-            result = await stream.result()
+        # One worker slot exists, so the second helper waits and does not fail.
+        await asyncio.wait_for(first_started.wait(), timeout=5)
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert not run.done()
+        assert started == ["Part one."]
+
+        release.set()
+        result = await asyncio.wait_for(run, timeout=5)
     finally:
         release.set()
-        await stream.aclose()
 
-    assert rejected == 1
-    assert len(worker.calls) == 2
+    # Both helpers ran in order, and the coordinator got both results in one turn.
     assert result.final_output == "Done."
+    assert started == ["Part one.", "Part two."]
+    assert len(worker.calls) == 2
+    tool_results = [
+        str(message["content"])
+        for message in lead.calls[1]
+        if message.get("role") == "tool"
+    ]
+    assert tool_results == ["First finding.", "Next finding."]
 
 
 @pytest.mark.asyncio

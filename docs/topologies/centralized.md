@@ -37,7 +37,10 @@ The value sets a maximum. The coordinator decides how many helpers to start.
 If you need a fixed number of helpers, state that number in `instructions`.
 The factory does not enforce a fixed helper count.
 
-A finished helper releases its slot. The runner's depth limit prevents helpers
+A finished helper releases its slot. When the coordinator asks for more helpers
+than there are free slots, the extra calls wait for a free slot and then run.
+All results return to the coordinator in the same turn. The runner's depth
+limit prevents helpers
 from spawning further helpers. At population one, the coordinator runs without
 the `agent` tool, including when a caller shim contributes that tool.
 

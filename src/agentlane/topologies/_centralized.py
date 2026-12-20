@@ -65,7 +65,8 @@ def create_centralized(
         worker_model: Model client for every helper.
         max_population: Maximum number of active agents, including the
             coordinator. At most ``max_population - 1`` helpers run at the same
-            time, and a finished helper releases its slot. The coordinator
+            time. An extra helper call waits for a free slot, and a finished
+            helper releases its slot. The coordinator
             decides how many helpers to start; this value does not start a
             fixed number. At ``1``, the coordinator runs without the ``agent``
             tool, also when a shim contributes that tool. Must be a positive

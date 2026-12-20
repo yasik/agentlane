@@ -11,6 +11,7 @@ from agentlane.harness._handoff import (
     delegated_result_text,
 )
 from agentlane.harness._lifecycle import DefaultAgentTool
+from agentlane.harness._run_loop import AgentDelegationState
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.tools import (
     HarnessToolDefinition,
@@ -20,7 +21,7 @@ from agentlane.harness.tools import (
     base_harness_tools,
 )
 from agentlane.harness.tools._shim import render_harness_tools_prompt
-from agentlane.messaging import DeliveryOutcome, DeliveryStatus, MessageId
+from agentlane.messaging import AgentId, DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import MessageDict, ModelResponse, Tools
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
@@ -399,7 +400,7 @@ def test_agent_tool_rejects_beyond_recursive_depth_limit() -> None:
     asyncio.run(scenario())
 
 
-def test_agent_tool_rejects_at_thread_limit() -> None:
+def test_root_agent_tool_call_waits_for_a_free_slot() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()
         runner = Runner(agent_max_threads=1)
@@ -438,22 +439,151 @@ def test_agent_tool_rejects_at_thread_limit() -> None:
 
         run_task = asyncio.create_task(agent.run("Run helpers"))
         await asyncio.wait_for(child_model.all_started.wait(), timeout=1.0)
+
+        # The second call waits while the first helper holds the only slot.
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert child_model.tasks == ["Handle alpha."]
+
         release.set()
+        result = await asyncio.wait_for(run_task, timeout=1.0)
 
-        result = await run_task
-
+        # The waiting call starts after the slot is free, in the same turn.
         assert result.final_output == "Handled with limit."
+        assert child_model.tasks == ["Handle alpha.", "Handle beta."]
         tool_result_contents = [
             message["content"]
             for message in parent_model.calls[1]
             if message.get("role") == "tool"
         ]
-        assert "Agent thread limit reached. Solve the task yourself." in (
-            tool_result_contents
-        )
-        assert child_model.tasks == ["Handle alpha."]
+        assert tool_result_contents == ["done: Handle alpha.", "done: Handle beta."]
 
     asyncio.run(scenario())
+
+
+def test_helper_that_holds_a_slot_gets_thread_limit_without_waiting() -> None:
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        runner = Runner(agent_max_depth=2, agent_max_threads=1)
+        model = SequenceModel(
+            [
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[
+                        make_tool_call(
+                            tool_id="call_root",
+                            name="agent",
+                            arguments='{"name":"Worker","task":"Delegate again."}',
+                        )
+                    ],
+                ),
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[
+                        make_tool_call(
+                            tool_id="call_nested",
+                            name="agent",
+                            arguments='{"name":"Helper","task":"Find it."}',
+                        )
+                    ],
+                ),
+                make_assistant_response(content="Worker done."),
+                make_assistant_response(content="Lead done."),
+            ]
+        )
+        agent = DefaultAgent(
+            runtime=runtime,
+            runner=runner,
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=model,
+                shims=(HarnessToolsShim((agent_tool(),)),),
+            ),
+        )
+
+        result = await asyncio.wait_for(agent.run("Start"), timeout=1.0)
+
+        # The worker holds the only slot, so waiting would never end.
+        assert result.final_output == "Lead done."
+        nested_tool_results = [
+            message["content"]
+            for message in model.calls[2]
+            if message.get("role") == "tool"
+        ]
+        assert nested_tool_results == [
+            "Agent thread limit reached. Solve the task yourself."
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_slot_wait_reserves_no_slot() -> None:
+    async def scenario() -> None:
+        state = AgentDelegationState(max_depth=1, max_threads=1)
+        root = AgentId.from_values("lead", "root")
+        first = AgentId.from_values("worker", "first")
+
+        assert await state.reserve_child(parent_id=root, child_id=first) is None
+
+        # Cancel a call that waits for the only slot.
+        waiting = asyncio.create_task(
+            state.reserve_child(
+                parent_id=root, child_id=AgentId.from_values("worker", "second")
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+        # After release, exactly one slot is free again.
+        await state.release_child(child_id=first)
+        third = AgentId.from_values("worker", "third")
+        reserved = await asyncio.wait_for(
+            state.reserve_child(parent_id=root, child_id=third), timeout=1.0
+        )
+        assert reserved is None
+
+        blocked = asyncio.create_task(
+            state.reserve_child(
+                parent_id=root, child_id=AgentId.from_values("worker", "fourth")
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not blocked.done()
+
+        # A release wakes the waiting call.
+        await state.release_child(child_id=third)
+        assert await asyncio.wait_for(blocked, timeout=1.0) is None
+
+    asyncio.run(scenario())
+
+
+def test_slot_waits_work_across_separate_event_loops() -> None:
+    state = AgentDelegationState(max_depth=1, max_threads=1)
+    root = AgentId.from_values("lead", "root")
+
+    async def wait_for_slot(tag: str) -> None:
+        first = AgentId.from_values("worker", f"{tag}-first")
+        second = AgentId.from_values("worker", f"{tag}-second")
+        assert await state.reserve_child(parent_id=root, child_id=first) is None
+
+        # The second call waits until the first slot is released.
+        waiting = asyncio.create_task(
+            state.reserve_child(parent_id=root, child_id=second)
+        )
+        await asyncio.sleep(0)
+        assert not waiting.done()
+        await state.release_child(child_id=first)
+        assert await asyncio.wait_for(waiting, timeout=1.0) is None
+        await state.release_child(child_id=second)
+
+    # A runner is often reused across separate `asyncio.run(...)` calls.
+    asyncio.run(wait_for_slot("one"))
+    asyncio.run(wait_for_slot("two"))
 
 
 def test_delegated_failure_text_is_sanitized() -> None:
