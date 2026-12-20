@@ -94,8 +94,24 @@ the helper's working state at the failure.
 
 The factory does not set a wall-clock limit or a total model-call limit for
 the coordinator and its helpers. For a wall-clock limit, cancel the run with a
-`CancellationToken`. For a total model-call limit, wrap the `Model` clients
-that you pass to the factory.
+`CancellationToken` or put the call in `asyncio.timeout(...)`. Cancellation
+stops the running helpers too, and their slots become free for the next run.
+The cancelled run returns no result. To keep the partial work, implement
+`on_agent_error`: each helper and then the coordinator call it with
+`asyncio.CancelledError` and the state at the cancellation.
+
+```python
+import asyncio
+
+try:
+    async with asyncio.timeout(300):
+        result = await agent.run("Review the repository.")
+except TimeoutError:
+    result = None  # The hooks already have each agent's partial work.
+```
+
+For a total model-call limit, wrap the `Model` clients that you pass to the
+factory.
 
 ## Stream follow-up work
 

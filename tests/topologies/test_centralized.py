@@ -3,7 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from harness.tools_test_utils import (
@@ -415,3 +415,142 @@ async def test_hooks_observe_helpers_with_coordinator_parent() -> None:
         parent for task, parent in recorder.parents.items() if task != coordinator_id
     ]
     assert helper_parents == [coordinator_id]
+
+
+class _HangAfterToolModel(SequenceModel):
+    """Call `echo` once, then wait for cancellation while `hang` is set."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.hang = True
+        self.hanging = 0
+        self.all_hanging = asyncio.Event()
+
+    async def get_response(
+        self,
+        messages: list[MessageDict],
+        extra_call_args: dict[str, object] | None = None,
+        schema: object | None = None,
+        tools: Tools | None = None,
+        cancellation_token: CancellationToken | None = None,
+        parent_span: Span[Any] | None = None,
+        **kwargs: object,
+    ) -> ModelResponse:
+        del extra_call_args, schema, tools, parent_span, kwargs
+        self.calls.append([dict(message) for message in messages])
+
+        # First request: do one piece of work through the echo tool.
+        if messages[-1].get("role") != "tool":
+            return make_assistant_response(
+                None,
+                tool_calls=[
+                    make_tool_call(
+                        tool_id=f"echo-{len(self.calls)}",
+                        name="echo",
+                        arguments='{"text":"partial finding"}',
+                    )
+                ],
+            )
+
+        # Second request: hang until the token cancels it, as real clients do.
+        if self.hang:
+            assert cancellation_token is not None
+            self.hanging += 1
+            if self.hanging == 2:
+                self.all_hanging.set()
+            pending: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            cancellation_token.link_future(pending)
+            await pending
+
+        return make_assistant_response("Worker done.")
+
+
+class _FailureRecorder(RunnerHooks):
+    def __init__(self) -> None:
+        self.failures: list[tuple[str, str | None, BaseException, list[object]]] = []
+
+    async def on_agent_error(
+        self, task: Task, state: RunState, error: BaseException
+    ) -> None:
+        parent = str(task.parent_task_id) if task.parent_task_id else None
+        self.failures.append((str(task.task_id), parent, error, list(state.history)))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_reports_helper_partial_work_and_frees_slots() -> None:
+    recorder = _FailureRecorder()
+    worker = _HangAfterToolModel()
+    lead = SequenceModel(
+        [
+            make_assistant_response(
+                None, tool_calls=[_delegate("one"), _delegate("two")]
+            ),
+            make_assistant_response(None, tool_calls=[_delegate("again")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    agent = create_centralized(
+        lead,
+        worker,
+        max_population=3,
+        tools=Tools(tools=[echo_tool("echo")], parallel_tool_calls=True),
+        hooks=recorder,
+    )
+
+    # Cancel the coordinator while both helpers hang after their first tool call.
+    token = CancellationToken()
+    run = asyncio.create_task(agent.run("Delegate.", cancellation_token=token))
+    await asyncio.wait_for(worker.all_hanging.wait(), timeout=5)
+    token.cancel()
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await asyncio.wait_for(run, timeout=5)
+
+    # Each helper reports its partial work to the hooks, before the coordinator.
+    coordinator_id = str(agent.agent_id)
+    helper_failures = [f for f in recorder.failures if f[1] == coordinator_id]
+    assert len(helper_failures) == 2
+    for _, _, error, history in helper_failures:
+        assert isinstance(error, asyncio.CancelledError)
+        assert any(
+            isinstance(item, dict)
+            and cast(dict[str, object], item).get("content") == "partial finding"
+            for item in history
+        )
+    assert recorder.failures[-1][0] == coordinator_id
+
+    # The cancelled helpers released their slots, so the next run can delegate.
+    worker.hang = False
+    result = await asyncio.wait_for(agent.run("Delegate again."), timeout=5)
+    assert result.final_output == "Done."
+
+
+@pytest.mark.asyncio
+async def test_wall_clock_timeout_reports_helper_partial_work() -> None:
+    recorder = _FailureRecorder()
+    worker = _HangAfterToolModel()
+    lead = SequenceModel(
+        [make_assistant_response(None, tool_calls=[_delegate("one"), _delegate("two")])]
+    )
+    agent = create_centralized(
+        lead,
+        worker,
+        max_population=3,
+        tools=Tools(tools=[echo_tool("echo")], parallel_tool_calls=True),
+        hooks=recorder,
+    )
+
+    # A wall-clock limit from `asyncio.timeout` cancels the helpers too.
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.5):
+            await agent.run("Delegate.")
+
+    # Both helpers and the coordinator report their partial state.
+    coordinator_id = str(agent.agent_id)
+    assert [failure[1] for failure in recorder.failures] == [
+        coordinator_id,
+        coordinator_id,
+        None,
+    ]
+    assert all(
+        isinstance(failure[2], asyncio.CancelledError) for failure in recorder.failures
+    )

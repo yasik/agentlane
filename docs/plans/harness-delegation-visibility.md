@@ -19,8 +19,8 @@ Each step closes one gap from the Stage 3 review and ends with a review.
 4. [x] Thread limit: wait for a free helper slot instead of an immediate
        "Solve the task yourself" result (gap 7). Design approved without a
        flag. Waiting for review.
-5. [ ] Cancellation of a coordinator run: keep or report helper partial work
-       (gap 3). Test first, then fix if needed.
+5. [x] Cancellation of a coordinator run: keep or report helper partial work
+       (gap 3). Tests show no code change is needed. Waiting for review.
 6. [ ] Update the centralized topology guide and factory docstring for the
        new hook behavior.
 
@@ -441,3 +441,27 @@ without a deadlock; a cancelled wait reserves no slot, and a release wakes a
 waiting call. Each new or changed test fails with the old fail-fast code.
 
 New test also: `test_slot_waits_work_across_separate_event_loops`.
+
+## Step 5 results
+
+Tests first. Both pass on the current code, so step 5 changes no runtime code.
+
+- `test_cancelled_run_reports_helper_partial_work_and_frees_slots`: a token
+  cancels the coordinator while 2 helpers wait in a model call after one tool
+  call. Each helper calls `on_agent_error` with `CancelledError` and a history
+  that holds its tool result; the coordinator calls it last. A second run on
+  the same agent delegates again, so the cancelled helpers released their
+  slots.
+- `test_wall_clock_timeout_reports_helper_partial_work`: `asyncio.timeout`
+  without a token gives the same reports. A manual check also found no tasks
+  left after the timeout.
+- Docs: `docs/topologies/centralized.md` shows the wall-clock pattern and
+  where the partial work goes.
+
+Finding, not changed: `RunLoop._run_once` (terminal model calls) does not use
+`cancellation_scope`; streamed model calls do. A terminal call ends on token
+cancellation only when the `Model` client links its request to the token.
+The LiteLLM and OpenAI clients do this with `link_future`. A custom `Model`
+that ignores the token keeps the run open after `token.cancel()`. Task
+cancellation (`asyncio.timeout`) is not affected. The first version of the
+test used a model that ignored the token and timed out for this reason.
