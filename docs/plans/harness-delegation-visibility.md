@@ -14,8 +14,8 @@ Each step closes one gap from the Stage 3 review and ends with a review.
        no opt-out flag. Waiting for review.
 2. [x] `RunnerHooks.on_agent_error` with the working state at the failure
        (gap 1, source capture for RL and production). Waiting for review.
-3. [ ] `MaxTurnsExceededError` and safe failure text with partial work for the
-       delegating model (gap 1, model-visible part).
+3. [x] `MaxTurnsExceededError` and safe failure text with partial work for the
+       delegating model (gap 1, model-visible part). Waiting for review.
 4. [ ] Thread limit: wait for a free helper slot instead of an immediate
        "Solve the task yourself" result (gap 7). Design review first.
 5. [ ] Cancellation of a coordinator run: keep or report helper partial work
@@ -239,8 +239,8 @@ coordinator = DefaultAgent(runtime=runtime, runner=runner, descriptor=..., hooks
       use them on all four delegation paths.
 - [x] Add `RunnerHooks.on_agent_error`; forward it in `_MergedRunnerHooks`; call
       it from `RunLoop._finish_run`.
-- [ ] Add `MaxTurnsExceededError` and export it.
-- [ ] Add the capture hook and the new `delegated_result_text` rendering.
+- [x] Add `MaxTurnsExceededError` and export it.
+- [x] Add the capture hook and the new `delegated_result_text` rendering.
 - [ ] Use `task.parent_task_id` in `_RunLineage`.
 - [ ] Tests with scripted models: failure detail (max turns, model behavior,
       provider-style error hides its message), partial work and truncation,
@@ -312,3 +312,35 @@ and a failing error hook keeps the run error.
 
 Checks: full verification stack passed (2,184 passed, 1 skipped; TypeScript
 tests passed; markdownlint not installed, skipped). No live model calls.
+
+## Step 3 results
+
+The harness session (`claude/kind-burnell-18efbc`) had also implemented the
+whole plan in its worktree, without commits. Step 3 reuses its failure-text
+code and tests. Its steps 1 and 2 code duplicated commits `72293fa` and
+`66864d5`, so this branch keeps its own versions of those steps.
+
+Changes:
+
+- `MaxTurnsExceededError(RuntimeError)` in `_errors.py`, exported from
+  `agentlane.harness`; the turn-limit check raises it.
+- `DelegatedRunCapture` and `DelegatedRunFailure` in `_handoff.py`. The capture
+  is an `on_agent_error` hook for one child id; it copies the state.
+- `delegated_result_text(outcome, failure)` renders status, error type,
+  harness-written detail (first line, 500 characters), and partial work
+  (newest 8,000 characters). Provider messages do not reach the model.
+- `RunLoop._deliver_agent_tool` gives each agent-as-tool child a capture hook
+  through the new `AgentDelivery.send(extra_hooks=...)`. The capture applies
+  to that child only; grandchildren also get it, and it ignores them by id.
+- Handoff failure semantics do not change.
+- Docs: `docs/harness/tools/agent.md` (Failed helper runs), `tasks.md` (Task
+  Identity), `runner.md`, `docs/topologies/centralized.md`, factory docstring.
+
+Changed tests (intended): three assertions on the old
+`delegated agent call failed` text now check the new format.
+
+New tests: failure detail with partial work, provider message hidden, newest
+work kept with the first detail line only, `MaxTurnsExceededError` is a
+`RuntimeError`.
+
+Checks: full verification stack passed (2,188 passed, 1 skipped; TypeScript tests passed; markdownlint not installed, skipped). `trunk check`: no issues. `make -C website check`: passed. No live model calls.

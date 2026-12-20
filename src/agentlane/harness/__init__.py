@@ -2,6 +2,7 @@
 
 from ._agent import Agent
 from ._constants import DEFAULT_AGENT_TOOL_NAME
+from ._errors import MaxTurnsExceededError
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -74,6 +75,7 @@ __all__ = [
     "InheritTools",
     "JsonFileStateStore",
     "LiveRunStateView",
+    "MaxTurnsExceededError",
     "OVERRIDE_TOOLS",
     "OverrideTools",
     "PlanUpdateResult",

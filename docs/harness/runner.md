@@ -482,6 +482,11 @@ result back into a tool result for the caller's loop.
 Use this pattern when the caller should continue after the delegated work
 returns.
 
+When the child run fails, the tool result names the error and returns the
+child's partial work, so the caller model can retry, reassign, or stop. For the
+result format, see [Failed helper runs](./tools/agent.md#failed-helper-runs).
+A failed handoff raises an error, because the original agent does not resume.
+
 The first-party base `agent` tool is the generic spawned-helper form of this
 pattern. It accepts a one-word logging/tracing `name` plus a complete `task`
 instruction, spawns a fresh helper, and returns that helper's result as tool
@@ -551,6 +556,10 @@ that the run produced before the error. The harness discards that state after
 the hooks return, so copy what you keep. A failed delegated run reaches this
 hook with the child task, so you can keep a failed helper's history. An error
 that the hook raises does not replace the run error.
+
+When a run starts more model turns than `max_turns` allows, the runner raises
+`MaxTurnsExceededError`, a `RuntimeError` subclass exported from
+`agentlane.harness`.
 
 ```python
 from agentlane.harness import RunnerHooks, RunState, Task

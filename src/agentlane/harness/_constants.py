@@ -67,6 +67,12 @@ AGENT_DEPTH_LIMIT_REACHED = "Agent depth limit reached. Solve the task yourself.
 AGENT_THREAD_LIMIT_REACHED = "Agent thread limit reached. Solve the task yourself."
 """Returned to the model when no concurrent delegated-agent slot is available."""
 
+DELEGATED_ERROR_DETAIL_MAX_CHARS = 500
+"""Maximum length of the error detail returned to a delegating model."""
+
+DELEGATED_PARTIAL_WORK_MAX_CHARS = 8_000
+"""Maximum length of the failed child's partial work returned to its parent model."""
+
 MISSING_MODEL_CHOICE = (
     "Runner expected the model response to contain at least one choice."
 )

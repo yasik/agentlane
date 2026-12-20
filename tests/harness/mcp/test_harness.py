@@ -687,7 +687,7 @@ async def test_child_local_name_collision_requires_explicit_override(
     ).run("test")
     if policy is INHERIT_TOOLS:
         assert not child_model.calls
-        assert "delegated agent call failed" in str(parent_model.calls[1])
+        assert "Error type: ToolNameCollisionError" in str(parent_model.calls[1])
     else:
         assert _names(child_model) == {"remote__read"}
 

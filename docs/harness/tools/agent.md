@@ -82,3 +82,40 @@ When the live-agent thread limit is reached, the tool result is:
 ```text
 Agent thread limit reached. Solve the task yourself.
 ```
+
+## Failed helper runs
+
+When a helper run fails, the tool result tells the calling model what failed
+and returns the helper's partial work. The model can then retry, give the task
+to a different helper, or stop. Agent tools from `AgentDescriptor.as_tool()`
+return the same text. This format applies only to failed runs.
+
+The failure result is similar to the following:
+
+```text
+Error: delegated agent run failed.
+Status: handler_error
+Error type: MaxTurnsExceededError
+Detail: Runner exceeded the configured turn limit of 2.
+Partial work (oldest first):
+[assistant] Checking the policy index.
+[tool echo] index: refunds.md
+```
+
+The result contains the following lines:
+
+- **`Status`**: the delivery status of the helper run.
+- **`Error type`**: the class name of the exception that ended the helper run.
+  The line is present only when the helper run itself failed.
+- **`Detail`**: the first line of the error message, with a maximum of 500
+  characters. The line is present only for errors that the harness writes:
+  `ModelBehaviorError` and `MaxTurnsExceededError`. Other error messages, such
+  as provider messages and tracebacks, do not go to the model.
+- **`Partial work`**: the helper's assistant text and tool results after its
+  input, oldest first. The runner keeps the newest 8,000 characters. When it
+  removes earlier work, the list starts with `[earlier work truncated]`. When
+  the helper did no work, the value is `none`.
+
+To get the full exception and the helper's run state, use the
+`RunnerHooks.on_agent_error` hook. For more information, see
+[Hooks And Retries](../runner.md#hooks-and-retries).

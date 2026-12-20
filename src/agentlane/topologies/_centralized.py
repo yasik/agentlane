@@ -87,8 +87,9 @@ def create_centralized(
             ``RESTRICT_TOOLS.only(...)`` gives helpers only the named tools.
             ``OVERRIDE_TOOLS.with_tools(...)`` replaces the coordinator tools.
         max_turns: Maximum model turns in one run. The coordinator and each
-            helper have separate counts. A run that exceeds the limit fails;
-            a failed helper returns an error result to the coordinator.
+            helper have separate counts. A run that exceeds the limit fails
+            with ``MaxTurnsExceededError``. A failed helper returns the error
+            type and its partial work to the coordinator.
         max_attempts: Total attempts for each model call. ``1`` disables
             retries.
         is_retryable: Predicate that selects retryable model errors. When

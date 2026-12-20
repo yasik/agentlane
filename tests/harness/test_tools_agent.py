@@ -465,7 +465,12 @@ def test_delegated_failure_text_is_sanitized() -> None:
         retryable=False,
     )
 
-    assert delegated_result_text(outcome) == "Error: delegated agent call failed."
+    assert delegated_result_text(outcome) == (
+        "Error: delegated agent run failed.\n"
+        "Status: handler_error\n"
+        "Partial work (oldest first):\n"
+        "none"
+    )
 
 
 class _BlockingChildModel(SequenceModel):

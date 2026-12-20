@@ -1,4 +1,4 @@
-"""Delegated-agent visibility: run hooks and lineage reach delegated children."""
+"""Delegated-agent visibility: hooks, lineage, and failure detail."""
 
 import asyncio
 from typing import Any
@@ -8,16 +8,26 @@ import pytest
 from agentlane.harness import (
     AgentDescriptor,
     DefaultHandoff,
+    MaxTurnsExceededError,
     RunAgentStartEvent,
     Runner,
     RunnerHooks,
     RunState,
+    ShimState,
     Task,
 )
+from agentlane.harness._handoff import DelegatedRunFailure, delegated_result_text
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import Shim
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
-from agentlane.models import MessageDict, ModelResponse, ToolCall, Tools
+from agentlane.messaging import DeliveryOutcome, DeliveryStatus, MessageId
+from agentlane.models import (
+    MessageDict,
+    ModelBehaviorError,
+    ModelResponse,
+    ToolCall,
+    Tools,
+)
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
 
@@ -437,3 +447,143 @@ def test_agent_error_hook_failure_keeps_the_run_error() -> None:
         assert "hook bug" not in str(raised.value)
 
     asyncio.run(scenario())
+
+
+class _ProviderRateLimitError(Exception):
+    """Provider-style error whose message the harness did not write."""
+
+
+def _echo_text_call(tool_id: str, text: str) -> ToolCall:
+    return make_tool_call(
+        tool_id=tool_id, name="echo", arguments=f'{{"text": "{text}"}}'
+    )
+
+
+def _last_tool_result(model: SequenceModel, call_index: int) -> str:
+    return str(model.calls[call_index][-1]["content"])
+
+
+def test_failed_child_returns_error_detail_and_partial_work() -> None:
+    async def scenario() -> None:
+        model = SequenceModel(
+            [
+                _call("agent", '{"name":"Worker","task":"Find the refund policy."}'),
+                make_assistant_response(
+                    content="Checking the policy index.",
+                    tool_calls=[_echo_text_call("e1", "index: refunds.md")],
+                ),
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[_echo_text_call("e2", "refunds within 30 days")],
+                ),
+                make_assistant_response(content="I will retry with a narrower task."),
+            ]
+        )
+        agent = DefaultAgent(
+            runtime=SingleThreadedRuntimeEngine(),
+            runner=Runner(max_turns=2),
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=model,
+                tools=Tools(tools=[echo_tool("echo")]),
+                shims=(HarnessToolsShim((agent_tool(),)),),
+            ),
+        )
+
+        result = await agent.run("go")
+
+        # The parent model reads the failure as a normal tool result.
+        assert result.final_output == "I will retry with a narrower task."
+        assert _last_tool_result(model, 3) == (
+            "Error: delegated agent run failed.\n"
+            "Status: handler_error\n"
+            "Error type: MaxTurnsExceededError\n"
+            "Detail: Runner exceeded the configured turn limit of 2.\n"
+            "Partial work (oldest first):\n"
+            "[assistant] Checking the policy index.\n"
+            "[tool echo] index: refunds.md\n"
+            "[tool echo] refunds within 30 days"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_failed_child_hides_messages_the_harness_did_not_write() -> None:
+    async def scenario() -> None:
+        parent_model = SequenceModel(
+            [
+                _call("agent", '{"name":"Worker","task":"Find it."}'),
+                make_assistant_response(content="parent answer"),
+            ]
+        )
+        child_model = _ScriptedModel(
+            [_ProviderRateLimitError("Traceback: key sk-secret at /srv/app.py")]
+        )
+        agent = DefaultAgent(
+            runtime=SingleThreadedRuntimeEngine(),
+            runner=Runner(),
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=parent_model,
+                shims=(HarnessToolsShim((agent_tool(model=child_model),)),),
+            ),
+        )
+
+        await agent.run("go")
+
+        # The error class reaches the model; the provider message does not.
+        assert _last_tool_result(parent_model, 1) == (
+            "Error: delegated agent run failed.\n"
+            "Status: handler_error\n"
+            "Error type: _ProviderRateLimitError\n"
+            "Partial work (oldest first):\n"
+            "none"
+        )
+
+    asyncio.run(scenario())
+
+
+def test_failure_text_keeps_newest_partial_work_and_first_detail_line() -> None:
+    outcome = DeliveryOutcome.failed(
+        status=DeliveryStatus.HANDLER_ERROR,
+        message_id=MessageId("msg-1"),
+        correlation_id=None,
+        message="unused",
+        retryable=False,
+    )
+    state = RunState(
+        instructions=None,
+        history=[
+            "task text is not partial work",
+            {
+                "role": "tool",
+                "tool_call_id": "a",
+                "name": "read",
+                "content": "x" * 9_000,
+            },
+            {"role": "tool", "tool_call_id": "b", "name": "read", "content": "newest"},
+        ],
+        responses=[],
+        shim_state=ShimState(),
+    )
+    failure = DelegatedRunFailure(
+        error=ModelBehaviorError("Invalid tool call.\nraw response details"),
+        state=state,
+    )
+
+    text = delegated_result_text(outcome, failure)
+
+    # Only the first line of a harness-written message reaches the model.
+    assert "Detail: Invalid tool call.\n" in text
+    assert "raw response details" not in text
+
+    # The input is not partial work, and the newest work survives the cut.
+    assert "task text" not in text
+    partial_work = text.split("Partial work (oldest first):\n", 1)[1]
+    assert partial_work.startswith("[earlier work truncated]\n")
+    assert partial_work.endswith("[tool read] newest")
+    assert len(partial_work) == len("[earlier work truncated]\n") + 8_000
+
+
+def test_max_turns_error_remains_a_runtime_error() -> None:
+    assert issubclass(MaxTurnsExceededError, RuntimeError)

@@ -52,12 +52,14 @@ from ._constants import (
     DEFAULT_HANDOFF_AGENT_NAME,
     MISSING_MODEL_CHOICE,
 )
+from ._errors import MaxTurnsExceededError
 from ._events import (
     RunEventEmitter,
     RunStateSnapshotBoundary,
 )
 from ._handoff import (
     DefaultAgentToolInput,
+    DelegatedRunCapture,
     DelegationKind,
     default_handoff_task_message,
     default_handoff_tool_result,
@@ -394,7 +396,7 @@ class RunLoop:
     async def _prepare_turn(self) -> PreparedTurn:
         self.state.turn_count += 1
         if self.state.turn_count > self.max_turns:
-            raise RuntimeError(
+            raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
 
@@ -1385,17 +1387,13 @@ class RunLoop:
             + tuple(child_descriptor.shims or ()),
         )
 
-        # Use runtime delivery so child registration and lifecycle stay centralized.
-        outcome = await self.agent_delivery.send(
+        return await self._deliver_agent_tool(
             recipient=delegated_agent_id(
                 self.agent.id, tool_name, kind=DelegationKind.TOOL
             ),
             descriptor=child_descriptor,
             run_input=run_input,
-            parent_tools=self.runner_task.base_tools,
         )
-
-        return delegated_result_text(outcome)
 
     async def _run_default_agent_tool(
         self,
@@ -1440,17 +1438,38 @@ class RunLoop:
                     inherit_definitions=True,
                 ),
             )
-            outcome = await self.agent_delivery.send(
+            return await self._deliver_agent_tool(
                 recipient=child_id,
                 descriptor=child_descriptor,
                 run_input=[parsed_input.task],
-                parent_tools=self.runner_task.base_tools,
             )
-
-            return delegated_result_text(outcome)
         finally:
             # Release the slot after success, failure, or cancellation.
             await self.agent_delegation.release_child(child_id=child_id)
+
+    async def _deliver_agent_tool(
+        self,
+        *,
+        recipient: AgentId,
+        descriptor: AgentDescriptor,
+        run_input: list[RunHistoryItem],
+    ) -> str:
+        """Run one agent-as-tool child and render its result or failure."""
+
+        # Capture a child failure at its source, where the error type and the
+        # partial state still exist.
+        capture = DelegatedRunCapture(recipient)
+
+        # Use runtime delivery so child registration and lifecycle stay centralized.
+        outcome = await self.agent_delivery.send(
+            recipient=recipient,
+            descriptor=descriptor,
+            run_input=run_input,
+            parent_tools=self.runner_task.base_tools,
+            extra_hooks=capture,
+        )
+
+        return delegated_result_text(outcome, capture.failure)
 
 
 def _resolved_child_descriptor(

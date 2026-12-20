@@ -46,6 +46,14 @@ Use registration when state should follow the normal `AgentId` reuse model. Use
 binding when you already have a concrete stateful instance and want that exact
 instance tied to one identity.
 
+## Task Identity
+
+`task.task_id` is the runtime-bound `AgentId` of the task. The read-only
+`task.parent_task_id` property is the `AgentId` of the agent that delegated to
+the task. Harness delegation sets it for every child agent. It is `None` for a
+top-level task. Pass `parent_task_id=...` to the `Task` or `Agent` constructor
+to set it yourself.
+
 ## External Agent Tasks
 
 A `Task` can give an external agent harness an AgentLane identity. The optional

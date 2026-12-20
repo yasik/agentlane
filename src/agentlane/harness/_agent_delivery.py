@@ -7,7 +7,7 @@ from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import ModelStreamEvent, Tools
 from agentlane.runtime import CancellationToken, RuntimeEngine
 
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._lifecycle import AgentDescriptor, LifecycleRunner
 from ._run import RunInput, RunResult, RunState
 from ._stream import RunStream
@@ -53,15 +53,19 @@ class AgentDelivery:
         descriptor: AgentDescriptor,
         run_input: RunInput,
         parent_tools: Tools | None,
+        extra_hooks: RunnerHooks | None = None,
     ) -> DeliveryOutcome:
-        """Register the child factory and deliver input through runtime messaging."""
+        """Register the child factory and deliver input through runtime messaging.
+
+        ``extra_hooks`` run after the inherited run hooks for this child only.
+        """
         self._runtime().register_factory(
             recipient.type.value,
             type(self.agent).create_factory(
                 runner=self.runner,
                 descriptor=descriptor,
                 parent_tools=parent_tools,
-                hooks=self.child_hooks,
+                hooks=coerce_runner_hooks(self.child_hooks, extra_hooks),
                 parent_task_id=self.agent.id,
             ),
         )
