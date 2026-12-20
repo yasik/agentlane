@@ -15,6 +15,7 @@ Lineage and scope semantics (see the "Run Events" section of
   ``False`` and ``parent_task_id`` set to the task that delegated to it.
 - Tool start/end events for agent-as-tool and handoff delegation set
   ``is_delegation`` so consumers identify delegation without name heuristics.
+  The runner classifies the tools of each task, including delegated children.
 - ``RunAgentEndEvent`` fires for child tasks with that child's result;
   treating it as "the whole run ended" records child telemetry as root
   telemetry. Gate on ``is_root``.
@@ -39,7 +40,7 @@ from agentlane.models import (
     ToolError,
 )
 
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, runner_hook_leaves
 from ._run import RunResult, RunState, copy_generic_value
 from ._serialization import serialize_value
 from ._stream_base import BaseRunStream
@@ -509,7 +510,7 @@ class RunEventEmitter:
     def __init__(self, emit: Callable[[RunEvent], None]) -> None:
         self._emit = emit
         self._lineage = _RunLineage()
-        self._delegation_tool_names: set[str] = set()
+        self._delegation_tool_names: dict[str, frozenset[str]] = {}
         self._hooks = _RunEventHookAdapter(emit, self._lineage, self)
 
     @property
@@ -517,18 +518,26 @@ class RunEventEmitter:
         """Return hook adapter used to observe existing runner callbacks."""
         return self._hooks
 
-    def register_delegation_tool_names(self, names: frozenset[str]) -> None:
-        """Record which visible tool names delegate to another agent.
+    def register_delegation_tool_names(
+        self,
+        task: Task,
+        names: frozenset[str],
+    ) -> None:
+        """Record which visible tool names of one task delegate to another agent.
 
         The runner classifies delegation tools structurally (by tool-definition
         type), so the emitter can tag delegation tool events without inspecting
-        tool names heuristically.
+        tool names heuristically. Names are kept for each task, because a
+        delegated child can use the same tool name for a different tool.
         """
-        self._delegation_tool_names |= names
+        task_id = str(task.task_id)
+        known = self._delegation_tool_names.get(task_id, frozenset())
+        self._delegation_tool_names[task_id] = known | names
 
-    def is_delegation_tool(self, tool_call: ToolCall) -> bool:
-        """Return whether a tool call targets a registered delegation tool."""
-        return (tool_call.function.name or "") in self._delegation_tool_names
+    def is_delegation_tool(self, task: Task, tool_call: ToolCall) -> bool:
+        """Return whether a tool call of one task targets a delegation tool."""
+        names = self._delegation_tool_names.get(str(task.task_id), frozenset())
+        return (tool_call.function.name or "") in names
 
     def model_stream_event(self, event: ModelStreamEvent) -> None:
         """Emit a wrapped model stream event."""
@@ -619,6 +628,20 @@ class RunEventEmitter:
         )
 
 
+def run_event_emitters(hooks: RunnerHooks) -> tuple[RunEventEmitter, ...]:
+    """Return the run-event emitters whose hook adapters are in ``hooks``.
+
+    A delegated child has no emitter of its own, but it inherits the parent
+    stream's hook adapter. The child uses the emitter to register its own
+    delegation tools.
+    """
+    return tuple(
+        hook.emitter
+        for hook in runner_hook_leaves(hooks)
+        if isinstance(hook, _RunEventHookAdapter)
+    )
+
+
 class _RunEventHookAdapter(RunnerHooks):
     """Runner hook adapter that emits high-level run events."""
 
@@ -631,6 +654,11 @@ class _RunEventHookAdapter(RunnerHooks):
         self._emit = emit
         self._lineage = lineage
         self._emitter = emitter
+
+    @property
+    def emitter(self) -> RunEventEmitter:
+        """Return the emitter that owns this adapter."""
+        return self._emitter
 
     async def on_agent_start(
         self,
@@ -713,7 +741,7 @@ class _RunEventHookAdapter(RunnerHooks):
                 task_name=_task_name(task),
                 task_id=task_id,
                 tool_call=tool_call,
-                is_delegation=self._emitter.is_delegation_tool(tool_call),
+                is_delegation=self._emitter.is_delegation_tool(task, tool_call),
                 parent_task_id=parent_task_id,
                 is_root=is_root,
             )
@@ -736,7 +764,7 @@ class _RunEventHookAdapter(RunnerHooks):
                 result=result,
                 ok=outcome.ok,
                 error=outcome.error,
-                is_delegation=self._emitter.is_delegation_tool(tool_call),
+                is_delegation=self._emitter.is_delegation_tool(task, tool_call),
                 parent_task_id=parent_task_id,
                 is_root=is_root,
             )

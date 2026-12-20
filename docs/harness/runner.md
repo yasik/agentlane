@@ -284,7 +284,9 @@ helper names the child that started it.
 `RunToolStartEvent` / `RunToolEndEvent` additionally carry `is_delegation:
 bool`, set structurally for agent-as-tool and handoff calls (by runner
 tool-definition type, not by name heuristics), so consumers identify delegation
-without an app-side tool-name registry.
+without an app-side tool-name registry. The runner classifies the tools of each
+task separately. A child's own agent tool is a delegation in the child's
+events, even when the root has a plain tool with the same name.
 
 Two scope contracts matter for consumers that aggregate run telemetry:
 

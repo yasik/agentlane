@@ -57,6 +57,7 @@ from ._errors import MaxTurnsExceededError
 from ._events import (
     RunEventEmitter,
     RunStateSnapshotBoundary,
+    run_event_emitters,
 )
 from ._handoff import (
     DefaultAgentToolInput,
@@ -361,6 +362,10 @@ class RunLoop:
         self.run_events = run_events
         self.control_stream = control_stream
 
+        # Child loops have no emitter of their own but inherit the stream's
+        # event hooks, so they register their delegation tools through them.
+        self.event_emitters = run_event_emitters(hooks)
+
         # Keep tool budgets, pending results, and accepted input local to this run.
         self.transient_state = DefaultRunContext()
         self.tool_call_counts: dict[str, int] = {}
@@ -472,25 +477,28 @@ class RunLoop:
                 turn.tools, self.tool_call_counts, self.tool_round_trips
             )
 
-        # Classify delegation events against the final tool catalog.
-        if self.run_events is not None:
-            self.run_events.register_delegation_tool_names(
-                frozenset(
-                    tool.name
-                    for tool in (
-                        turn.tools.normalized_tools if turn.tools is not None else ()
-                    )
-                    if isinstance(
-                        tool,
-                        (
-                            AgentTool,
-                            DefaultAgentTool,
-                            HandoffTool,
-                            DefaultHandoffTool,
-                        ),
-                    )
+        # Classify this task's delegation events against its final tool catalog.
+        if self.event_emitters:
+            delegation_names = frozenset(
+                tool.name
+                for tool in (
+                    turn.tools.normalized_tools if turn.tools is not None else ()
+                )
+                if isinstance(
+                    tool,
+                    (
+                        AgentTool,
+                        DefaultAgentTool,
+                        HandoffTool,
+                        DefaultHandoffTool,
+                    ),
                 )
             )
+            for emitter in self.event_emitters:
+                emitter.register_delegation_tool_names(self.agent, delegation_names)
+
+        # Only the stream's root loop emits state snapshots.
+        if self.run_events is not None:
             self.run_events.state_snapshot(
                 RunStateSnapshotBoundary.TURN_PREPARED, self.state
             )

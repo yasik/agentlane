@@ -500,6 +500,26 @@ Two claims the subagent could not verify are now checked and asserted in
 token-cancelled `DefaultAgent.run` raises `RuntimeError` with status
 `canceled`, and the coordinator's `on_agent_error` gets `CancelledError`.
 
-Open finding (no change): `is_delegation` can be `False` on the tool events
-of a delegation tool that only a child sees, because only the root loop
-registers delegation tool names (listed in "Out of scope" above).
+Finding: `is_delegation` could be `False` on the tool events of a delegation
+tool that only a child sees, because only the root loop registered delegation
+tool names. Fixed after review; see "is_delegation for child tools".
+
+## is_delegation for child tools
+
+Approved by Yasik after step 6.
+
+- `RunEventEmitter` keeps delegation tool names for each task id, so a child
+  tool and a root tool with the same name do not affect each other.
+  `register_delegation_tool_names(task, names)` and
+  `is_delegation_tool(task, tool_call)` take the task.
+- `run_event_emitters(hooks)` in `_events.py` finds the emitters whose hook
+  adapters are in a run's hooks. `RunLoop` uses it, so a child loop, which
+  has no `run_events`, registers its own delegation tools through the
+  adapter it inherited. Only the root loop still emits state snapshots.
+- `runner_hook_leaves(hooks)` in `_hooks.py` expands nested merged hooks; a
+  child composes inherited hooks with its own, so merged hooks can nest.
+  `runner_hooks_without` now uses it too.
+- New test: `test_is_delegation_follows_the_tools_of_each_task` (failed
+  before the change: the child's `helper` agent tool had
+  `is_delegation=False`).
+- Docs: `docs/harness/runner.md` (lineage section), `_events.py` docstring.

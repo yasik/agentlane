@@ -219,12 +219,27 @@ def runner_hooks_without(
     Returns:
         RunnerHooks: The remaining hooks, in their original order.
     """
-    members = hooks.members if isinstance(hooks, _MergedRunnerHooks) else (hooks,)
     excluded_ids = {id(hook) for hook in excluded}
 
     return coerce_runner_hooks(
-        [hook for hook in members if id(hook) not in excluded_ids]
+        [hook for hook in runner_hook_leaves(hooks) if id(hook) not in excluded_ids]
     )
+
+
+def runner_hook_leaves(hooks: RunnerHooks) -> tuple[RunnerHooks, ...]:
+    """Return the hook instances in ``hooks``, with merged hooks expanded.
+
+    A delegated child composes the hooks it inherits with its own hooks, so
+    merged hooks can contain merged hooks.
+    """
+    if not isinstance(hooks, _MergedRunnerHooks):
+        return (hooks,)
+
+    leaves: list[RunnerHooks] = []
+    for hook in hooks.members:
+        leaves.extend(runner_hook_leaves(hook))
+
+    return tuple(leaves)
 
 
 def _flatten_runner_hooks(

@@ -13,6 +13,7 @@ from agentlane.harness import (
     Runner,
     RunnerHooks,
     RunState,
+    RunToolStartEvent,
     ShimState,
     Task,
 )
@@ -587,3 +588,55 @@ def test_failure_text_keeps_newest_partial_work_and_first_detail_line() -> None:
 
 def test_max_turns_error_remains_a_runtime_error() -> None:
     assert issubclass(MaxTurnsExceededError, RuntimeError)
+
+
+def test_is_delegation_follows_the_tools_of_each_task() -> None:
+    async def scenario() -> None:
+        helper = AgentDescriptor(
+            name="Helper",
+            description="h",
+            model=SequenceModel([make_assistant_response(content="helper answer")]),
+        )
+        worker = AgentDescriptor(
+            name="Worker",
+            description="w",
+            model=SequenceModel(
+                [
+                    _call("helper", "{}"),
+                    make_assistant_response(content="worker answer"),
+                ]
+            ),
+            tools=Tools(tools=[helper.as_tool(name="helper")]),
+        )
+        lead_model = SequenceModel(
+            [
+                _call("helper", '{"text":"x"}'),
+                _call("worker", "{}"),
+                make_assistant_response(content="done"),
+            ]
+        )
+        agent = DefaultAgent(
+            runtime=SingleThreadedRuntimeEngine(),
+            runner=Runner(),
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=lead_model,
+                tools=Tools(tools=[echo_tool("helper"), worker.as_tool(name="worker")]),
+            ),
+        )
+
+        stream = await agent.run_events("go")
+        events = [event async for event in stream]
+        await stream.result()
+
+        # The lead's `helper` is a plain tool; the worker's `helper` delegates.
+        starts = [
+            (event.is_root, event.tool_call.function.name, event.is_delegation)
+            for event in events
+            if isinstance(event, RunToolStartEvent)
+        ]
+        assert (True, "helper", False) in starts
+        assert (True, "worker", True) in starts
+        assert (False, "helper", True) in starts
+
+    asyncio.run(scenario())
