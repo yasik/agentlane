@@ -2412,3 +2412,43 @@ async def test_runner_rejects_missing_stream_response_and_finishes_cleanup(
     assert state.responses == []
     assert not any(event[0] == "llm_end" for event in hooks.events)
     assert hooks.events[-1] == ("agent_end", ("Incomplete", None))
+
+
+@pytest.mark.asyncio
+async def test_token_cancellation_stops_a_model_that_ignores_the_token() -> None:
+    errors: list[BaseException] = []
+
+    class _ErrorRecorder(RunnerHooks):
+        async def on_agent_error(
+            self, task: Task, state: RunState, error: BaseException
+        ) -> None:
+            del task, state
+            errors.append(error)
+
+    started = asyncio.Event()
+    model = _SequenceModel(
+        [make_assistant_response(content="never")],
+        started=started,
+        release=asyncio.Event(),
+    )
+    runner = Runner()
+    agent = Agent(
+        SingleThreadedRuntimeEngine(),
+        runner,
+        descriptor=AgentDescriptor(name="Slow", model=model),
+    )
+    token = CancellationToken()
+    state = RunState(instructions=None, history=["help"], responses=[])
+
+    # The model never returns and never reads its token.
+    run = asyncio.create_task(
+        runner.run(agent, state, hooks=_ErrorRecorder(), cancellation_token=token)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    token.cancel()
+
+    # The runner still ends the call and reports the cancellation.
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run, timeout=1.0)
+    assert len(errors) == 1
+    assert isinstance(errors[0], asyncio.CancelledError)

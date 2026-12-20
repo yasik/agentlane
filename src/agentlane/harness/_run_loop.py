@@ -1000,14 +1000,19 @@ class RunLoop:
         """Execute one single model attempt (no retry logic here)."""
 
         await self.hooks.on_llm_start(self.agent, messages)
-        response = await model(
-            provider_messages(messages),
-            extra_call_args=model_args,
-            schema=self.runner_task.schema,
-            tools=tools,
-            cancellation_token=self.cancellation_token,
-            parent_span=parent_span,
-        )
+
+        # Stop the call on token cancellation, also for a model that ignores
+        # the token it receives.
+        async with cancellation_scope(self.cancellation_token):
+            response = await model(
+                provider_messages(messages),
+                extra_call_args=model_args,
+                schema=self.runner_task.schema,
+                tools=tools,
+                cancellation_token=self.cancellation_token,
+                parent_span=parent_span,
+            )
+
         await self.hooks.on_llm_end(self.agent, response)
 
         return response

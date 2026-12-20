@@ -458,10 +458,25 @@ Tests first. Both pass on the current code, so step 5 changes no runtime code.
 - Docs: `docs/topologies/centralized.md` shows the wall-clock pattern and
   where the partial work goes.
 
-Finding, not changed: `RunLoop._run_once` (terminal model calls) does not use
+Finding (fixed after review, see "Step 5 follow-up"): `RunLoop._run_once`
+(terminal model calls) did not use
 `cancellation_scope`; streamed model calls do. A terminal call ends on token
 cancellation only when the `Model` client links its request to the token.
 The LiteLLM and OpenAI clients do this with `link_future`. A custom `Model`
 that ignores the token keeps the run open after `token.cancel()`. Task
 cancellation (`asyncio.timeout`) is not affected. The first version of the
 test used a model that ignored the token and timed out for this reason.
+
+## Step 5 follow-up: token cancellation for terminal model calls
+
+Approved by Yasik after step 5.
+
+- `RunLoop._run_once` puts the `await model(...)` call inside
+  `cancellation_scope(self.cancellation_token)`, like the streamed path. The
+  `on_llm_start` and `on_llm_end` hooks stay outside the scope.
+- The retry wrapper sits outside `_run_once`. Its default predicate does not
+  retry `CancelledError`, because the error has no HTTP status.
+- New test: `test_token_cancellation_stops_a_model_that_ignores_the_token` in
+  `tests/harness/test_runner.py`. It passes with the fix and times out
+  without it.
+- Docs: `docs/harness/runner.md` (Stream Cancellation And Closure).

@@ -299,7 +299,12 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 For `DefaultAgent`, a cancelled `run(...)` reports a `RuntimeError` with
 delivery status `canceled`. The `run_stream(...)` and `run_events(...)`
 interfaces report cancellation with `asyncio.CancelledError`. Cancelled runs
-do not commit partial `RunState`. Cancelling a run on a shared runtime leaves
+do not commit partial `RunState`; `on_agent_error` receives it instead. Token
+cancellation stops an awaited model call in streamed and terminal runs, also
+when the `Model` client does not read its token. A blocking call in a worker
+thread is the exception; see
+[Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+Cancelling a run on a shared runtime leaves
 that runtime available for later runs. Shim cleanup finishes before the next
 delivery for the same agent starts.
 
