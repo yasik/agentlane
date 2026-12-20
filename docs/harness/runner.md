@@ -278,8 +278,8 @@ root task id and infer subagents by comparison:
 The emitter latches the first agent run's `task_id` as the stream root. A
 delegated child receives the parent run's hooks, so its events appear in the
 same stream. A child event has `is_root` set to `False` and `parent_task_id`
-set to the task that delegated to it. At depth 2, a helper's parent is the
-child that started it, not the stream root.
+set to the task that delegated to it. At depth 2, the `parent_task_id` of a
+helper names the child that started it.
 
 `RunToolStartEvent` / `RunToolEndEvent` additionally carry `is_delegation:
 bool`, set structurally for agent-as-tool and handoff calls (by runner
@@ -299,14 +299,14 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 For `DefaultAgent`, a cancelled `run(...)` reports a `RuntimeError` with
 delivery status `canceled`. The `run_stream(...)` and `run_events(...)`
 interfaces report cancellation with `asyncio.CancelledError`. Cancelled runs
-do not commit partial `RunState`; `on_agent_error` receives it instead. Token
+do not commit partial `RunState`. The `on_agent_error` hook receives the
+working state instead; see [Hooks And Retries](#hooks-and-retries). Token
 cancellation stops an awaited model call in streamed and terminal runs, also
 when the `Model` client does not read its token. A blocking call in a worker
 thread is the exception; see
 [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
-Cancelling a run on a shared runtime leaves
-that runtime available for later runs. Shim cleanup finishes before the next
-delivery for the same agent starts.
+Cancelling a run on a shared runtime leaves that runtime available for later
+runs. Shim cleanup finishes before the next delivery for the same agent starts.
 
 `run_events(...)` and `run_stream(...)` both return a stream handle that
 exposes `aclose()` (inherited from the shared
@@ -499,7 +499,8 @@ text. Generic spawned helpers do not inherit the parent conversation or parent
 system prompt. They inherit parent direct tools by default and reuse the
 parent's descriptor shims, so shim-contributed tools and prompt guidance flow
 through the same prepared-turn path used by parent agents. The `Runner` carries
-process-local depth and live-agent limits to prevent runaway recursion.
+process-local depth and live-agent limits to prevent runaway recursion. For the
+result of a call at each limit, see [agent](./tools/agent.md).
 
 The runner resolves child-visible direct tools with `ToolConfig`.
 `INHERIT_TOOLS` merges parent and child-local tools, `OVERRIDE_TOOLS` replaces

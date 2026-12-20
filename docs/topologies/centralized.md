@@ -24,7 +24,7 @@ print(result.final_output)
 
 `lead_model` and `worker_model` are your `Model` instances. The optional `tools`
 argument accepts a `Tools` configuration, and `shims` accepts a sequence of
-`Shim` instances. Their settings and inheritance behavior remain unchanged.
+`Shim` instances. The factory keeps their settings and inheritance behavior.
 Use `instructions` and `worker_instructions` to supply your own role guidance.
 
 The coordinator delegates through the standard `agent` tool and receives each
@@ -39,10 +39,10 @@ The factory does not enforce a fixed helper count.
 
 A finished helper releases its slot. When the coordinator asks for more helpers
 than there are free slots, the extra calls wait for a free slot and then run.
-All results return to the coordinator in the same turn. The runner's depth
-limit prevents helpers
-from spawning further helpers. At population one, the coordinator runs without
-the `agent` tool, including when a caller shim contributes that tool.
+The coordinator receives all the results before its next model call. The
+runner's depth limit prevents helpers from spawning further helpers. At
+population one, the coordinator runs without the `agent` tool, including when
+a caller shim contributes that tool.
 
 ## Configure helpers, limits, and state
 
@@ -93,12 +93,19 @@ full history of a helper that fails, implement `on_agent_error`. It receives
 the helper's working state at the failure.
 
 The factory does not set a wall-clock limit or a total model-call limit for
-the coordinator and its helpers. For a wall-clock limit, cancel the run with a
-`CancellationToken` or put the call in `asyncio.timeout(...)`. Cancellation
-stops the running helpers too, and their slots become free for the next run.
-The cancelled run returns no result. To keep the partial work, implement
-`on_agent_error`: each helper and then the coordinator call it with
-`asyncio.CancelledError` and the state at the cancellation.
+the coordinator and its helpers. For a total model-call limit, wrap the `Model`
+clients that you pass to the factory. For a wall-clock limit, cancel the run
+with a `CancellationToken` or put the call in `asyncio.timeout(...)`.
+
+Cancellation also stops the running helpers, and their slots become free for
+the next run. The cancelled run returns no `RunResult`. For the exception that
+each run method raises, see
+[Stream cancellation and closure](../harness/runner.md#stream-cancellation-and-closure).
+To keep the partial work, implement `on_agent_error`. The harness calls it for
+each running helper and then for the coordinator, with `asyncio.CancelledError`
+and the state at the cancellation.
+
+The following example sets a wall-clock limit of 300 seconds:
 
 ```python
 import asyncio
@@ -109,9 +116,6 @@ try:
 except TimeoutError:
     result = None  # The hooks already have each agent's partial work.
 ```
-
-For a total model-call limit, wrap the `Model` clients that you pass to the
-factory.
 
 ## Stream follow-up work
 
@@ -128,6 +132,10 @@ finally:
     await stream.aclose()
 ```
 
-The stream contains native `RunEvent` values and returns a `RunResult`. Your
-application configures paths, permissions, environments, and any output storage
-through the normal agent and tool interfaces.
+The stream contains native `RunEvent` values and returns a `RunResult`. It
+also contains the agent, model-call, and tool events of each helper. A helper
+event has `is_root` set to `False`. For more information, see
+[Lineage and scope semantics](../harness/runner.md#lineage-and-scope-semantics).
+
+Your application configures paths, permissions, environments, and any output
+storage through the normal agent and tool interfaces.

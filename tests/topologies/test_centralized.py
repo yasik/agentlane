@@ -502,7 +502,7 @@ async def test_cancelled_run_reports_helper_partial_work_and_frees_slots() -> No
     run = asyncio.create_task(agent.run("Delegate.", cancellation_token=token))
     await asyncio.wait_for(worker.all_hanging.wait(), timeout=5)
     token.cancel()
-    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+    with pytest.raises(RuntimeError, match="canceled"):
         await asyncio.wait_for(run, timeout=5)
 
     # Each helper reports its partial work to the hooks, before the coordinator.
@@ -517,6 +517,7 @@ async def test_cancelled_run_reports_helper_partial_work_and_frees_slots() -> No
             for item in history
         )
     assert recorder.failures[-1][0] == coordinator_id
+    assert isinstance(recorder.failures[-1][2], asyncio.CancelledError)
 
     # The cancelled helpers released their slots, so the next run can delegate.
     worker.hang = False

@@ -21,8 +21,8 @@ Each step closes one gap from the Stage 3 review and ends with a review.
        flag. Waiting for review.
 5. [x] Cancellation of a coordinator run: keep or report helper partial work
        (gap 3). Tests show no code change is needed. Waiting for review.
-6. [ ] Update the centralized topology guide and factory docstring for the
-       new hook behavior.
+6. [x] Update the centralized topology guide and factory docstring for the
+       new hook behavior. Waiting for review.
 
 Not in this series: private workspace paths for each helper (gap 5). That
 belongs to the hierarchical stage.
@@ -480,3 +480,26 @@ Approved by Yasik after step 5.
   `tests/harness/test_runner.py`. It passes with the fix and times out
   without it.
 - Docs: `docs/harness/runner.md` (Stream Cancellation And Closure).
+
+## Step 6 results
+
+A docs subagent audited the public docs against commits `72293fa..f67afec`
+with the docs-sync and dev-docs rules. Changes:
+
+- `docs/topologies/centralized.md`: one coherent limits section (model-call
+  limit, wall-clock limit, cancellation), helper events in the stream, and
+  "before its next model call" in place of "in the same turn".
+- `docs/harness/runner.md`: lineage wording, the cancellation link to hooks,
+  and a link from Agent-As-Tool to the limit results in `tools/agent.md`.
+- `docs/harness/tools/agent.md`: "one of its parent agents" (any ancestor).
+- `docs/harness/default-agents.md`: the event stream includes child events.
+- Factory docstring: line wrap only.
+
+Two claims the subagent could not verify are now checked and asserted in
+`test_cancelled_run_reports_helper_partial_work_and_frees_slots`: a
+token-cancelled `DefaultAgent.run` raises `RuntimeError` with status
+`canceled`, and the coordinator's `on_agent_error` gets `CancelledError`.
+
+Open finding (no change): `is_delegation` can be `False` on the tool events
+of a delegation tool that only a child sees, because only the root loop
+registers delegation tool names (listed in "Out of scope" above).

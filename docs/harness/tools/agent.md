@@ -84,7 +84,8 @@ When all `agent_max_threads` slots are busy, the result depends on the caller:
   the limit allows; the extra helpers start as earlier helpers finish. To set
   a time limit on the wait, cancel the run with a `CancellationToken`.
 - A call from a spawned helper, which holds a slot, returns at once. If it
-  waited, it could wait for a slot that only it or its parent can release.
+  waited, it could wait for a slot that only it or one of its parent agents
+  can release.
   The tool result is:
 
 ```text

@@ -407,6 +407,11 @@ The stream includes:
 6. first-class handoff start and end events
 7. compact full `RunState` snapshots at stable boundaries
 
+The stream also contains the agent, LLM, and tool events of delegated child
+agents. To tell child events from root events, use the `is_root` and
+`parent_task_id` fields. For more information, see
+[Lineage and scope semantics](./runner.md#lineage-and-scope-semantics).
+
 State snapshots are emitted at run start, after each prepared turn, after each
 tool round, and at run end. Each snapshot contains the current turn count,
 history length, response count, and a copied `shim_state`. It intentionally

@@ -66,10 +66,10 @@ def create_centralized(
         max_population: Maximum number of active agents, including the
             coordinator. At most ``max_population - 1`` helpers run at the same
             time. An extra helper call waits for a free slot, and a finished
-            helper releases its slot. The coordinator
-            decides how many helpers to start; this value does not start a
-            fixed number. At ``1``, the coordinator runs without the ``agent``
-            tool, also when a shim contributes that tool. Must be a positive
+            helper releases its slot. The coordinator decides how many helpers
+            to start; this value does not start a fixed number. At ``1``, the
+            coordinator runs without the ``agent`` tool, also when a shim
+            contributes that tool. Must be a positive
             integer.
         tools: Coordinator tools. Tool settings, such as parallel tool calls,
             are kept. The factory replaces a direct tool named ``agent`` with
