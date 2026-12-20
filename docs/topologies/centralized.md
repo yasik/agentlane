@@ -80,7 +80,8 @@ tool. A helper call to it returns a depth-limit message and starts no agent.
 The `hooks` argument applies to the coordinator and to each helper. Each
 callback receives the task that runs it. To tell the coordinator from a helper,
 use `task.parent_task_id`: it is `None` for the coordinator and the coordinator
-ID for a helper.
+ID for a helper. To keep the history of a helper that fails, implement
+`on_agent_error`. It receives the helper's working state at the failure.
 
 The factory does not set a wall-clock limit or a total model-call limit for
 the coordinator and its helpers. For a wall-clock limit, cancel the run with a

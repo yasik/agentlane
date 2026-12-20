@@ -12,8 +12,8 @@ Each step closes one gap from the Stage 3 review and ends with a review.
 1. [x] Run hooks reach delegated children; `Task.parent_task_id`; nested event
        lineage (Stage 3 gap 2). Decision: propagation is on by default, with
        no opt-out flag. Waiting for review.
-2. [ ] `RunnerHooks.on_agent_error` with the working state at the failure
-       (gap 1, source capture for RL and production).
+2. [x] `RunnerHooks.on_agent_error` with the working state at the failure
+       (gap 1, source capture for RL and production). Waiting for review.
 3. [ ] `MaxTurnsExceededError` and safe failure text with partial work for the
        delegating model (gap 1, model-visible part).
 4. [ ] Thread limit: wait for a free helper slot instead of an immediate
@@ -237,7 +237,7 @@ coordinator = DefaultAgent(runtime=runtime, runner=runner, descriptor=..., hooks
       `AgentDelivery.send` and `AgentDelivery.stream_handoff`.
 - [ ] Compute propagated hooks in `RunLoop` (run hooks without shim hooks) and
       use them on all four delegation paths.
-- [ ] Add `RunnerHooks.on_agent_error`; forward it in `_MergedRunnerHooks`; call
+- [x] Add `RunnerHooks.on_agent_error`; forward it in `_MergedRunnerHooks`; call
       it from `RunLoop._finish_run`.
 - [ ] Add `MaxTurnsExceededError` and export it.
 - [ ] Add the capture hook and the new `delegated_result_text` rendering.
@@ -287,3 +287,28 @@ Risk: a custom `Agent` subclass whose constructor does not accept `hooks` and
 `parent_task_id` keyword arguments fails when it delegates. Today the same
 factory already passes `runner`, `descriptor`, and `parent_tools`, so such a
 subclass must already copy the `Agent` constructor.
+
+## Step 2 results
+
+Changes:
+
+- `RunnerHooks.on_agent_error(task, state, error)` with a no-op default, so
+  existing hook subclasses do not change. `_MergedRunnerHooks` forwards it.
+- `RunLoop._finish_run` calls it when the run raised (including
+  `asyncio.CancelledError`), after ephemeral messages are removed and the
+  shims and run-end snapshot finish, and before `on_agent_end(task, None)`.
+  A hook error becomes a cleanup error, so the run error stays primary.
+- The hook gets the live working state, not a copy. The lifecycle discards it
+  after a failure; the docstring tells hook authors to copy what they keep.
+- No new run event. Event-stream consumers still see only
+  `RunAgentEndEvent(result=None)` for a failure (follow-up, out of scope).
+- Docs: `docs/harness/runner.md` (Hooks section with an example) and
+  `docs/topologies/centralized.md`.
+
+New tests in `tests/harness/test_delegation_visibility.py`: state and order
+before `on_agent_end`, turn limit, cancellation, no call on success, failed
+helper reports its own task, parent, and history while the lead continues,
+and a failing error hook keeps the run error.
+
+Checks: full verification stack passed (2,184 passed, 1 skipped; TypeScript
+tests passed; markdownlint not installed, skipped). No live model calls.

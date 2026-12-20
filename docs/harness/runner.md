@@ -544,6 +544,30 @@ that runs it. `task.parent_task_id` is `None` for the root task and names the
 delegating task for a child. Gate whole-run logic on that value, as you gate
 run events on `is_root`.
 
+When a run raises, including a cancelled run, the harness calls
+`on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
+`state` is the run's working state at the failure: the messages and responses
+that the run produced before the error. The harness discards that state after
+the hooks return, so copy what you keep. A failed delegated run reaches this
+hook with the child task, so you can keep a failed helper's history. An error
+that the hook raises does not replace the run error.
+
+```python
+from agentlane.harness import RunnerHooks, RunState, Task
+
+
+class FailureRecorder(RunnerHooks):
+    def __init__(self) -> None:
+        self.failures: list[tuple[str, str, list[object]]] = []
+
+    async def on_agent_error(
+        self, task: Task, state: RunState, error: BaseException
+    ) -> None:
+        self.failures.append(
+            (str(task.task_id), type(error).__name__, list(state.history))
+        )
+```
+
 The runner can also add an outer retry layer. That retry is intentionally
 narrow. Provider-specific retries still belong in the model client layer.
 

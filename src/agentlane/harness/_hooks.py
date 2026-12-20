@@ -40,6 +40,30 @@ class RunnerHooks:
         _ = task
         _ = result
 
+    async def on_agent_error(
+        self,
+        task: Task,
+        state: RunState,
+        error: BaseException,
+    ) -> None:
+        """Handle a failed agent run.
+
+        The harness calls this hook when a run raises, including a cancelled
+        run, and then calls ``on_agent_end`` with ``None``. A failed delegated
+        run reaches this hook with the child task.
+
+        Args:
+            task: Harness task or agent whose run failed.
+            state: Working run state at the failure. It holds the messages and
+                responses that the run produced before the error. The harness
+                discards this state after the hooks return, so copy the values
+                that you keep.
+            error: Exception that ended the run.
+        """
+        _ = task
+        _ = state
+        _ = error
+
     async def on_llm_start(
         self,
         task: Task,
@@ -126,6 +150,15 @@ class _MergedRunnerHooks(RunnerHooks):
     ) -> None:
         for hook in self._hooks:
             await hook.on_agent_end(task, result)
+
+    async def on_agent_error(
+        self,
+        task: Task,
+        state: RunState,
+        error: BaseException,
+    ) -> None:
+        for hook in self._hooks:
+            await hook.on_agent_error(task, state, error)
 
     async def on_llm_start(
         self,

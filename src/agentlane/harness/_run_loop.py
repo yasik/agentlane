@@ -885,6 +885,13 @@ class RunLoop:
             except BaseException as exc:
                 cleanup_errors.append(exc)
 
+        # Give hooks the failed run's working state before the lifecycle drops it.
+        if run_error is not None:
+            try:
+                await self.hooks.on_agent_error(self.agent, self.state, run_error)
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+
         try:
             await self.hooks.on_agent_end(self.agent, result)
         except BaseException as exc:
