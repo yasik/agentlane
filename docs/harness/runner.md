@@ -588,6 +588,41 @@ class FailureRecorder(RunnerHooks):
 The runner can also add an outer retry layer. That retry is intentionally
 narrow. Provider-specific retries still belong in the model client layer.
 
+### Model-call limit
+
+`ModelCallLimit(max_calls)` is a hook that limits the number of model calls.
+Its `on_llm_start` counts each model attempt that the harness starts, in
+terminal and streaming runs, retries included. Delegated children inherit the
+hook, so one instance counts a run and all its helpers. Give the same instance
+to several agents to share one limit between them.
+
+When `max_calls` calls have started, the next call raises
+`ModelCallLimitError` before the harness sends it to the model. The run then
+fails, and `on_agent_error` receives the error. The default retry policy does
+not retry it. If you supply `is_retryable`, return `False` for this error.
+
+```python
+from agentlane.harness import ModelCallLimit
+
+limit = ModelCallLimit(300)
+agent = DefaultAgent(..., hooks=[limit, tracing_hooks])
+
+try:
+    result = await agent.run(task)
+except RuntimeError:
+    if not limit.exceeded:
+        raise
+    ...  # The run used its model-call budget.
+
+print(limit.calls)  # Calls that started; never more than max_calls.
+```
+
+`DefaultAgent.run` raises a `RuntimeError` that keeps only the error message,
+so use `limit.exceeded` to learn whether the limit stopped the run. Put the
+limit before other hooks, so that they do not see the rejected call. The count
+lives in one process: with a distributed runtime, each worker has its own
+count.
+
 ## Related Docs
 
 1. [Harness Architecture](./architecture.md)

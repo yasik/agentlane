@@ -55,6 +55,10 @@ that own them:
 | `max_turns`, `max_attempts`, `is_retryable`   | `Runner`                 | Turn and retry limits. The defaults match the `Runner` defaults. The limits apply to the coordinator and to each helper.                 |
 | `hooks`, `state_store`, `agent_id`, `runtime` | `DefaultAgent`           | Hooks for the coordinator and helpers, persistent coordinator conversation state, a stable agent ID, and a runtime to reuse across runs. |
 
+`max_turns` limits each run on its own. To limit the model calls of the
+coordinator and all its helpers together, pass a
+[`ModelCallLimit`](../harness/runner.md#model-call-limit) in `hooks`.
+
 The following example restricts the helper tools, raises the turn and retry
 limits, and saves the coordinator state to a JSON file:
 
