@@ -1,7 +1,5 @@
 """Exercise subscriptions, mentions, updates, and search over real HTTP."""
 
-import asyncio
-import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 
@@ -110,9 +108,11 @@ async def test_truncated_update_names_everything_that_it_omits(client: Client) -
     await client.create_channel("new", creator="peer-1")
 
     # The limit has room for the mention and the first two messages. The third
-    # message ends the update, although the name of the new channel would fit.
-    update = await client.read_update("peer-2", max_chars=11)
-    assert list(update.messages) == [mention, posted[0], posted[1]]
+    # message ends the update.
+    fitting = [mention, posted[0], posted[1]]
+    limit = sum(len(message.model_dump_json()) for message in fitting)
+    update = await client.read_update("peer-2", max_chars=limit)
+    assert list(update.messages) == fitting
     assert update.channels == ()
     assert update.omitted_channels == 1
     assert update.omitted_messages == (
@@ -130,45 +130,6 @@ async def test_truncated_update_names_everything_that_it_omits(client: Client) -
     assert await client.read_messages(
         "a", after=omitted.first - 1, limit=omitted.count
     ) == [posted[2], posted[4]]
-
-
-@pytest.mark.asyncio
-async def test_wait_ends_with_news_or_with_the_time(client: Client) -> None:
-    await client.create_channel("general", subscribers=["peer-1", "peer-2"])
-    position = (await client.read_update("peer-1")).position
-
-    # A message for another agent wakes the request, but does not end the wait.
-    waiting = asyncio.create_task(client.read_update("peer-1", after=position, wait=30))
-    await client.post_message("general", author="peer-1", body="Own")
-    await asyncio.sleep(0.1)
-    assert not waiting.done()
-    await client.post_message("general", author="peer-2", body="Reply")
-    assert _bodies(await asyncio.wait_for(waiting, timeout=5)) == ["Reply"]
-
-    # Without news, the update is empty after the requested time.
-    position = (await client.read_update("peer-1")).position
-    started = time.monotonic()
-    assert (await client.read_update("peer-1", after=position, wait=0.2)).is_empty
-    assert time.monotonic() - started >= 0.2
-
-
-@pytest.mark.asyncio
-async def test_wait_can_be_longer_than_the_client_timeout(server: Server) -> None:
-    async with Client(server.url, timeout=0.3) as client:
-        assert (await client.read_update("peer-1", wait=0.6)).is_empty
-
-
-@pytest.mark.asyncio
-async def test_shutdown_releases_waiting_agents(tmp_path: Path) -> None:
-    server = Server(tmp_path / "shutdown.sqlite")
-    await server.start()
-    async with Client(server.url) as client:
-        waiting = asyncio.create_task(client.read_update("peer-1", wait=60))
-        await asyncio.sleep(0.1)
-        await asyncio.wait_for(server.stop(), timeout=5)
-        with pytest.raises(Error) as failure:
-            await waiting
-        assert failure.value.code == ErrorCode.UNAVAILABLE
 
 
 @pytest.mark.asyncio

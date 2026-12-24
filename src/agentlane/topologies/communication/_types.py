@@ -23,14 +23,8 @@ MAX_MESSAGE_BYTES = 16 * 1024
 MAX_READ_MESSAGES = 1000
 """Maximum count for one bounded HTTP message read."""
 
-MAX_WAIT_SECONDS = 60
-"""Maximum time that one request can wait for an update."""
-
 DEFAULT_MAX_UPDATE_CHARS = 32_000
 """Safety limit for one update, far above the size of a normal update."""
-
-TOOL_RESULT_MAX_BYTES = 128 * 1024
-"""Maximum complete JSON result exposed by a communication tool."""
 
 
 def _name(value: str) -> str:
@@ -196,10 +190,7 @@ class ReadUpdateRequest(_Record):
     """Position from the previous update of this agent."""
 
     max_chars: int = Field(default=DEFAULT_MAX_UPDATE_CHARS, ge=1)
-    """Characters of message and channel text at which the update is truncated."""
-
-    wait: float = Field(default=0, ge=0, le=MAX_WAIT_SECONDS)
-    """Seconds to wait if there is nothing new yet."""
+    """Characters of message and channel records at which the update is truncated."""
 
 
 class PostMessageRequest(_Record):

@@ -44,7 +44,7 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
             with pytest.raises(ValidationError):
                 post.args_type()(channel="#general", body="Evidence", author="peer-2")
             assert not post.retry_on_timeout
-            assert not cast(Tool[BaseModel, str], definitions[0].tool).retry_on_timeout
+            assert not cast(Tool[BaseModel, str], definitions[1].tool).retry_on_timeout
             model = SequenceModel(
                 [
                     make_assistant_response(
@@ -80,10 +80,10 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
                 item.tool.name for item in definitions
             }
             system = str(model.calls[0][0]["content"])
-            assert "Read channels explicitly" in system
+            assert "each post creates a new message" in system
             response = next(
                 message for message in model.calls[1] if message["role"] == "tool"
             )
-            assert json.loads(str(response["content"]))["author"] == "peer-1"
+            assert response["content"] == "Posted message 1."
 
     asyncio.run(scenario())

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -7,11 +8,11 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
+from agentlane.harness.tools import TEXT_MAX_BYTES
 from agentlane.models import Tool, ToolFailure
 from agentlane.runtime import CancellationToken
 from agentlane.topologies.communication import (
     MAX_MESSAGE_BYTES,
-    TOOL_RESULT_MAX_BYTES,
     Client,
     Error,
     ErrorCode,
@@ -20,9 +21,9 @@ from agentlane.topologies.communication import (
 )
 
 
-def _message(*, body: str = "Evidence") -> dict[str, Any]:
+def _message(*, number: int = 1, body: str = "Evidence") -> dict[str, Any]:
     return Message(
-        number=1,
+        number=number,
         channel="#general",
         author="peer-1",
         body=body,
@@ -59,7 +60,7 @@ def test_client_rejects_invalid_inputs_before_dispatch() -> None:
             with pytest.raises(ValidationError):
                 await client.search_messages("  ")
             with pytest.raises(ValidationError):
-                await client.read_update("peer-1", wait=61)
+                await client.read_update("peer-1", max_chars=0)
 
     asyncio.run(scenario())
 
@@ -127,52 +128,29 @@ def test_tools_sanitize_service_errors(code: str) -> None:
     asyncio.run(scenario())
 
 
-def test_tools_reject_large_reads_without_truncation() -> None:
+@pytest.mark.parametrize(("after", "shown"), [(None, [7, 8, 9]), (0, [1, 2, 3])])
+def test_truncated_read_keeps_the_messages_that_the_agent_needs(
+    after: int | None, shown: list[int]
+) -> None:
     async def scenario() -> None:
-        records = [_message(body="x" * MAX_MESSAGE_BYTES) for _ in range(9)]
-        transport = httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, json=records[: int(request.url.params["limit"])]
-            )
-        )
+        records = [
+            _message(number=number, body="x" * MAX_MESSAGE_BYTES)
+            for number in range(1, 10)
+        ]
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json=records))
         async with Client("http://comms", transport=transport) as client:
             read = _tool(client, "comms_read_messages")
             output = await read.run(
-                read.args_type()(channel="#general", limit=9), CancellationToken()
+                read.args_type()(channel="#general", after=after), CancellationToken()
             )
-            assert isinstance(output, ToolFailure)
-            assert output.error.kind == "output_limit"
-            assert "fewer" in output
-            assert len(output.encode()) <= TOOL_RESULT_MAX_BYTES
-            smaller = await read.run(
-                read.args_type()(channel="#general", limit=1), CancellationToken()
-            )
-            assert json.loads(smaller) == records[:1]
 
-    asyncio.run(scenario())
-
-
-def test_agents_describe_the_channels_that_they_create() -> None:
-    async def scenario() -> None:
-        transport = httpx.MockTransport(
-            lambda request: httpx.Response(
-                200,
-                json={
-                    "name": json.loads(request.content)["name"],
-                    "description": json.loads(request.content)["description"],
-                    "number": 1,
-                },
-            )
-        )
-        async with Client("http://comms", transport=transport) as client:
-            create = _tool(client, "comms_create_channel")
-            output = await create.run(
-                create.args_type()(name="#logs", description="Raw logs."),
-                CancellationToken(),
-            )
-            channel = json.loads(output)
-            assert channel["name"] == "#logs"
-            assert channel["description"] == "Raw logs."
+        # The latest messages end with the newest one, which can be the post that
+        # the agent looks for. A read after a number continues from that number.
+        marker, text = output.split("\n", maxsplit=1)
+        assert "output truncated" in marker
+        assert len(text.encode()) <= TEXT_MAX_BYTES
+        complete = re.findall(r'<message number="(\d+)".*>\nx+\n</message>', text)
+        assert [int(number) for number in complete] == shown
 
     asyncio.run(scenario())
 

@@ -2,6 +2,7 @@
 
 from ._client import Client
 from ._errors import Error, ErrorCode, ErrorResponse
+from ._shim import CommunicationShim
 from ._tools import communication_tools
 from ._types import (
     DEFAULT_MAX_UPDATE_CHARS,
@@ -9,8 +10,6 @@ from ._types import (
     MAX_MESSAGE_BYTES,
     MAX_NAME_BYTES,
     MAX_READ_MESSAGES,
-    MAX_WAIT_SECONDS,
-    TOOL_RESULT_MAX_BYTES,
     Channel,
     ChannelSnapshot,
     ChannelSummary,
@@ -37,12 +36,11 @@ __all__ = [
     "MAX_MESSAGE_BYTES",
     "MAX_NAME_BYTES",
     "MAX_READ_MESSAGES",
-    "MAX_WAIT_SECONDS",
-    "TOOL_RESULT_MAX_BYTES",
     "Channel",
     "ChannelSnapshot",
     "ChannelSummary",
     "Client",
+    "CommunicationShim",
     "CreateChannelRequest",
     "Error",
     "ErrorCode",

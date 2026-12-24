@@ -6,7 +6,6 @@ import socket
 import sqlite3
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -120,7 +119,6 @@ class Server:
         self._closed = False
         self._lifecycle_lock = asyncio.Lock()
         self._stop_task: asyncio.Task[None] | None = None
-        self._changed = asyncio.Event()
 
     @property
     def url(self) -> str:
@@ -188,9 +186,6 @@ class Server:
                 self._stop_task = asyncio.create_task(self._shutdown(export=True))
             stop_task = self._stop_task
 
-        # Release waiting requests, so that they do not delay the shutdown.
-        self._notify_waiters()
-
         # A caller cancellation must not abandon the admitted database writes.
         try:
             await asyncio.shield(stop_task)
@@ -237,11 +232,6 @@ class Server:
 
         return self._store
 
-    def _notify_waiters(self) -> None:
-        """Wake each request that waits for a change, then arm a new event."""
-        self._changed.set()
-        self._changed = asyncio.Event()
-
     def _application(self) -> web.Application:
         app = web.Application(middlewares=[_errors], client_max_size=_REQUEST_MAX_BYTES)
         app.router.add_post("/channels", self._create_channel)
@@ -260,7 +250,6 @@ class Server:
         channel = CreateChannelRequest.model_validate_json(await request.read())
         store = self._active_store()
         result = await self._call(lambda: store.create_channel(channel))
-        self._notify_waiters()
 
         return web.json_response(result.model_dump(mode="json"))
 
@@ -276,15 +265,14 @@ class Server:
     async def _set_subscription(self, request: web.Request) -> web.Response:
         subscription = SubscriptionRequest.model_validate_json(await request.read())
         store = self._active_store()
-        await self._call(lambda: store.set_subscription(subscription))
+        result = await self._call(lambda: store.set_subscription(subscription))
 
-        return web.json_response(subscription.model_dump(mode="json"))
+        return web.json_response(result.model_dump(mode="json"))
 
     async def _post_message(self, request: web.Request) -> web.Response:
         message = PostMessageRequest.model_validate_json(await request.read())
         store = self._active_store()
         result = await self._call(lambda: store.post_message(message))
-        self._notify_waiters()
 
         return web.json_response(result.model_dump(mode="json"))
 
@@ -308,24 +296,8 @@ class Server:
 
     async def _read_update(self, request: web.Request) -> web.Response:
         query = ReadUpdateRequest.model_validate(dict(request.query))
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + query.wait
-
-        while True:
-            # Take the event before the read. A change after the read then sets
-            # this event, so the wait below cannot miss it.
-            changed = self._changed
-            read = partial(self._active_store().read_update, query)
-            update = await self._call(read)
-            remaining = deadline - loop.time()
-            if not update.is_empty or remaining <= 0:
-                break
-
-            # Read again after the timeout, which then ends the loop.
-            try:
-                await asyncio.wait_for(changed.wait(), timeout=remaining)
-            except TimeoutError:
-                pass
+        store = self._active_store()
+        update = await self._call(lambda: store.read_update(query))
 
         return web.json_response(update.model_dump(mode="json"))
 

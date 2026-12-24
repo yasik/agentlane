@@ -21,6 +21,9 @@ POPULATION = 3
 TOOL_LOG_FILENAME = "tool_results.json"
 """File in the agent logs with the tool results that each peer received."""
 
+_AUTHOR_AND_BODY = r'author="(.+?)".*>\n(.+)\n</message>'
+"""Find the author and the text of each message in a tool result."""
+
 _ENDLESS_COMMAND = (
     "beat() { while true; do date +%s%N >$1; sleep 0.1; done; }; "
     "export -f beat; beat child & setsid bash -c 'beat detached' & wait"
@@ -119,8 +122,8 @@ class _ScriptedModel(Model[ModelResponse]):
             return _call("comms_post_message", channel=FINDINGS.name, body=part)
 
         if len(results) > 2:
-            messages = json.loads(results[-1])
-            parts = {message["author"]: message["body"] for message in messages}
+            messages = re.findall(_AUTHOR_AND_BODY, results[-1])
+            parts: dict[str, str] = dict(messages)
             if len(parts) == POPULATION:
                 order = sorted(parts, reverse=self._scenario is Scenario.WRONG_ANSWER)
                 return _answer("-".join(parts[author] for author in order))

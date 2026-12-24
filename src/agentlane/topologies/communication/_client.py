@@ -22,19 +22,15 @@ from ._types import (
     ReadUpdateRequest,
     SearchMessagesRequest,
     Snapshot,
-    StoredChannel,
     SubscriptionRequest,
     Update,
 )
 
-_CHANNEL = TypeAdapter(StoredChannel)
-"""Validate the channel returned by creation."""
+_CHANNEL = TypeAdapter(ChannelSummary)
+"""Validate the channel after its creation or a changed subscription."""
 
 _CHANNELS = TypeAdapter(list[ChannelSummary])
 """Validate the list of channels."""
-
-_SUBSCRIPTION = TypeAdapter(SubscriptionRequest)
-"""Validate the acknowledgement of a changed subscription."""
 
 _MESSAGE = TypeAdapter(Message)
 """Validate a durable message acknowledgement."""
@@ -80,7 +76,6 @@ class Client:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout must be finite and positive")
 
-        self._timeout = timeout
         self._http = httpx.AsyncClient(
             base_url=str(address).rstrip("/") + "/",
             timeout=timeout,
@@ -114,7 +109,7 @@ class Client:
         description: str = "",
         creator: str | None = None,
         subscribers: Sequence[str] = (),
-    ) -> StoredChannel:
+    ) -> ChannelSummary:
         """Create a channel or return the channel with the same name.
 
         An existing channel keeps its description, creator, and messages.
@@ -147,13 +142,16 @@ class Client:
 
         return await self._request("GET", "channels", _CHANNELS, query=request)
 
-    async def subscribe(self, channel: str, *, agent: str) -> None:
-        """Send the later messages of a channel to an agent in its updates."""
-        await self._set_subscription(channel, agent=agent, subscribed=True)
+    async def subscribe(self, channel: str, *, agent: str) -> ChannelSummary:
+        """Send the later messages of a channel to an agent in its updates.
 
-    async def unsubscribe(self, channel: str, *, agent: str) -> None:
+        The updates do not contain the messages that the channel already has.
+        """
+        return await self._set_subscription(channel, agent=agent, subscribed=True)
+
+    async def unsubscribe(self, channel: str, *, agent: str) -> ChannelSummary:
         """Stop the messages of a channel, except those that mention the agent."""
-        await self._set_subscription(channel, agent=agent, subscribed=False)
+        return await self._set_subscription(channel, agent=agent, subscribed=False)
 
     async def read_messages(
         self, channel: str, *, after: int | None = None, limit: int = 20
@@ -191,7 +189,6 @@ class Client:
         *,
         after: int = 0,
         max_chars: int = DEFAULT_MAX_UPDATE_CHARS,
-        wait: float = 0,
     ) -> Update:
         """Return what is new for one agent since its previous update.
 
@@ -205,18 +202,12 @@ class Client:
         Args:
             agent: Name of the agent.
             after: Position from the previous update, or 0 for the first one.
-            max_chars: Characters of message and channel text at which the update
-                is truncated. A truncated update names what it does not show.
-            wait: Maximum time in seconds, up to 60, to wait for something new.
-                Without news, the call returns an empty update.
+            max_chars: Characters of message and channel records, as JSON, at which
+                the update is truncated. A truncated update names what it does not show.
         """
-        request = ReadUpdateRequest(
-            agent=agent, after=after, max_chars=max_chars, wait=wait
-        )
+        request = ReadUpdateRequest(agent=agent, after=after, max_chars=max_chars)
 
-        return await self._request(
-            "GET", "updates", _UPDATE, query=request, timeout=self._timeout + wait
-        )
+        return await self._request("GET", "updates", _UPDATE, query=request)
 
     async def post_message(
         self,
@@ -256,11 +247,12 @@ class Client:
 
     async def _set_subscription(
         self, channel: str, *, agent: str, subscribed: bool
-    ) -> None:
+    ) -> ChannelSummary:
         request = SubscriptionRequest(
             channel=channel, agent=agent, subscribed=subscribed
         )
-        await self._request("POST", "subscriptions", _SUBSCRIPTION, body=request)
+
+        return await self._request("POST", "subscriptions", _CHANNEL, body=request)
 
     async def _request[T](
         self,
@@ -270,7 +262,6 @@ class Client:
         *,
         body: BaseModel | None = None,
         query: BaseModel | None = None,
-        timeout: float | None = None,
     ) -> T:
         # Serialize validated records only at the HTTP boundary.
         try:
@@ -283,7 +274,6 @@ class Client:
                     if query is not None
                     else None
                 ),
-                timeout=self._timeout if timeout is None else timeout,
             )
         except httpx.HTTPError as exc:
             raise Error(

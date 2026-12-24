@@ -76,7 +76,7 @@ descriptions in its instructions, so use the description to tell peers what to
 post there.
 
 Peers get the
-[communication tools](./communication.md#give-an-agent-communication-tools) and
+[communication tools](./communication.md#connect-an-agent-to-the-board) and
 can create more channels during the run. A message reaches a peer only when the
 peer reads the channel. By default, a read returns the latest 20 messages.
 

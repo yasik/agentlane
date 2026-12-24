@@ -67,13 +67,17 @@ SELECT max(
 """
 """Find the end of the sequence that channels and messages share."""
 
-_LIST_CHANNELS = """
+_SUMMARIZE_CHANNELS = """
 SELECT
     channels.*,
     (SELECT count(*) FROM messages WHERE channel = name) AS message_count,
     (SELECT created_at FROM messages WHERE channel = name
         ORDER BY messages.number DESC LIMIT 1) AS last_message_at
 FROM channels
+"""
+"""Describe channels; each use adds its own filter."""
+
+_LIST_CHANNELS = _SUMMARIZE_CHANNELS + """
 WHERE instr(lower(name), lower(:query)) > 0
     OR instr(lower(description), lower(:query)) > 0
 ORDER BY name
@@ -134,7 +138,7 @@ class Store:
             self._connection.close()
             raise
 
-    def create_channel(self, request: CreateChannelRequest) -> StoredChannel:
+    def create_channel(self, request: CreateChannelRequest) -> ChannelSummary:
         """Create a channel, or return the stored one. Then add its subscribers."""
         with self._connection:
             self._connection.execute(
@@ -149,11 +153,8 @@ class Store:
             )
             for agent in request.subscribers:
                 self._subscribe(request.name, agent)
-        row = self._connection.execute(
-            "SELECT * FROM channels WHERE name = ?", (request.name,)
-        ).fetchone()
 
-        return StoredChannel(**dict(row))
+        return self._describe(request.name)
 
     def list_channels(self, request: ListChannelsRequest) -> list[ChannelSummary]:
         """Describe the matching channels in the order of their names."""
@@ -161,18 +162,9 @@ class Store:
             _LIST_CHANNELS, {"query": request.query}
         ).fetchall()
 
-        return [
-            ChannelSummary(
-                **dict(row),
-                subscribers=tuple(
-                    subscription.agent
-                    for subscription in self._subscriptions(row["name"])
-                ),
-            )
-            for row in rows
-        ]
+        return [self._summary(row) for row in rows]
 
-    def set_subscription(self, request: SubscriptionRequest) -> None:
+    def set_subscription(self, request: SubscriptionRequest) -> ChannelSummary:
         """Start or stop a subscription; a repeated request changes nothing."""
         self._require_channel(request.channel)
         with self._connection:
@@ -183,6 +175,8 @@ class Store:
                     "DELETE FROM subscriptions WHERE channel = ? AND agent = ?",
                     (request.channel, request.agent),
                 )
+
+        return self._describe(request.channel)
 
     def read_messages(self, request: ReadMessagesRequest) -> list[Message]:
         """Return the latest messages, or the first ones after a number."""
@@ -234,21 +228,24 @@ class Store:
         messages: list[Message] = []
         omitted: defaultdict[str, list[int]] = defaultdict(list)
         for row in self._connection.execute(_NEW_MESSAGES, selection):
-            if omitted or len(row["body"]) > remaining:
-                omitted[row["channel"]].append(row["number"])
+            message = _message(row)
+            size = len(message.model_dump_json())
+            if omitted or size > remaining:
+                omitted[message.channel].append(message.number)
                 continue
-            messages.append(_message(row))
-            remaining -= len(row["body"])
+            messages.append(message)
+            remaining -= size
 
         # New channels come last and use what is left of the same limit.
         channels: list[StoredChannel] = []
         omitted_channels = 0
         for row in self._connection.execute(_NEW_CHANNELS, selection):
-            size = len(row["name"]) + len(row["description"])
+            channel = StoredChannel(**dict(row))
+            size = len(channel.model_dump_json())
             if omitted or omitted_channels or size > remaining:
                 omitted_channels += 1
                 continue
-            channels.append(StoredChannel(**dict(row)))
+            channels.append(channel)
             remaining -= size
 
         return Update(
@@ -257,12 +254,12 @@ class Store:
             channels=tuple(channels),
             omitted_messages=tuple(
                 OmittedMessages(
-                    channel=channel,
+                    channel=name,
                     first=min(numbers),
                     last=max(numbers),
                     count=len(numbers),
                 )
-                for channel, numbers in omitted.items()
+                for name, numbers in omitted.items()
             ),
             omitted_channels=omitted_channels,
         )
@@ -320,6 +317,21 @@ class Store:
 
     def _last_number(self) -> int:
         return int(self._connection.execute(_LAST_NUMBER).fetchone()[0])
+
+    def _describe(self, channel: str) -> ChannelSummary:
+        row = self._connection.execute(
+            _SUMMARIZE_CHANNELS + "WHERE name = ?", (channel,)
+        ).fetchone()
+
+        return self._summary(row)
+
+    def _summary(self, row: sqlite3.Row) -> ChannelSummary:
+        subscriptions = self._subscriptions(row["name"])
+
+        return ChannelSummary(
+            **dict(row),
+            subscribers=tuple(subscription.agent for subscription in subscriptions),
+        )
 
     def _subscribe(self, channel: str, agent: str) -> None:
         """Deliver later messages only; keep the start of an existing subscription."""
