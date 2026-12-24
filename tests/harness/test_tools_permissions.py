@@ -17,11 +17,15 @@ from agentlane.harness.tools import (
     ToolPermissionRequest,
     WorkspaceToolPermissionPolicy,
     evaluate_tool_permission,
+    find_tool,
     format_tool_permission_result,
+    grep_tool,
     parse_tool_permission_grants,
     workspace_tool_policy,
 )
 from agentlane.models import ToolExecutionContext
+
+from .tools_test_utils import run_tool
 
 
 def _request(
@@ -526,6 +530,74 @@ def test_path_rule_without_operations_denies_a_subtree(tmp_path: Path) -> None:
 
     assert inside.outcome == ToolPermissionOutcome.ALLOW
     assert secret.outcome == ToolPermissionOutcome.DENY
+
+
+def test_path_rule_without_operations_closes_a_subtree_for_searches(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    for folder in ("notes", "secrets"):
+        (workspace / folder).mkdir(parents=True)
+        (workspace / folder / "file.txt").write_text(f"needle in {folder}\n")
+    policy = PathRulesToolPermissionPolicy(
+        [PathRule(workspace, _READ), PathRule(workspace / "secrets", ())]
+    )
+    grep = grep_tool(cwd=workspace, permissions=policy)
+    find = find_tool(cwd=workspace, permissions=policy)
+
+    # A search from the parent would read the closed folder too.
+    for result in (
+        run_tool(grep, pattern="needle", path="."),
+        run_tool(find, pattern="**/*.txt", path="."),
+    ):
+        assert result.startswith("permission denied")
+        assert "file.txt" not in result
+
+    # The rest of the workspace stays searchable.
+    assert "needle in notes" in run_tool(grep, pattern="needle", path="notes")
+
+
+def test_path_rules_do_not_block_searches_for_missing_or_searchable_paths(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "published" / "peer-1").mkdir(parents=True)
+    policy = PathRulesToolPermissionPolicy(
+        [
+            PathRule(tmp_path, _READ),
+            PathRule(tmp_path / "published" / "peer-1", _WRITE),
+            PathRule(tmp_path / "missing", ()),
+        ]
+    )
+
+    decision = policy.check(
+        _request(operation=ToolOperation.SEARCH_FILES, cwd=tmp_path, path=tmp_path)
+    )
+
+    assert decision.outcome == ToolPermissionOutcome.ALLOW
+
+
+@pytest.mark.parametrize("operations", [(), _READ, _WRITE])
+def test_path_rule_for_a_missing_directory_is_not_opened_by_a_broader_rule(
+    tmp_path: Path, operations: tuple[ToolOperation, ...]
+) -> None:
+    policy = PathRulesToolPermissionPolicy(
+        [PathRule(tmp_path, _WRITE), PathRule(tmp_path / "future", operations)]
+    )
+
+    def create(path: Path) -> ToolPermissionOutcome:
+        return policy.check(
+            _request(operation=ToolOperation.CREATE_FILE, cwd=tmp_path, path=path)
+        ).outcome
+
+    # Only the exact path gets the operations of the rule.
+    can_write = operations == _WRITE
+    expected = ToolPermissionOutcome.ALLOW if can_write else ToolPermissionOutcome.DENY
+    assert create(tmp_path / "future") == expected
+    assert create(tmp_path / "future" / "sub" / "x.txt") == ToolPermissionOutcome.DENY
+
+    # The rule covers the directory after it exists.
+    (tmp_path / "future").mkdir()
+    assert create(tmp_path / "future" / "sub" / "x.txt") == expected
 
 
 def test_path_rules_follow_symlinks_to_the_target_rule(tmp_path: Path) -> None:

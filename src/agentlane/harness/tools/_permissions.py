@@ -440,10 +440,14 @@ class PathRulesToolPermissionPolicy:
     Use this when an agent needs different access to different paths, such as
     read-only shared input and a writable private workspace. The most specific
     rule that contains the target path decides; a target that no rule contains
-    is denied. Rule paths match the same way as `PathScopeToolPermissionPolicy`
-    scopes: existing directories cover descendants, and existing files and
-    future paths cover only that exact path. Symlinks resolve to their targets
-    before matching.
+    is denied. Symlinks resolve to their targets before matching.
+
+    A search also covers everything below its target. It is denied when a rule
+    below the target does not allow searches.
+
+    A rule for a path that does not exist yet allows its operations only on that
+    exact path. Paths below it are denied until the directory exists, so a
+    broader rule cannot open them.
 
     Non-path operations, such as command execution, are denied unless listed
     in `allowed_non_path_operations`, because path rules cannot bound them.
@@ -493,22 +497,37 @@ class PathRulesToolPermissionPolicy:
 
             return ToolPermissionDecision.deny()
 
-        if request.path is None:
+        # Paths in other storage namespaces have no local location to compare.
+        if not isinstance(request.path, Path):
             return ToolPermissionDecision.deny()
 
-        matches = [
-            rule
-            for rule in self.rules
-            if _is_path_inside_scope(request.path, scope=rule.path)
-        ]
+        target = _real_path_for_request(request.path)
+        matches = [rule for rule in self.rules if target.is_relative_to(rule.path)]
         if not matches:
             return ToolPermissionDecision.deny()
 
         # Rules that contain one path lie on one ancestor chain, so the deepest
-        # rule path is the most specific.
+        # rule path is the most specific. It decides even if its directory does
+        # not exist yet; otherwise a broader rule would open that directory.
         rule = max(matches, key=lambda match: len(match.path.parts))
-        if request.operation not in rule.operations:
+        if request.operation not in rule.operations or not _is_path_inside_scope(
+            target, scope=rule.path
+        ):
             return ToolPermissionDecision.deny()
+
+        # The search tools ask once for their root and then read all of it.
+        if request.operation == ToolOperation.SEARCH_FILES:
+            for nested in self.rules:
+                if (
+                    nested.path.is_relative_to(target)
+                    and request.operation not in nested.operations
+                    and nested.path.exists()
+                ):
+                    return ToolPermissionDecision.deny(
+                        f"permission denied: `{target}` contains "
+                        f"`{nested.path}`, which {request.tool_name} cannot "
+                        "search. Search a more specific path."
+                    )
 
         return ToolPermissionDecision.allow()
 

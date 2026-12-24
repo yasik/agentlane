@@ -246,9 +246,17 @@ The most specific rule that contains the target path decides. In this
 example, the agent can read every folder in `PUBLISHED` but can write only to
 `PUBLISHED / "agent-1"`. A path that no rule contains is denied. A rule with
 no operations denies its path, which closes a subtree inside a broader rule.
-Rule paths match the same way as path scopes. Two rules for the same path
-raise `ValueError`. Command execution and network access are denied unless
+Two rules for the same path raise `ValueError`. Command execution and network access are denied unless
 you list them in `allowed_non_path_operations`.
+
+Two cases need attention when one rule is inside another:
+
+1. `grep` and `find` read everything below their search path. A search is
+   denied when a rule below that path does not include `SEARCH_FILES`. The
+   agent must then search a more specific path.
+2. A rule for a path that does not exist yet allows its operations only on that
+   exact path. Paths below it are denied until the directory exists. Create the
+   directories before the agent starts if it must write in them.
 
 All three path policies resolve symlinks and check the nearest existing parent for
 new paths. This is a framework permission boundary, not a TOCTOU-safe operating
