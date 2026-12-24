@@ -25,7 +25,7 @@ from ._events import (
     RunToolEndEvent,
     RunToolStartEvent,
 )
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._json_file_state_store import JsonFileStateStore
 from ._lifecycle import AgentDescriptor, DefaultAgentTool, DefaultHandoff
 from ._model_call_limit import ModelCallLimit
@@ -39,6 +39,7 @@ from ._run import (
     RunResultRecord,
     RunState,
     ShimState,
+    copy_run_state,
 )
 from ._runner import Runner
 from ._snapshot import AgentSnapshot
@@ -61,6 +62,7 @@ from ._tooling import (
     RestrictTools,
     RestrictToolsBuilder,
     ToolConfig,
+    resolve_tools,
 )
 
 __all__ = [
@@ -120,5 +122,8 @@ __all__ = [
     "ToolError",
     "ToolFailure",
     "ToolOutcome",
+    "coerce_runner_hooks",
+    "copy_run_state",
+    "resolve_tools",
     "tool_outcome",
 ]

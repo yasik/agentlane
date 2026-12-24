@@ -6,4 +6,4 @@ class MaxTurnsExceededError(RuntimeError):
 
 
 class ModelCallLimitError(RuntimeError):
-    """Raised when a run starts more model calls than a ``ModelCallLimit`` allows."""
+    """Raised when a run starts more model calls than a `ModelCallLimit` allows."""
