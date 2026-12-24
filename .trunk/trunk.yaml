@@ -61,6 +61,12 @@ lint:
       paths:
         - tests/**
         - packages/*/tests/**
+    # Harbor has no py.typed marker, so mypy reads its classes as Any. Pyright still
+    # checks these files.
+    - linters: [mypy]
+      paths:
+        - examples/topologies/harbor_swarm/**
+        - examples/topologies/harbor_swarm_quickstart/**
 actions:
   enabled:
     - trunk-announce

@@ -4,6 +4,7 @@ from ._client import Client
 from ._errors import Error, ErrorCode, ErrorResponse
 from ._tools import communication_tools
 from ._types import (
+    MAX_DESCRIPTION_BYTES,
     MAX_MESSAGE_BYTES,
     MAX_NAME_BYTES,
     MAX_READ_MESSAGES,
@@ -21,6 +22,7 @@ from ._types import (
 )
 
 __all__ = [
+    "MAX_DESCRIPTION_BYTES",
     "MAX_MESSAGE_BYTES",
     "MAX_NAME_BYTES",
     "MAX_READ_MESSAGES",

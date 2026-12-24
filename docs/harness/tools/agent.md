@@ -118,7 +118,8 @@ The result contains the following lines:
   The line is present only when the helper run itself failed.
 - **`Detail`**: the first line of the error message, with a maximum of 500
   characters. The line is present only for errors that the harness writes:
-  `ModelBehaviorError` and `MaxTurnsExceededError`. Other error messages, such
+  `ModelBehaviorError`, `MaxTurnsExceededError`, and `ModelCallLimitError`.
+  Other error messages, such
   as provider messages and tracebacks, do not go to the model.
 - **`Partial work`**: the helper's assistant text and tool results after its
   input, oldest first. The runner keeps the newest 8,000 characters. When it

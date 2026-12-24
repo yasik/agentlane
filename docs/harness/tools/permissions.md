@@ -13,8 +13,8 @@ in permission requests. Plain backends use relative paths. Backends with
 Mounted requests use rooted paths such as `/tenant/sessions/session-123/notes.md`.
 The permission check and I/O use the same resolved target. Normalize allowed
 mounted roots with `normalize_virtual_path` before containment checks.
-`WorkspaceToolPermissionPolicy` and
-`PathScopeToolPermissionPolicy` deny these non-local paths. Use a custom policy
+`WorkspaceToolPermissionPolicy`, `PathScopeToolPermissionPolicy`, and
+`PathRulesToolPermissionPolicy` deny these non-local paths. Use a custom policy
 for the adapter's storage namespace; operation grants and approval callbacks
 remain available. See [File I/O interfaces](../filesystem.md).
 
@@ -43,12 +43,15 @@ policies are small and composable:
 3. `PathScopeToolPermissionPolicy` is an explicit set of approved files or
    directories. Use it when a coding assistant works from one `cwd` but the
    host has approved files or directories outside that workspace.
-4. `ToolPermissionGrantPolicy` is a tool and operation allowlist. It does not
+4. `PathRulesToolPermissionPolicy` gives each file or directory its own set
+   of path operations. Use it for different access to different paths, such
+   as read-only shared input and a writable workspace.
+5. `ToolPermissionGrantPolicy` is a tool and operation allowlist. It does not
    sandbox paths and does not ask for approval.
-5. `SideEffectApprovalToolPermissionPolicy` returns `require_approval` for
+6. `SideEffectApprovalToolPermissionPolicy` returns `require_approval` for
    writes, patches, directory creation, command execution, and network access.
    The host application still owns the approval callback and UI.
-6. `AllOfToolPermissionPolicy` composes policies conservatively: deny wins,
+7. `AllOfToolPermissionPolicy` composes policies conservatively: deny wins,
    then approval, then allow.
 
 Policy defaults are intentionally explicit:
@@ -59,6 +62,72 @@ Policy defaults are intentionally explicit:
    request it checks.
 3. `AllOfToolPermissionPolicy(())` allows because no nested policy denies; use
    it only when an empty composition is intentional.
+
+## Combine policies
+
+Every policy implements `ToolPermissionPolicy`, so you can pass any one of
+them, or a combination, as `permissions=`. Each policy answers one question.
+Combine policies to answer more than one:
+
+| Policy                                                 | Question                                      |
+| ------------------------------------------------------ | --------------------------------------------- |
+| `PathRulesToolPermissionPolicy` or another path policy | Where can the operation happen?               |
+| `ToolPermissionGrantPolicy`                            | Which tools and operations can the agent use? |
+| `SideEffectApprovalToolPermissionPolicy`               | Must the host approve the operation first?    |
+
+`AllOfToolPermissionPolicy` asks each policy in order. A request runs only
+when every policy allows it. A deny from any policy stops the request. An
+approval request goes to the host unless a policy denies.
+
+```text
+               ┌────────────┐    ┌─────────────┐    ┌────────────┐
+  request ───► │ Path rules │ ─► │   Grants    │ ─► │  Approval  │ ─► allow
+               │   Where?   │    │ Which tool? │    │ Ask host?  │
+               └─────┬──────┘    └──────┬──────┘    └─────┬──────┘
+                     ▼                  ▼                 ▼
+                   deny               deny         require_approval
+```
+
+This policy lets an agent read `DATA`, write new files in `WORK`, use only the
+`read`, `write`, and `bash` tools, and run commands after host approval:
+
+```python
+policy = AllOfToolPermissionPolicy(
+    [
+        PathRulesToolPermissionPolicy(
+            [
+                PathRule(DATA, [ToolOperation.READ_FILE]),
+                PathRule(WORK, [ToolOperation.READ_FILE, ToolOperation.CREATE_FILE]),
+            ],
+            allowed_non_path_operations=[ToolOperation.EXECUTE_COMMAND],
+        ),
+        ToolPermissionGrantPolicy(
+            [ToolPermissionGrant.all_operations(name) for name in ("read", "write", "bash")]
+        ),
+        SideEffectApprovalToolPermissionPolicy([ToolOperation.EXECUTE_COMMAND]),
+    ]
+)
+tools = base_harness_tools(cwd=WORK, permissions=policy)
+```
+
+| Request           | Result             | Decided by                       |
+| ----------------- | ------------------ | -------------------------------- |
+| `read` in `DATA`  | `allow`            | All three policies allow it      |
+| `write` in `DATA` | `deny`             | Path rules: `DATA` is read-only  |
+| `write` in `WORK` | `allow`            | All three policies allow it      |
+| `patch` in `WORK` | `deny`             | Grants: `patch` is not granted   |
+| `bash`            | `require_approval` | Approval: commands need the host |
+
+When you combine policies:
+
+1. Path policies deny command execution and network access by default. To
+   let the approval policy decide on `bash`, list `EXECUTE_COMMAND` in
+   `allowed_non_path_operations` (path rules) or `allowed_operations`
+   (workspace and path scope policies).
+2. Use one path policy. `AllOfToolPermissionPolicy` keeps only what every
+   policy allows, so two path policies allow only the paths they share.
+3. `workspace_tool_policy(...)` builds this combination for one workspace
+   root. For path rules or path scopes, build the combination as shown above.
 
 ## Composition semantics (strictest wins)
 
@@ -151,7 +220,45 @@ which keeps the bundled policy easy to understand for short approved lists.
 Applications with hundreds of approved scopes or hot-loop checks should
 provide an indexed custom policy.
 
-Both path policies resolve symlinks and check the nearest existing parent for
+For different access to different paths, use `PathRulesToolPermissionPolicy`.
+Each `PathRule` names one file or directory and the path operations allowed
+under it:
+
+```python
+READ = (ToolOperation.READ_FILE, ToolOperation.SEARCH_FILES)
+WRITE = (*READ, ToolOperation.CREATE_FILE, ToolOperation.OVERWRITE_FILE,
+         ToolOperation.MODIFY_FILE, ToolOperation.CREATE_DIRECTORY)
+
+tools = base_harness_tools(
+    cwd=SCRATCH,
+    permissions=PathRulesToolPermissionPolicy(
+        [
+            PathRule(SHARED_DATA, READ),
+            PathRule(PUBLISHED, READ),
+            PathRule(PUBLISHED / "agent-1", WRITE),
+            PathRule(SCRATCH, WRITE),
+        ],
+    ),
+)
+```
+
+The most specific rule that contains the target path decides. In this
+example, the agent can read every folder in `PUBLISHED` but can write only to
+`PUBLISHED / "agent-1"`. A path that no rule contains is denied. A rule with
+no operations denies its path, which closes a subtree inside a broader rule.
+Two rules for the same path raise `ValueError`. Command execution and network access are denied unless
+you list them in `allowed_non_path_operations`.
+
+Two cases need attention when one rule is inside another:
+
+1. `grep` and `find` read everything below their search path. A search is
+   denied when a rule below that path does not include `SEARCH_FILES`. The
+   agent must then search a more specific path.
+2. A rule for a path that does not exist yet allows its operations only on that
+   exact path. Paths below it are denied until the directory exists. Create the
+   directories before the agent starts if it must write in them.
+
+All three path policies resolve symlinks and check the nearest existing parent for
 new paths. This is a framework permission boundary, not a TOCTOU-safe operating
 system sandbox; hosts that need hard filesystem isolation should provide a
 sandboxed executor, container, or remote worker. The nearest-parent check uses
@@ -248,21 +355,23 @@ The exported permission primitives are framework extension points:
    resolves `require_approval` decisions.
 3. `WorkspaceToolPermissionPolicy` is the built-in single-root path policy.
 4. `PathScopeToolPermissionPolicy` is the built-in multi-scope path policy.
-5. `AllOfToolPermissionPolicy` composes policies conservatively: deny wins,
+5. `PathRulesToolPermissionPolicy` and `PathRule` are the built-in per-path
+   operation policy.
+6. `AllOfToolPermissionPolicy` composes policies conservatively: deny wins,
    then approval, then allow.
-6. `ToolPermissionGrantPolicy` and `parse_tool_permission_grants()` are small
+7. `ToolPermissionGrantPolicy` and `parse_tool_permission_grants()` are small
    helpers for operation-level allowlists.
-7. `SideEffectApprovalToolPermissionPolicy` is the generic approval policy for
+8. `SideEffectApprovalToolPermissionPolicy` is the generic approval policy for
    side-effecting operations.
-8. `ToolApprovalBroker` is the optional host-facing approval lifecycle helper.
+9. `ToolApprovalBroker` is the optional host-facing approval lifecycle helper.
    It tracks pending approval records and exposes a callback compatible with
    first-party tools without owning any UI. Related event, record, and status
    types are exported alongside it.
-9. `evaluate_tool_permission()` and `format_tool_permission_result()` are
-   reusable helpers for custom tools that want the same deny and
-   approval-required result contract. `evaluate_tool_permission()` returns
-   `None` when execution may proceed, or a model-facing block result string
-   when execution must stop.
+10. `evaluate_tool_permission()` and `format_tool_permission_result()` are
+    reusable helpers for custom tools that want the same deny and
+    approval-required result contract. `evaluate_tool_permission()` returns
+    `None` when execution may proceed, or a model-facing block result string
+    when execution must stop.
 
 `parse_tool_permission_grants()` accepts comma-separated whole-tool entries
 such as `read` and operation entries such as `write:create_file`. It returns
@@ -340,8 +449,10 @@ If an app needs a different scope shape, use one of these explicit choices:
 2. Use `PathScopeToolPermissionPolicy(...)` for workspace plus approved
    outside files or directories.
 3. Pass no policy for a fully trusted local tool set.
-4. Implement `ToolPermissionPolicy.check(...)` for app-specific rules such as
-   per-user grants, read-only subtrees, or remote policy decisions.
+4. Use `PathRulesToolPermissionPolicy(...)` for different operations on
+   different paths, such as read-only subtrees.
+5. Implement `ToolPermissionPolicy.check(...)` for app-specific rules such as
+   per-user grants or remote policy decisions.
 
 `ToolPermissionRequest` has three groups of fields. Tool-action fields
 (`tool_name`, `operation`, `cwd`, `path`, `command`) are built by the tool
@@ -475,14 +586,14 @@ need framework correlation should accept the `ToolExecutionContext` passed by
 
 Operations are intentionally small and tool-oriented:
 
-| Tool | Operations |
-| --- | --- |
-| `read` | `read_file` |
-| `find` | `search_files` |
-| `grep` | `read_file` for existing file paths, `search_files` for directories and missing paths |
-| `write` | `create_file`, `overwrite_file`, `create_directory` |
-| `patch` | `modify_file` |
-| `bash` | `execute_command` |
+| Tool    | Operations                                                                            |
+| ------- | ------------------------------------------------------------------------------------- |
+| `read`  | `read_file`                                                                           |
+| `find`  | `search_files`                                                                        |
+| `grep`  | `read_file` for existing file paths, `search_files` for directories and missing paths |
+| `write` | `create_file`, `overwrite_file`, `create_directory`                                   |
+| `patch` | `modify_file`                                                                         |
+| `bash`  | `execute_command`                                                                     |
 
 Egress tools (web search, API callers) use `network_access`; it is not bound to
 a first-party local tool because the framework ships no egress tool, but the

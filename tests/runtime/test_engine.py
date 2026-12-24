@@ -835,6 +835,199 @@ def test_different_agent_ids_can_process_concurrently() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    "runtime_type", [SingleThreadedRuntimeEngine, DistributedRuntimeEngine]
+)
+def test_waiting_agents_do_not_block_the_agents_they_call(
+    runtime_type: type[SingleThreadedRuntimeEngine],
+) -> None:
+    async def scenario() -> None:
+        coordinator_count = 30
+        runtime = runtime_type()
+        all_active = asyncio.Barrier(coordinator_count)
+
+        class CoordinatorAgent(BaseAgent):
+            @on_message
+            async def handle(self, payload: str, context: MessageContext) -> object:
+                # Send only after every coordinator is active at the same time.
+                await all_active.wait()
+                outcome = await self.send_message(
+                    payload,
+                    recipient=AgentId.from_values(
+                        "helper", context.recipient.key.value
+                    ),
+                )
+                return outcome.response_payload
+
+        runtime.register_factory("coordinator", CoordinatorAgent)
+        runtime.register_factory("helper", lambda _engine: CounterAgent())
+        await runtime.start()
+        try:
+            outcomes = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        runtime.send_message(
+                            "work",
+                            recipient=AgentId.from_values("coordinator", str(index)),
+                        )
+                        for index in range(coordinator_count)
+                    )
+                ),
+                timeout=5,
+            )
+        finally:
+            await runtime.stop()
+
+        assert [outcome.response_payload for outcome in outcomes] == [
+            {"count": 1}
+        ] * coordinator_count
+
+    asyncio.run(scenario())
+
+
+def test_worker_count_limits_active_agents() -> None:
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine(worker_count=2)
+        active = 0
+        peak = 0
+
+        class MeasuringAgent(_ProtocolAgentMixin):
+            @on_message
+            async def handle(self, payload: str, context: MessageContext) -> object:
+                nonlocal active, peak
+                _ = context
+                active += 1
+                peak = max(peak, active)
+                await asyncio.sleep(0.01)
+                active -= 1
+                return payload
+
+        runtime.register_factory("measuring", lambda _engine: MeasuringAgent())
+        outcomes = await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    runtime.send_message(
+                        "work", recipient=AgentId.from_values("measuring", str(index))
+                    )
+                    for index in range(6)
+                )
+            ),
+            timeout=5,
+        )
+        await runtime.stop_when_idle()
+
+        assert peak == 2
+        assert {outcome.status for outcome in outcomes} == {DeliveryStatus.DELIVERED}
+
+    asyncio.run(scenario())
+
+
+def test_worker_count_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="worker_count"):
+        SingleThreadedRuntimeEngine(worker_count=0)
+
+
+def test_factory_failure_returns_an_error_and_allows_a_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine(worker_count=1)
+        attempts = 0
+
+        def create_agent(_engine: object) -> CounterAgent:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("factory failed")
+            return CounterAgent()
+
+        runtime.register_factory("fragile", create_agent)
+        recipient = AgentId.from_values("fragile", "k")
+        try:
+            failed = await asyncio.wait_for(
+                runtime.send_message("first", recipient=recipient), timeout=1
+            )
+            retried = await asyncio.wait_for(
+                runtime.send_message("second", recipient=recipient), timeout=1
+            )
+        finally:
+            await runtime.stop()
+
+        assert failed.status == DeliveryStatus.UNDELIVERABLE
+        assert failed.error is not None
+        assert failed.error.message == "factory failed"
+        assert retried.status == DeliveryStatus.DELIVERED
+
+    asyncio.run(scenario())
+
+    # The outcome carries the error, so asyncio must not log it as unhandled.
+    assert not caplog.records
+
+
+def test_canceled_agent_creation_does_not_block_later_messages() -> None:
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        creation_started = asyncio.Event()
+
+        async def create_agent(_engine: object) -> CounterAgent:
+            if not creation_started.is_set():
+                creation_started.set()
+                await asyncio.Event().wait()
+            return CounterAgent()
+
+        runtime.register_factory("slow", create_agent)
+        recipient = AgentId.from_values("slow", "k")
+        first = asyncio.create_task(runtime.send_message("first", recipient=recipient))
+        await asyncio.wait_for(creation_started.wait(), timeout=1)
+        await runtime.stop()
+
+        # The next send starts the runtime again and creates the agent again.
+        try:
+            second = await asyncio.wait_for(
+                runtime.send_message("second", recipient=recipient), timeout=1
+            )
+        finally:
+            await runtime.stop()
+
+        assert (await first).status == DeliveryStatus.CANCELED
+        assert second.status == DeliveryStatus.DELIVERED
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("worker_count", [None, 1])
+def test_stop_settles_every_send_at_any_dispatch_point(
+    worker_count: int | None,
+) -> None:
+    async def scenario(steps_before_stop: int) -> None:
+        runtime = SingleThreadedRuntimeEngine(worker_count=worker_count)
+        runtime.register_factory("counter", lambda _engine: CounterAgent())
+        sends = [
+            asyncio.create_task(
+                runtime.send_message(
+                    "work", recipient=AgentId.from_values("counter", str(index))
+                )
+            )
+            for index in range(3)
+        ]
+
+        # Stop after each possible number of event-loop steps, so that shutdown
+        # also occurs between the creation and the start of a delivery task.
+        for _ in range(steps_before_stop):
+            await asyncio.sleep(0)
+        await runtime.stop()
+
+        outcomes = await asyncio.wait_for(asyncio.gather(*sends), timeout=1)
+        assert {outcome.status for outcome in outcomes} <= {
+            DeliveryStatus.DELIVERED,
+            DeliveryStatus.CANCELED,
+        }
+        await runtime.stop_when_idle()
+
+    for steps_before_stop in range(1, 20):
+        asyncio.run(scenario(steps_before_stop))
+
+
 def test_single_threaded_runtime_context_starts_and_drains_on_exit() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()

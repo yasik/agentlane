@@ -5,6 +5,8 @@ import pytest
 
 from agentlane.harness.tools import (
     AllOfToolPermissionPolicy,
+    PathRule,
+    PathRulesToolPermissionPolicy,
     PathScopeToolPermissionPolicy,
     SideEffectApprovalToolPermissionPolicy,
     ToolOperation,
@@ -15,11 +17,15 @@ from agentlane.harness.tools import (
     ToolPermissionRequest,
     WorkspaceToolPermissionPolicy,
     evaluate_tool_permission,
+    find_tool,
     format_tool_permission_result,
+    grep_tool,
     parse_tool_permission_grants,
     workspace_tool_policy,
 )
 from agentlane.models import ToolExecutionContext
+
+from .tools_test_utils import run_tool
 
 
 def _request(
@@ -444,6 +450,283 @@ def test_path_scope_permission_policy_requires_explicit_command_grant(
 
     assert denied_decision.outcome == ToolPermissionOutcome.DENY
     assert allowed_decision.outcome == ToolPermissionOutcome.ALLOW
+
+
+_READ = (ToolOperation.READ_FILE, ToolOperation.SEARCH_FILES)
+_WRITE = (*_READ, ToolOperation.CREATE_FILE, ToolOperation.OVERWRITE_FILE)
+
+
+def _peer_layout(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create shared data, two publication folders, and two scratch folders."""
+    for folder in ("data", "published/peer-1", "published/peer-2"):
+        (tmp_path / folder).mkdir(parents=True)
+    for folder in ("scratch/peer-1", "scratch/peer-2"):
+        (tmp_path / folder).mkdir(parents=True)
+
+    return tmp_path / "data", tmp_path / "published", tmp_path / "scratch"
+
+
+def _peer_rules(tmp_path: Path) -> PathRulesToolPermissionPolicy:
+    data, published, scratch = _peer_layout(tmp_path)
+
+    return PathRulesToolPermissionPolicy(
+        [
+            PathRule(data, _READ),
+            PathRule(published, _READ),
+            PathRule(published / "peer-1", _WRITE),
+            PathRule(scratch / "peer-1", _WRITE),
+        ]
+    )
+
+
+def test_path_rules_use_the_most_specific_rule(tmp_path: Path) -> None:
+    policy = _peer_rules(tmp_path)
+    published = tmp_path / "published"
+
+    own = policy.check(
+        _request(
+            operation=ToolOperation.CREATE_FILE,
+            cwd=tmp_path,
+            path=published / "peer-1" / "report.md",
+        )
+    )
+    other_write = policy.check(
+        _request(
+            operation=ToolOperation.CREATE_FILE,
+            cwd=tmp_path,
+            path=published / "peer-2" / "report.md",
+        )
+    )
+    other_read = policy.check(
+        _request(cwd=tmp_path, path=published / "peer-2" / "report.md")
+    )
+
+    assert own.outcome == ToolPermissionOutcome.ALLOW
+    assert other_write.outcome == ToolPermissionOutcome.DENY
+    assert other_read.outcome == ToolPermissionOutcome.ALLOW
+
+
+def test_path_rules_deny_paths_that_no_rule_covers(tmp_path: Path) -> None:
+    policy = _peer_rules(tmp_path)
+
+    decision = policy.check(
+        _request(cwd=tmp_path, path=tmp_path / "scratch" / "peer-2" / "notes.md")
+    )
+
+    assert decision.outcome == ToolPermissionOutcome.DENY
+
+
+def test_path_rule_without_operations_denies_a_subtree(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "secrets").mkdir(parents=True)
+    policy = PathRulesToolPermissionPolicy(
+        [PathRule(workspace, _WRITE), PathRule(workspace / "secrets", ())]
+    )
+
+    inside = policy.check(_request(cwd=workspace, path=workspace / "notes.md"))
+    secret = policy.check(
+        _request(cwd=workspace, path=workspace / "secrets" / "key.txt")
+    )
+
+    assert inside.outcome == ToolPermissionOutcome.ALLOW
+    assert secret.outcome == ToolPermissionOutcome.DENY
+
+
+def test_path_rule_without_operations_closes_a_subtree_for_searches(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    for folder in ("notes", "secrets"):
+        (workspace / folder).mkdir(parents=True)
+        (workspace / folder / "file.txt").write_text(f"needle in {folder}\n")
+    policy = PathRulesToolPermissionPolicy(
+        [PathRule(workspace, _READ), PathRule(workspace / "secrets", ())]
+    )
+    grep = grep_tool(cwd=workspace, permissions=policy)
+    find = find_tool(cwd=workspace, permissions=policy)
+
+    # A search from the parent would read the closed folder too.
+    for result in (
+        run_tool(grep, pattern="needle", path="."),
+        run_tool(find, pattern="**/*.txt", path="."),
+    ):
+        assert result.startswith("permission denied")
+        assert "file.txt" not in result
+
+    # The rest of the workspace stays searchable.
+    assert "needle in notes" in run_tool(grep, pattern="needle", path="notes")
+
+
+def test_path_rules_do_not_block_searches_for_missing_or_searchable_paths(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "published" / "peer-1").mkdir(parents=True)
+    policy = PathRulesToolPermissionPolicy(
+        [
+            PathRule(tmp_path, _READ),
+            PathRule(tmp_path / "published" / "peer-1", _WRITE),
+            PathRule(tmp_path / "missing", ()),
+        ]
+    )
+
+    decision = policy.check(
+        _request(operation=ToolOperation.SEARCH_FILES, cwd=tmp_path, path=tmp_path)
+    )
+
+    assert decision.outcome == ToolPermissionOutcome.ALLOW
+
+
+@pytest.mark.parametrize("operations", [(), _READ, _WRITE])
+def test_path_rule_for_a_missing_directory_is_not_opened_by_a_broader_rule(
+    tmp_path: Path, operations: tuple[ToolOperation, ...]
+) -> None:
+    policy = PathRulesToolPermissionPolicy(
+        [PathRule(tmp_path, _WRITE), PathRule(tmp_path / "future", operations)]
+    )
+
+    def create(path: Path) -> ToolPermissionOutcome:
+        return policy.check(
+            _request(operation=ToolOperation.CREATE_FILE, cwd=tmp_path, path=path)
+        ).outcome
+
+    # Only the exact path gets the operations of the rule.
+    can_write = operations == _WRITE
+    expected = ToolPermissionOutcome.ALLOW if can_write else ToolPermissionOutcome.DENY
+    assert create(tmp_path / "future") == expected
+    assert create(tmp_path / "future" / "sub" / "x.txt") == ToolPermissionOutcome.DENY
+
+    # The rule covers the directory after it exists.
+    (tmp_path / "future").mkdir()
+    assert create(tmp_path / "future" / "sub" / "x.txt") == expected
+
+
+def test_path_rules_follow_symlinks_to_the_target_rule(tmp_path: Path) -> None:
+    policy = _peer_rules(tmp_path)
+    link = tmp_path / "scratch" / "peer-1" / "data-link"
+    link.symlink_to(tmp_path / "data", target_is_directory=True)
+
+    # The link is inside writable scratch, but its target is read-only data.
+    decision = policy.check(
+        _request(
+            operation=ToolOperation.OVERWRITE_FILE,
+            cwd=tmp_path,
+            path=link / "records.csv",
+        )
+    )
+
+    assert decision.outcome == ToolPermissionOutcome.DENY
+
+
+def test_path_rules_deny_non_path_operations_unless_allowed(tmp_path: Path) -> None:
+    rules = [PathRule(tmp_path, _WRITE)]
+    command = _request(
+        tool_name="bash",
+        operation=ToolOperation.EXECUTE_COMMAND,
+        cwd=tmp_path,
+        command="pytest",
+    )
+
+    denied = PathRulesToolPermissionPolicy(rules).check(command)
+    allowed = PathRulesToolPermissionPolicy(
+        rules,
+        allowed_non_path_operations=(ToolOperation.EXECUTE_COMMAND,),
+    ).check(command)
+
+    assert denied.outcome == ToolPermissionOutcome.DENY
+    assert allowed.outcome == ToolPermissionOutcome.ALLOW
+
+
+def test_path_rules_combine_with_grants_and_approval(tmp_path: Path) -> None:
+    data, work = tmp_path / "data", tmp_path / "work"
+    data.mkdir()
+    work.mkdir()
+
+    # The combination documented in the permissions guide.
+    policy = AllOfToolPermissionPolicy(
+        [
+            PathRulesToolPermissionPolicy(
+                [
+                    PathRule(data, [ToolOperation.READ_FILE]),
+                    PathRule(
+                        work, [ToolOperation.READ_FILE, ToolOperation.CREATE_FILE]
+                    ),
+                ],
+                allowed_non_path_operations=[ToolOperation.EXECUTE_COMMAND],
+            ),
+            ToolPermissionGrantPolicy(
+                [
+                    ToolPermissionGrant.all_operations(name)
+                    for name in ("read", "write", "bash")
+                ]
+            ),
+            SideEffectApprovalToolPermissionPolicy([ToolOperation.EXECUTE_COMMAND]),
+        ]
+    )
+    requests = {
+        "read data": _request(cwd=work, path=data / "x"),
+        "write data": _request(
+            tool_name="write",
+            operation=ToolOperation.CREATE_FILE,
+            cwd=work,
+            path=data / "x",
+        ),
+        "write work": _request(
+            tool_name="write",
+            operation=ToolOperation.CREATE_FILE,
+            cwd=work,
+            path=work / "x",
+        ),
+        "patch work": _request(
+            tool_name="patch",
+            operation=ToolOperation.MODIFY_FILE,
+            cwd=work,
+            path=work / "x",
+        ),
+        "bash": _request(
+            tool_name="bash",
+            operation=ToolOperation.EXECUTE_COMMAND,
+            cwd=work,
+            command="ls",
+        ),
+    }
+
+    outcomes = {
+        name: asyncio.run(policy.check(request)).outcome
+        for name, request in requests.items()
+    }
+
+    assert outcomes == {
+        "read data": ToolPermissionOutcome.ALLOW,
+        "write data": ToolPermissionOutcome.DENY,
+        "write work": ToolPermissionOutcome.ALLOW,
+        "patch work": ToolPermissionOutcome.DENY,
+        "bash": ToolPermissionOutcome.REQUIRE_APPROVAL,
+    }
+
+
+@pytest.mark.parametrize(
+    ("rules", "non_path", "message"),
+    [
+        (
+            [PathRule("/work", _READ), PathRule("/work/", _WRITE)],
+            (),
+            "more than one rule",
+        ),
+        (
+            [PathRule("/work", (ToolOperation.EXECUTE_COMMAND,))],
+            (),
+            "path operations",
+        ),
+        ([], (ToolOperation.READ_FILE,), "non-path operations"),
+    ],
+)
+def test_path_rules_reject_invalid_configuration(
+    rules: list[PathRule],
+    non_path: tuple[ToolOperation, ...],
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        PathRulesToolPermissionPolicy(rules, allowed_non_path_operations=non_path)
 
 
 def test_parse_tool_permission_grants_supports_tool_and_operation_entries() -> None:

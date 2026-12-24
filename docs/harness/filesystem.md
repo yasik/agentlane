@@ -8,9 +8,9 @@ remote services, or other storage. The framework does not include cloud clients.
 
 `agentlane.io` defines two independent protocols:
 
-| Protocol | Method | Contract |
-| --- | --- | --- |
-| `Reader` | `read(size=-1) -> bytes` | Short reads are valid; empty bytes mean end of stream |
+| Protocol | Method                      | Contract                                                    |
+| -------- | --------------------------- | ----------------------------------------------------------- |
+| `Reader` | `read(size=-1) -> bytes`    | Short reads are valid; empty bytes mean end of stream       |
 | `Writer` | `write(data: bytes) -> int` | Return the number of bytes accepted; short writes are valid |
 
 These protocols have no paths, metadata, seeking, line operations, or harness
@@ -34,17 +34,17 @@ for `Reader`; implementations no longer need a `readline` method.
 Path operations live in `agentlane.harness.filesystem`, independently of the
 stream protocols and concrete implementations.
 
-| Protocol | Methods | Consumers |
-| --- | --- | --- |
-| `FilePathResolver` | `resolve_path(path, *, cwd="/")` | Optional logical path rules for file tools and skill loading |
-| `FileReader` | `open_read(path)` | Read and patch tools |
-| `FileWriter` | `open_write(path)` | Patch writes |
-| `FileStat` | `stat(path)` | File inspection and permission decisions |
-| `FileRevisions` | `open_read_revision(path)`, `open_write_revision(path, revision)` | Optional revision checks for patch |
-| `DirectoryLister` | `list_directory(path)` | Directory traversal |
-| `SkillReader` | Read and list | Skill discovery and activation |
-| `ReadableFileSystem` | Read, list, and stat | Find tool |
-| `WritableFileSystem` | Write and stat | Write tool |
+| Protocol             | Methods                                                           | Consumers                                                    |
+| -------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------ |
+| `FilePathResolver`   | `resolve_path(path, *, cwd="/")`                                  | Optional logical path rules for file tools and skill loading |
+| `FileReader`         | `open_read(path)`                                                 | Read and patch tools                                         |
+| `FileWriter`         | `open_write(path)`                                                | Patch writes                                                 |
+| `FileStat`           | `stat(path)`                                                      | File inspection and permission decisions                     |
+| `FileRevisions`      | `open_read_revision(path)`, `open_write_revision(path, revision)` | Optional revision checks for patch                           |
+| `DirectoryLister`    | `list_directory(path)`                                            | Directory traversal                                          |
+| `SkillReader`        | Read and list                                                     | Skill discovery and activation                               |
+| `ReadableFileSystem` | Read, list, and stat                                              | Find tool                                                    |
+| `WritableFileSystem` | Write and stat                                                    | Write tool                                                   |
 
 `open_read` returns a context manager for a `Reader`. `open_write` returns one
 for a `Writer`. Each context owns its stream. Use standard `OSError` subclasses
@@ -219,12 +219,12 @@ The namespace root is `/`. It is independent of the host filesystem root.
 host filesystem access. Relative paths start at the tool's cwd; paths that
 start with `/` start at the virtual root. The example resolves these inputs:
 
-| Input | Canonical path |
-| --- | --- |
-| `notes.md` | `/tenant/sessions/session-123/notes.md` |
-| `/workspace/guide.md` | `/workspace/guide.md` |
-| `workspace/guide.md` | `/tenant/sessions/session-123/workspace/guide.md` |
-| `../session-456/notes.md` | `/tenant/sessions/session-456/notes.md` |
+| Input                     | Canonical path                                    |
+| ------------------------- | ------------------------------------------------- |
+| `notes.md`                | `/tenant/sessions/session-123/notes.md`           |
+| `/workspace/guide.md`     | `/workspace/guide.md`                             |
+| `workspace/guide.md`      | `/tenant/sessions/session-123/workspace/guide.md` |
+| `../session-456/notes.md` | `/tenant/sessions/session-456/notes.md`           |
 
 A cwd does not need to exist before the first write. Adding a mount does not
 change the meaning of a relative path. Both normalization helpers reject null
@@ -265,8 +265,9 @@ values. Mounted requests use rooted paths, such as
 `/tenant/sessions/session-123/notes.md`. Normalize allowed policy roots with
 `normalize_virtual_path` and check containment against the resolved request
 path. Check the session boundary explicitly if sibling sessions must be denied.
-The local `WorkspaceToolPermissionPolicy` and `PathScopeToolPermissionPolicy`
-deny these because their checks apply to local paths. Supply an appropriate
+The local `WorkspaceToolPermissionPolicy`, `PathScopeToolPermissionPolicy`,
+and `PathRulesToolPermissionPolicy` deny these because their checks apply to
+local paths. Supply an appropriate
 namespace policy. Operation grants and approval callbacks still apply.
 
 Read checks `READ_FILE`, find checks `SEARCH_FILES`, and patch checks

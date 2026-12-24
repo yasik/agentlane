@@ -2,7 +2,7 @@
 
 from ._agent import Agent
 from ._constants import DEFAULT_AGENT_TOOL_NAME
-from ._errors import MaxTurnsExceededError
+from ._errors import MaxTurnsExceededError, ModelCallLimitError
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -25,9 +25,10 @@ from ._events import (
     RunToolEndEvent,
     RunToolStartEvent,
 )
-from ._hooks import RunnerHooks
+from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._json_file_state_store import JsonFileStateStore
 from ._lifecycle import AgentDescriptor, DefaultAgentTool, DefaultHandoff
+from ._model_call_limit import ModelCallLimit
 from ._run import (
     ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX,
     LiveRunStateView,
@@ -38,6 +39,7 @@ from ._run import (
     RunResultRecord,
     RunState,
     ShimState,
+    copy_run_state,
 )
 from ._runner import Runner
 from ._snapshot import AgentSnapshot
@@ -60,6 +62,7 @@ from ._tooling import (
     RestrictTools,
     RestrictToolsBuilder,
     ToolConfig,
+    resolve_tools,
 )
 
 __all__ = [
@@ -76,6 +79,8 @@ __all__ = [
     "JsonFileStateStore",
     "LiveRunStateView",
     "MaxTurnsExceededError",
+    "ModelCallLimit",
+    "ModelCallLimitError",
     "OVERRIDE_TOOLS",
     "OverrideTools",
     "PlanUpdateResult",
@@ -117,5 +122,8 @@ __all__ = [
     "ToolError",
     "ToolFailure",
     "ToolOutcome",
+    "coerce_runner_hooks",
+    "copy_run_state",
+    "resolve_tools",
     "tool_outcome",
 ]

@@ -1,0 +1,17 @@
+# Harbor adds the image and the command of `main`, where the verifier runs.
+# Each peer has its own container with its own evidence and no network.
+services:
+  main:
+    working_dir: /app
+  peer-1: &peer
+    image: python:3.12-slim
+    command: ["sleep", "infinity"]
+    init: true
+    network_mode: none
+    volumes: ["./evidence/changes.log:/data/changes.log:ro"]
+  peer-2:
+    <<: *peer
+    volumes: ["./evidence/metrics.csv:/data/metrics.csv:ro"]
+  peer-3:
+    <<: *peer
+    volumes: ["./evidence/errors.log:/data/errors.log:ro"]

@@ -69,7 +69,6 @@ def test_client_validates_and_serializes_all_operations() -> None:
             return httpx.Response(
                 200,
                 json={
-                    "version": 1,
                     "channels": [{"name": "#general", "messages": [_message()]}],
                 },
             )
@@ -81,7 +80,8 @@ def test_client_validates_and_serializes_all_operations() -> None:
         async with Client(
             "http://comms", transport=httpx.MockTransport(respond)
         ) as client:
-            assert await client.create_channel(name) == Channel(name=name)
+            channel = Channel(name=name, description="Links.")
+            assert await client.create_channel(name, description="Links.") == channel
             assert await client.search_channels(name) == [Channel(name=name)]
             message = await client.post_message(
                 "#general",
@@ -212,6 +212,22 @@ def test_tools_reject_large_reads_without_truncation() -> None:
                 read.args_type()(channel="#general", limit=1), CancellationToken()
             )
             assert json.loads(smaller) == records[:1]
+
+    asyncio.run(scenario())
+
+
+def test_agents_describe_the_channels_that_they_create() -> None:
+    async def scenario() -> None:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json=json.loads(request.content))
+        )
+        async with Client("http://comms", transport=transport) as client:
+            create = _tool(client, "comms_create_channel")
+            output = await create.run(
+                create.args_type()(name="#logs", description="Raw logs."),
+                CancellationToken(),
+            )
+            assert json.loads(output) == {"name": "#logs", "description": "Raw logs."}
 
     asyncio.run(scenario())
 

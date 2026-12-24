@@ -44,6 +44,8 @@ from ._patch import patch_tool
 from ._paths import ToolPathResolver
 from ._permissions import (
     AllOfToolPermissionPolicy,
+    PathRule,
+    PathRulesToolPermissionPolicy,
     PathScopeToolPermissionPolicy,
     SideEffectApprovalToolPermissionPolicy,
     ToolApprovalCallback,
@@ -100,6 +102,8 @@ __all__ = [
     "TEXT_MAX_BYTES",
     "TEXT_MAX_LINES",
     "AllOfToolPermissionPolicy",
+    "PathRule",
+    "PathRulesToolPermissionPolicy",
     "PathScopeToolPermissionPolicy",
     "SideEffectApprovalToolPermissionPolicy",
     "ToolApprovalBroker",

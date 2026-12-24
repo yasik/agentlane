@@ -115,12 +115,16 @@ class AgentRegistry:
                 agent_id=agent_id,
                 instance=created_instance,
             )
-        except Exception as exc:
+        except BaseException as exc:
             with self._lock:
                 # Publish the same exception to all waiters and clear in-flight state.
+                # This includes cancellation, or later callers would wait forever.
                 pending_future = self._creation_futures.pop(agent_id, None)
                 if pending_future is not None and not pending_future.done():
                     pending_future.set_exception(exc)
+                    # The creator raises this error itself. Read it here so that
+                    # asyncio does not log it when there are no other waiters.
+                    pending_future.exception()
             raise exc
 
         with self._lock:

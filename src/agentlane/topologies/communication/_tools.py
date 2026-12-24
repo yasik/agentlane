@@ -36,6 +36,13 @@ class _Args(BaseModel):
 
 class _CreateArgs(_Args):
     name: str = Field(description="Literal channel name, at most 128 UTF-8 bytes.")
+    description: str = Field(
+        default="",
+        description=(
+            "Purpose of the channel in one line, so that other agents know when to "
+            "use it. At most 512 UTF-8 bytes."
+        ),
+    )
 
 
 class _SearchArgs(_Args):
@@ -82,7 +89,7 @@ def communication_tools(
     ) -> str:
         del context
         return await _execute(
-            lambda: client.create_channel(args.name),
+            lambda: client.create_channel(args.name, description=args.description),
             cancellation_token,
             overflow="channel result exceeds the tool output limit",
         )

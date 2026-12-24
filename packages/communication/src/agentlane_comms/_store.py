@@ -25,7 +25,8 @@ from agentlane.topologies.communication import (
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
-    name TEXT PRIMARY KEY
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT NOT NULL PRIMARY KEY,
@@ -37,7 +38,6 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_channel_created_at
     ON messages(channel, created_at);
-PRAGMA user_version = 1;
 """
 """Create durable channel storage with chronological message lookup."""
 
@@ -62,12 +62,6 @@ class Store:
             self._connection.execute("PRAGMA journal_mode = DELETE")
             self._connection.execute("PRAGMA synchronous = EXTRA")
             self._connection.execute("PRAGMA foreign_keys = ON")
-            version = self._connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1):
-                raise Error(
-                    ErrorCode.INVALID_REQUEST,
-                    "unsupported communication database version",
-                )
             self._connection.executescript(_SCHEMA)
             if restored is not None:
                 self._restore(restored)
@@ -76,22 +70,29 @@ class Store:
             raise
 
     def create_channel(self, channel: Channel) -> Channel:
-        """Create a channel without replacing its existing contents."""
+        """Create a channel, or return the stored one without a change."""
         with self._connection:
             self._connection.execute(
-                "INSERT OR IGNORE INTO channels (name) VALUES (?)", (channel.name,)
+                "INSERT OR IGNORE INTO channels (name, description) VALUES (?, ?)",
+                (channel.name, channel.description),
             )
+        row = self._connection.execute(
+            "SELECT name, description FROM channels WHERE name = ?", (channel.name,)
+        ).fetchone()
 
-        return channel
+        return Channel(name=row["name"], description=row["description"])
 
     def search_channels(self, request: SearchChannelsRequest) -> list[Channel]:
         """Search names literally, with stable case-sensitive ordering."""
         rows = self._connection.execute(
-            "SELECT name FROM channels WHERE instr(name, ?) > 0 ORDER BY name",
+            "SELECT name, description FROM channels "
+            "WHERE instr(name, ?) > 0 ORDER BY name",
             (request.query,),
         ).fetchall()
 
-        return [Channel(name=row["name"]) for row in rows]
+        return [
+            Channel(name=row["name"], description=row["description"]) for row in rows
+        ]
 
     def read_messages(self, request: ReadMessagesRequest) -> list[Message]:
         """Select the last N records before changing their display order."""
@@ -133,12 +134,13 @@ class Store:
         """Read all channels and messages from one database view."""
         with self._connection:
             self._connection.execute("BEGIN")
-            names = self._connection.execute(
-                "SELECT name FROM channels ORDER BY name"
+            rows = self._connection.execute(
+                "SELECT name, description FROM channels ORDER BY name"
             ).fetchall()
             channels = tuple(
                 ChannelSnapshot(
                     name=row["name"],
+                    description=row["description"],
                     messages=tuple(
                         _message(message)
                         for message in self._connection.execute(
@@ -148,7 +150,7 @@ class Store:
                         )
                     ),
                 )
-                for row in names
+                for row in rows
             )
 
         return Snapshot(channels=channels)
@@ -189,7 +191,8 @@ class Store:
 
                 for channel in snapshot.channels:
                     self._connection.execute(
-                        "INSERT INTO channels (name) VALUES (?)", (channel.name,)
+                        "INSERT INTO channels (name, description) VALUES (?, ?)",
+                        (channel.name, channel.description),
                     )
                     for message in channel.messages:
                         if message.channel != channel.name:

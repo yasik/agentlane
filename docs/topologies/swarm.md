@@ -1,0 +1,300 @@
+# Swarm
+
+`run_swarm` runs equal agents, named _peers_, on one goal at the same time. No
+peer leads the others. Peers exchange messages through channels, and each peer
+works until it has its own final answer.
+
+Use a swarm when several agents can make progress alone and can use each
+other's findings. If one agent must divide the work and combine the results,
+use [Centralized](./centralized.md).
+
+## Run a swarm
+
+The channel server is in the `comms` extra:
+
+```bash
+uv pip install 'agentlane[comms]'
+```
+
+Start a server, describe the peers and the channels, and run the swarm:
+
+```python
+from pathlib import Path
+
+from agentlane_comms import Server
+
+from agentlane.harness import AgentDescriptor, ModelCallLimit
+from agentlane.models import Model, ModelResponse, Tools
+from agentlane.topologies import SwarmResult, run_swarm
+from agentlane.topologies.communication import Channel, Client
+
+
+async def investigate(
+    model: Model[ModelResponse], tools: Tools, database: Path
+) -> SwarmResult:
+    peers = [
+        AgentDescriptor(name=f"peer-{number}", model=model, tools=tools)
+        for number in range(1, 4)
+    ]
+    channels = [
+        Channel(name="general", description="Plans and questions."),
+        Channel(name="findings", description="Verified results with evidence."),
+    ]
+
+    async with Server(database) as server, Client(server.url) as client:
+        return await run_swarm(
+            "Find the cause of the slow queries.",
+            peers,
+            communication=client,
+            channels=channels,
+            timeout=600,
+            hooks=ModelCallLimit(300),
+        )
+```
+
+`run_swarm` has two stages:
+
+1. **Setup:** it checks the arguments, builds the peers, and creates the
+   channels. If the setup fails, the call raises an error and no peer starts.
+2. **Work:** all peers receive the goal and start together. Each peer uses its
+   tools, reads and posts messages, and gives one final answer.
+
+A peer that finishes does not stop the others, and it does not start again.
+
+A swarm needs at least two peers with unique names and at least one channel.
+Peers can have different models, tools, shims, and instructions. The swarm
+removes the generic [`agent`](../harness/tools/agent.md) tool, so that peers do
+not start helpers.
+
+For a complete program, see the
+[swarm example](../../examples/topologies/swarm/README.md).
+
+## Choose the channels
+
+You decide which channels a swarm has. Each peer reads the names and
+descriptions in its instructions, so use the description to tell peers what to
+post there.
+
+Peers get the
+[communication tools](./communication.md#give-an-agent-communication-tools) and
+can create more channels during the run. A message reaches a peer only when the
+peer reads the channel. By default, a read returns the latest 20 messages.
+
+The server keeps all messages. Use a new database for a run that must not see
+the messages of an earlier run.
+
+## Tell peers when to stop
+
+A final answer ends the work of a peer. The swarm adds only a short guide to the
+instructions: who the peer is, which channels exist, and to read them before the
+final answer. It has no voting and no completion protocol.
+
+Put the rules for your task in the goal or in the `instructions` of each peer.
+For example:
+
+```text
+Post your result to the `findings` channel with its evidence. Before you give your
+final answer, compare it with the results of the other agents.
+```
+
+Some peers finish their part before the others. Tell a peer what to do while it
+waits, for example to read the channel again. If not, the model can give its final
+answer too early.
+
+A model can also ignore its instructions. If peers must always obey a rule, give them
+a tool that enforces it.
+
+## Give each peer a workspace
+
+The swarm does not create folders, containers, or sandboxes. Your application
+creates them and gives each peer tools that work there. If peers share one
+folder, they can overwrite each other's files.
+
+| Workspace                         | What to give each peer                                                                                                                            |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Own folder on a shared filesystem | File tools with [path rules](../harness/tools/permissions.md#combine-policies): write to its own folder, and read the folders of the other peers. |
+| Own container or sandbox          | A shell tool that works in that container. See the [Harbor quickstart](../../examples/topologies/harbor_swarm_quickstart/README.md).              |
+
+Path rules do not limit shell commands. If a peer needs both a shell and strict
+file limits, give it its own container. Create the folders before the run,
+because a rule for a missing folder does not open the paths below it.
+
+## Limit the run
+
+Peers can work for many steps, so the swarm removes the turn limit and the limit
+on tool round trips. These arguments control the run:
+
+| Argument       | Default | Behavior                                                                                                                                                   |
+| -------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`      | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
+| `hooks`        | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
+| `max_attempts` | `1`     | Sets the attempts that the harness makes for each model call. The default is one attempt.                                                                  |
+
+Without a `ModelCallLimit`, only the timeout limits the cost of a run. Create a
+new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
+`task.task_id.type.value` is the name of the agent that runs.
+
+Some model clients also retry by themselves. For example, `ResponsesClient`
+ignores `max_attempts` and uses `max_retries` from its `Config`. A
+`ModelCallLimit` does not count these retries.
+
+Set the request timeout of the model client to a small part of the swarm timeout.
+The default `timeout` in `Config` is 600 seconds. A request without a response
+stops its peer for that time.
+
+## Read the result
+
+`SwarmResult.status` tells you why the run ended:
+
+| Status          | Meaning                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------------------- |
+| `COMPLETED`     | Every peer gave its final answer.                                                                     |
+| `LIMIT_REACHED` | The timeout or a `ModelCallLimit` stopped the peers.                                                  |
+| `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. |
+
+`SwarmResult.error` has the error that ended the run, or `None` if the run
+completed. `SwarmResult.peers` contains one `PeerResult` for each peer name:
+
+- `output`: the final answer, or `None` if the peer did not finish or gave an
+  empty answer. Finished peers keep their answers after every status.
+- `error`: the error of this peer, or `None`. A peer that the swarm stopped has
+  no error.
+- `state`: the conversation of the peer, which includes its partial work. The
+  value is `None` if the peer stopped before its run started.
+
+The swarm does not compare or combine the answers. If each answer is a short
+value, such as a number or a name, this function returns the most frequent one:
+
+```python
+from collections import Counter
+
+from agentlane.topologies import SwarmResult, SwarmStatus
+
+
+def choose_answer(result: SwarmResult) -> str | None:
+    if result.status is SwarmStatus.FAILED:
+        raise RuntimeError("A peer failed.") from result.error
+
+    # After a limit, only the peers that finished have an answer.
+    answers = [
+        str(peer.output)
+        for peer in result.peers.values()
+        if peer.output is not None
+    ]
+    return Counter(answers).most_common(1)[0][0] if answers else None
+```
+
+If you cancel the `run_swarm` call, all peers stop and the call returns no
+result. To keep the finished answers, use the `timeout` argument instead of
+`asyncio.timeout`.
+
+## Choose where the peers run
+
+A peer has two parts that can run in different places: its _loop_, which calls
+the model, and its _tools_, which do the work.
+
+Use `run_swarm` when one process can run all loops. This is the standard way.
+The tools can still work in a different container for each peer:
+
+```text
+Your process                             Containers
+┌─────────────────────────────┐          ┌────────┐
+│ run_swarm                   │  tools   │ peer-1 │
+│   peer loops, model client  │ ───────▶ │ peer-2 │
+│   channel server            │          │ peer-3 │
+└─────────────────────────────┘          └────────┘
+```
+
+Use `create_peer` only when each loop must run in its own process, container, or
+host. The channel server is then the only connection between the peers:
+
+```text
+Container 1             Container 2             Container 3
+┌───────────────────┐   ┌───────────────────┐   ┌───────────────────┐
+│ create_peer       │   │ create_peer       │   │ create_peer       │
+│   loop and tools  │   │   loop and tools  │   │   loop and tools  │
+└─────────┬─────────┘   └─────────┬─────────┘   └─────────┬─────────┘
+          └───────────────────────┼───────────────────────┘
+                                  ▼
+                           Channel server
+```
+
+Do not use both functions for the same swarm. With `create_peer`, your
+application does the work that `run_swarm` does in one process:
+
+| Work                       | `run_swarm`             | `create_peer`                                      |
+| -------------------------- | ----------------------- | -------------------------------------------------- |
+| Create the channels        | Setup stage             | Your application, one time, before the peers start |
+| Give the goal to the peers | All peers               | Your application, for each peer                    |
+| Limit the time             | `timeout`               | Your application                                   |
+| Limit the model calls      | One count for all peers | One count for each process                         |
+| React to a failed peer     | Stops the other peers   | Your application                                   |
+| Collect the answers        | `SwarmResult`           | Your application                                   |
+
+### Run each peer in its own process
+
+Start one channel server that all peers can connect to:
+
+```bash
+uv run python -m agentlane_comms \
+  --database=./swarm.sqlite3 --host=PRIVATE_ADDRESS
+```
+
+Replace `PRIVATE_ADDRESS` with the address of the server on the private network
+of the peers. The default address, `127.0.0.1`, accepts connections only from the
+same host. The server prints its URL, which is `server_url` in the next examples.
+
+Create the channels one time, before the first peer starts:
+
+```python
+async with Client(server_url) as client:
+    await client.create_channel(
+        "findings", description="Verified results with evidence."
+    )
+```
+
+Then run this function in the process of each peer, with a different name:
+
+```python
+from agentlane.harness import AgentDescriptor, ModelCallLimit
+from agentlane.models import Model, ModelResponse, Tools
+from agentlane.topologies import create_peer
+from agentlane.topologies.communication import Client
+
+
+async def run_peer(
+    name: str,
+    goal: str,
+    model: Model[ModelResponse],
+    tools: Tools,
+    server_url: str,
+) -> object:
+    async with Client(server_url) as client:
+        agent = create_peer(
+            AgentDescriptor(name=name, model=model, tools=tools),
+            population=3,
+            communication=client,
+            channels=await client.search_channels(),
+            hooks=ModelCallLimit(100),
+        )
+        result = await agent.run(goal)
+        return result.final_output
+```
+
+A peer from `create_peer` has no limit of its own. Pass a `ModelCallLimit`, or
+put a timeout around `agent.run`. If the peer fails or reaches the limit,
+`agent.run` raises a `RuntimeError` and returns no partial work. To learn whether
+the limit stopped the peer, read `ModelCallLimit.exceeded`. To keep the partial
+work, implement the `on_agent_error` hook.
+
+## Protect the channel server
+
+The channel server has no authentication. Any program that can connect to it can
+read all channels and can post with the name of any peer. The communication tools
+set the correct author. A peer whose shell can connect to the server can send its
+own requests.
+
+- Keep the server on a private network that only this swarm uses.
+- Do not post passwords or keys to a channel.
+- Treat messages as text from a model. Give each peer only the permissions that
+  it needs, because a wrong or harmful message can change what a peer does.

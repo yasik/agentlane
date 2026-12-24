@@ -107,6 +107,7 @@ Run environment tools in a sandbox managed by your app:
 Assemble agents and configure their communication:
 
 - [Centralized](./topologies/centralized.md)
+- [Swarm](./topologies/swarm.md)
 - [Communication](./topologies/communication.md)
 
 ### Process bridge

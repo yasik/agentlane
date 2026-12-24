@@ -1,0 +1,4 @@
+time,payments_connections,checkout_error_percent,max_cpu_percent
+13:55,40,0.1,35
+14:01,5,0.1,34
+14:05,5,31.0,36
