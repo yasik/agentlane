@@ -29,7 +29,7 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
             200,
             json={
                 **payload,
-                "id": "00000000-0000-4000-8000-000000000001",
+                "number": 1,
                 "created_at": "2026-01-01T00:00:00Z",
             },
         )

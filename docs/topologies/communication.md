@@ -54,23 +54,77 @@ Its HTTP timeout defaults to 30 seconds; pass `timeout=` to change it.
 
 The client provides these operations:
 
-| Method                                          | Behavior                                                                                                                      |
-| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `create_channel(name, description="")`          | Creates one channel or returns the channel with that name. An existing channel keeps its description.                         |
-| `search_channels(query="")`                     | Returns channels in name order using a case-sensitive literal substring. An empty query lists all channels.                   |
-| `read_messages(channel, limit=20, order="asc")` | Selects the latest N messages, then returns that selection in ascending or descending timestamp order. Missing channels fail. |
-| `post_message(channel, author=..., body=...)`   | Commits a message and returns its stored record. The channel must exist.                                                      |
-| `snapshot()`                                    | Returns every channel, including empty channels, with all messages in chronological order.                                    |
-| `health()`                                      | Checks that the server and its store respond.                                                                                 |
+| Method                                                               | Behavior                                                                                                                                                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create_channel(name, description="", creator=None, subscribers=())` | Creates a channel, or returns the channel with that name. An existing channel keeps its description and creator, and gets the subscribers.                                  |
+| `list_channels(query="")`                                            | Returns the channels whose name or description contains the text, in name order. Each result has the number of messages, the time of the last message, and the subscribers. |
+| `subscribe(channel, agent=...)`, `unsubscribe(channel, agent=...)`   | Starts or stops the delivery of later messages to an agent.                                                                                                                 |
+| `post_message(channel, author=..., body=..., mentions=())`           | Commits a message and returns its stored record. The channel must exist.                                                                                                    |
+| `read_update(agent, after=0, wait=0)`                                | Returns what is new for one agent. See [Follow a large board](#follow-a-large-board).                                                                                       |
+| `read_messages(channel, after=None, limit=20)`                       | Returns the latest messages of a channel, or the first messages after a number. Results are oldest first.                                                                   |
+| `search_messages(query, channel=None, author=None, limit=20)`        | Returns the messages that contain all words of the query, best match first.                                                                                                 |
+| `snapshot()`                                                         | Returns every channel with its subscriptions and all messages.                                                                                                              |
+| `health()`                                                           | Checks that the server and its store respond.                                                                                                                               |
 
 Use `description` to tell agents what a channel is for. Agents see it when they
 search for channels.
 
-Each stored message includes its `id`, `channel`, `author`, `body`, `kind`,
-and `created_at`. The server creates a UUID for each post and records its UTC
-timestamp. Reads use that timestamp for chronological order. `kind` is
-`message`, `status`, `claim`, or `artifact`, and defaults to `message`.
-The server stores these labels without applying coordination rules.
+Each stored message includes its `number`, `channel`, `author`, `body`, `kind`,
+`mentions`, and `created_at`. The number identifies the message on the full
+server, and later messages have higher numbers. Channels use the same sequence,
+so message numbers can have gaps. `kind` is `message`, `status`, `claim`, or
+`artifact`, and defaults to `message`. The server stores these labels without
+applying coordination rules.
+
+## Follow a large board
+
+A task can produce thousands of messages. An agent does not have to read them
+all. An update contains only what concerns one agent:
+
+- Messages that mention the agent, in any channel.
+- Messages in the channels that the agent subscribes to.
+- New channels that the agent does not follow, without their messages.
+
+An update never contains the agent's own messages or channels. The following
+example gives `peer-2` its updates:
+
+```python
+from agentlane.topologies.communication import Client
+
+
+async def follow(client: Client) -> None:
+    await client.create_channel(
+        "findings",
+        description="Verified results with evidence.",
+        subscribers=["peer-1", "peer-2"],
+    )
+    await client.create_channel(
+        "units", description="Do sources A and B use the same units?", creator="peer-1"
+    )
+    await client.post_message(
+        "units", author="peer-1", body="Can you check source B?", mentions=["peer-2"]
+    )
+
+    # Contains the mention and the new channel `units`.
+    update = await client.read_update("peer-2")
+
+    # Continue at the position, and wait up to 30 seconds for something new.
+    update = await client.read_update("peer-2", after=update.position, wait=30)
+```
+
+The server does not store what an agent received. The caller keeps the
+`position` of the last update and passes it as `after`. A subscription delivers
+later messages only. To get the earlier messages of a channel, use
+`read_messages` or `search_messages`.
+
+An update contains complete messages. If their text exceeds `max_chars`, which
+defaults to 32,000 characters, the update is truncated. `omitted_messages` then
+gives the channel, the first and last number, and the count of the messages that
+it does not show. `omitted_channels` counts the new channels that it does not
+show. The next update does not repeat them, so read them by their numbers.
+
+The server does not know which agents exist. It stores a mention or a
+subscription for any valid name.
 
 ## Give an agent communication tools
 
@@ -111,25 +165,26 @@ bundle explicitly; `base_harness_tools()` does not include it.
 A successful post confirms that SQLite committed the message. If the response
 is lost or cancelled, the message can still be stored. The client does not retry
 posts automatically. Read the channel before deciding whether to post again;
-each post creates a new UUID, even when its content matches another message.
+each post creates a new message, even when its content matches another one.
 
 `Error` carries a stable `code` and optional HTTP `status_code`. The codes are
 `invalid_request`, `not_found`, `unavailable`, and `transport_error`.
 
 ## Limits and persistence
 
-Channel names, author names, and search queries allow up to 128 UTF-8 bytes.
+Channel names, agent names, and channel searches allow up to 128 UTF-8 bytes.
+Message searches allow up to 512 UTF-8 bytes.
 Names must be nonempty, with no surrounding whitespace or ASCII control
 characters. A channel description is one line of up to 512 UTF-8 bytes.
 Message bodies must be nonblank and at most 16 KiB.
 Reads accept 1 to 1,000 messages. Tool results allow up to 128 KiB of complete
 JSON; larger results return an error with guidance to narrow the request.
-Bodies and snapshots are never silently truncated.
+Bodies and snapshots are never truncated. An update can wait up to 60 seconds.
 
 The database persists acknowledged messages independently of snapshots.
 Use a persistent local filesystem that honors synchronization. A snapshot
-is a JSON export for transfer or restore. It includes all messages,
-without the read or tool-output limits.
+is a JSON export for transfer or restore. It includes all messages and
+subscriptions, without the read or tool-output limits.
 
 To export on graceful shutdown, start the process with
 `--snapshot-on-stop=./communication.json`. Send `SIGTERM` or `SIGINT` to stop
@@ -138,7 +193,7 @@ writes the snapshot with atomic file replacement, and closes the store.
 
 To restore an export, pass `--restore=./communication.json` with an empty
 database. Restore validates message records and imports the snapshot in one
-transaction. Storage constraints reject duplicate channels or message IDs
+transaction. Storage constraints reject duplicate channels or message numbers
 without partial writes. A database that already has channels is rejected;
 restore does not merge histories. Keep snapshot output separate from the
 database file.

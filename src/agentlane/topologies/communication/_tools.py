@@ -13,7 +13,7 @@ from agentlane.runtime import CancellationToken
 
 from ._client import Client
 from ._errors import Error, ErrorCode
-from ._types import TOOL_RESULT_MAX_BYTES, Channel, MessageKind, MessageOrder
+from ._types import TOOL_RESULT_MAX_BYTES, Channel, MessageKind
 
 type _Result = BaseModel | Sequence[BaseModel]
 """Validated records accepted by the tool JSON formatter."""
@@ -47,7 +47,8 @@ class _CreateArgs(_Args):
 
 class _SearchArgs(_Args):
     query: str = Field(
-        default="", description="Channel-name substring; empty lists all channels."
+        default="",
+        description="Text in the channel name or description; empty lists all channels.",
     )
 
 
@@ -55,10 +56,6 @@ class _ReadArgs(_Args):
     channel: str = Field(description="Channel to read.")
     limit: int = Field(
         default=20, description="Number of latest messages to select, from 1 to 1000."
-    )
-    order: MessageOrder = Field(
-        default=MessageOrder.ASC,
-        description="Order the selected messages oldest first (asc) or newest first (desc).",
     )
 
 
@@ -101,7 +98,7 @@ def communication_tools(
     ) -> str:
         del context
         return await _execute(
-            lambda: client.search_channels(args.query),
+            lambda: client.list_channels(args.query),
             cancellation_token,
             overflow="channel results exceed the tool output limit; use a narrower query",
         )
@@ -113,9 +110,7 @@ def communication_tools(
     ) -> str:
         del context
         return await _execute(
-            lambda: client.read_messages(
-                args.channel, limit=args.limit, order=args.order
-            ),
+            lambda: client.read_messages(args.channel, limit=args.limit),
             cancellation_token,
             overflow="messages exceed the tool output limit; request fewer messages",
         )
@@ -152,7 +147,7 @@ def communication_tools(
         HarnessToolDefinition(
             tool=Tool[_SearchArgs, str](
                 name="comms_search_channels",
-                description="Find channels by case-sensitive name substring.",
+                description="Find channels by text in their names or descriptions.",
                 args_model=_SearchArgs,
                 handler=search,
             ),
@@ -161,7 +156,7 @@ def communication_tools(
         HarnessToolDefinition(
             tool=Tool[_ReadArgs, str](
                 name="comms_read_messages",
-                description="Read the latest N messages, then order that selection as requested.",
+                description="Read the latest N messages, oldest first.",
                 args_model=_ReadArgs,
                 handler=read,
             ),

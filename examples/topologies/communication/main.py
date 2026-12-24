@@ -16,12 +16,14 @@ async def run(url: str, channel: str, snapshot_path: Path | None) -> None:
         message = await client.post_message(
             channel, author="example", body="Communication is ready."
         )
-        print(f"Committed message {message.id} at {message.created_at.isoformat()}.")
+        print(
+            f"Committed message #{message.number} at {message.created_at.isoformat()}."
+        )
 
         # Read the latest messages in chronological order.
-        messages = await client.read_messages(channel, limit=5, order="asc")
+        messages = await client.read_messages(channel, limit=5)
         for item in messages:
-            print(f"{item.created_at.isoformat()} {item.author}: {item.body}")
+            print(f"#{item.number} {item.author}: {item.body}")
 
         # Snapshot export includes all channels and messages, without a read cap.
         if snapshot_path is not None:

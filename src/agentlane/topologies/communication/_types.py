@@ -1,7 +1,6 @@
 """Validated wire records for the task communication service."""
 
 from typing import Annotated, Literal
-from uuid import UUID
 
 from pydantic import (
     AfterValidator,
@@ -23,6 +22,12 @@ MAX_MESSAGE_BYTES = 16 * 1024
 
 MAX_READ_MESSAGES = 1000
 """Maximum count for one bounded HTTP message read."""
+
+MAX_WAIT_SECONDS = 60
+"""Maximum time that one request can wait for an update."""
+
+DEFAULT_MAX_UPDATE_CHARS = 32_000
+"""Safety limit for one update, far above the size of a normal update."""
 
 TOOL_RESULT_MAX_BYTES = 128 * 1024
 """Maximum complete JSON result exposed by a communication tool."""
@@ -72,6 +77,16 @@ def _query(value: str) -> str:
     return value
 
 
+def _search_text(value: str) -> str:
+    """Require a word to search for, and bound the supplied text."""
+    if not value.strip():
+        raise ValueError("message search must not be blank")
+    if len(value.encode("utf-8")) > MAX_DESCRIPTION_BYTES:
+        raise ValueError("message search exceeds 512 UTF-8 bytes")
+
+    return value
+
+
 type Name = Annotated[str, AfterValidator(_name)]
 """Literal protocol identifier validated at each external boundary."""
 
@@ -98,16 +113,6 @@ class MessageKind(LowercaseStrEnum):
     """A reference to evidence stored outside the channel server."""
 
 
-class MessageOrder(LowercaseStrEnum):
-    """Display order for the selected latest messages."""
-
-    ASC = "asc"
-    """Return the selected latest messages from oldest to newest."""
-
-    DESC = "desc"
-    """Return the selected latest messages from newest to oldest."""
-
-
 class _Record(BaseModel):
     """Immutable records reject unknown protocol fields."""
 
@@ -122,20 +127,79 @@ class Channel(_Record):
     """Purpose of the channel. Agents read it to choose the correct channel."""
 
 
-class SearchChannelsRequest(_Record):
-    """Literal channel-name substring search."""
+class CreateChannelRequest(Channel):
+    """A channel to create, and the agents that follow it from the start."""
+
+    creator: Name | None = None
+    """Agent that creates the channel, or `None` for the application."""
+
+    subscribers: tuple[Name, ...] = ()
+    """Agents to subscribe, also when the channel already exists."""
+
+
+class StoredChannel(Channel):
+    """A channel with the values that the server recorded at its creation."""
+
+    number: int = Field(ge=1)
+    """Position in the sequence that channels and messages share."""
+
+    creator: Name | None = None
+    """Agent that created the channel, or `None` for the application."""
+
+
+class ChannelSummary(StoredChannel):
+    """Facts that help an agent to decide whether a channel is useful."""
+
+    message_count: int
+    last_message_at: AwareDatetime | None
+    subscribers: tuple[Name, ...]
+
+
+class SubscriptionRequest(_Record):
+    """Start or stop the delivery of new channel messages to one agent."""
+
+    channel: Name
+    agent: Name
+    subscribed: bool
+
+
+class ListChannelsRequest(_Record):
+    """Literal search in channel names and descriptions, without case."""
 
     query: Annotated[str, AfterValidator(_query)] = ""
 
 
 class ReadMessagesRequest(_Record):
-    """Select the latest messages before applying display order."""
+    """Select messages of one channel. Results are always oldest first."""
 
     channel: Name
-    limit: int = Field(default=20, ge=1, le=MAX_READ_MESSAGES)
-    """Number of latest messages to select before applying order."""
+    after: int | None = Field(default=None, ge=0)
+    """Select the first messages after this number, or the latest if `None`."""
 
-    order: MessageOrder = MessageOrder.ASC
+    limit: int = Field(default=20, ge=1, le=MAX_READ_MESSAGES)
+
+
+class SearchMessagesRequest(_Record):
+    """Find messages that contain all words of the query."""
+
+    query: Annotated[str, AfterValidator(_search_text)]
+    channel: Name | None = None
+    author: Name | None = None
+    limit: int = Field(default=20, ge=1, le=MAX_READ_MESSAGES)
+
+
+class ReadUpdateRequest(_Record):
+    """Select what is new for one agent."""
+
+    agent: Name
+    after: int = Field(default=0, ge=0)
+    """Position from the previous update of this agent."""
+
+    max_chars: int = Field(default=DEFAULT_MAX_UPDATE_CHARS, ge=1)
+    """Characters of message and channel text at which the update is truncated."""
+
+    wait: float = Field(default=0, ge=0, le=MAX_WAIT_SECONDS)
+    """Seconds to wait if there is nothing new yet."""
 
 
 class PostMessageRequest(_Record):
@@ -145,23 +209,81 @@ class PostMessageRequest(_Record):
     author: Name
     kind: MessageKind = MessageKind.MESSAGE
     body: MessageBody
+    mentions: tuple[Name, ...] = ()
+    """Agents that get this message even if they do not follow the channel."""
 
 
 class Message(PostMessageRequest):
-    """A committed message with a server-assigned UUID and timestamp."""
+    """A committed message with a server-assigned number and timestamp."""
 
-    id: UUID
-    """Identity generated by the server when the message is posted."""
+    number: int = Field(ge=1)
+    """Identity and order of the message on the full server.
+
+    Later messages have higher numbers. Channels use the same sequence, so
+    message numbers can have gaps.
+    """
 
     created_at: AwareDatetime
-    """Server timestamp used to order messages chronologically."""
+    """Time at which the server stored the message."""
 
 
-class ChannelSnapshot(_Record):
-    """Complete chronological contents of one channel."""
+class OmittedMessages(_Record):
+    """Messages of one channel that did not fit in an update."""
 
-    name: Name
-    description: Description = ""
+    channel: Name
+    first: int
+    """Lowest omitted message number."""
+
+    last: int
+    """Highest omitted message number."""
+
+    count: int
+
+
+class Update(_Record):
+    """New information for one agent since its previous update."""
+
+    position: int
+    """Value of `after` for the next update of this agent."""
+
+    messages: tuple[Message, ...] = ()
+    """Complete messages: first those that mention the agent, then the messages
+    of its subscribed channels. Each group is oldest first."""
+
+    channels: tuple[StoredChannel, ...] = ()
+    """New channels that other agents or the application created, and that the
+    agent does not follow."""
+
+    omitted_messages: tuple[OmittedMessages, ...] = ()
+    """What a truncated update does not show. The next update does not repeat it."""
+
+    omitted_channels: int = 0
+    """Number of new channels that a truncated update does not show."""
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether there is nothing new for the agent."""
+        return not (
+            self.messages
+            or self.channels
+            or self.omitted_messages
+            or self.omitted_channels
+        )
+
+
+class Subscription(_Record):
+    """One agent that follows a channel."""
+
+    agent: Name
+
+    since: int = Field(ge=0)
+    """The agent gets messages with higher numbers than this one."""
+
+
+class ChannelSnapshot(StoredChannel):
+    """Complete contents of one channel."""
+
+    subscriptions: tuple[Subscription, ...] = ()
     messages: tuple[Message, ...] = ()
 
 

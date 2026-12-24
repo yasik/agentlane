@@ -510,7 +510,12 @@ async def test_channels_exist_before_the_first_model_call(client: Client) -> Non
     found: list[list[Channel]] = []
 
     async def look_for_channels(call: int) -> ModelResponse:
-        found.append(await client.search_channels())
+        found.append(
+            [
+                Channel(name=channel.name, description=channel.description)
+                for channel in await client.list_channels()
+            ]
+        )
         return await _answer_at_once(call)
 
     model = _PeerModel({"peer-1": look_for_channels, "peer-2": look_for_channels})
@@ -591,7 +596,7 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
                 ),
                 population=2,
                 communication=client,
-                channels=await client.search_channels(),
+                channels=await client.list_channels(),
                 hooks=limit,
             )
             return model, limit, await agent.run("Explain the conflict.")

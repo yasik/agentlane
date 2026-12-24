@@ -6,6 +6,7 @@ import socket
 import sqlite3
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -14,13 +15,16 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from agentlane.topologies.communication import (
-    Channel,
+    CreateChannelRequest,
     Error,
     ErrorCode,
     ErrorResponse,
+    ListChannelsRequest,
     PostMessageRequest,
     ReadMessagesRequest,
-    SearchChannelsRequest,
+    ReadUpdateRequest,
+    SearchMessagesRequest,
+    SubscriptionRequest,
 )
 
 from ._store import Store
@@ -116,6 +120,7 @@ class Server:
         self._closed = False
         self._lifecycle_lock = asyncio.Lock()
         self._stop_task: asyncio.Task[None] | None = None
+        self._changed = asyncio.Event()
 
     @property
     def url(self) -> str:
@@ -183,6 +188,9 @@ class Server:
                 self._stop_task = asyncio.create_task(self._shutdown(export=True))
             stop_task = self._stop_task
 
+        # Release waiting requests, so that they do not delay the shutdown.
+        self._notify_waiters()
+
         # A caller cancellation must not abandon the admitted database writes.
         try:
             await asyncio.shield(stop_task)
@@ -229,37 +237,54 @@ class Server:
 
         return self._store
 
+    def _notify_waiters(self) -> None:
+        """Wake each request that waits for a change, then arm a new event."""
+        self._changed.set()
+        self._changed = asyncio.Event()
+
     def _application(self) -> web.Application:
         app = web.Application(middlewares=[_errors], client_max_size=_REQUEST_MAX_BYTES)
         app.router.add_post("/channels", self._create_channel)
-        app.router.add_get("/channels", self._search_channels)
+        app.router.add_get("/channels", self._list_channels)
+        app.router.add_post("/subscriptions", self._set_subscription)
         app.router.add_post("/messages", self._post_message)
         app.router.add_get("/messages", self._read_messages)
+        app.router.add_get("/messages/search", self._search_messages)
+        app.router.add_get("/updates", self._read_update)
         app.router.add_get("/snapshot", self._snapshot)
         app.router.add_get("/health", self._health)
 
         return app
 
     async def _create_channel(self, request: web.Request) -> web.Response:
-        channel = Channel.model_validate_json(await request.read())
+        channel = CreateChannelRequest.model_validate_json(await request.read())
         store = self._active_store()
         result = await self._call(lambda: store.create_channel(channel))
+        self._notify_waiters()
 
         return web.json_response(result.model_dump(mode="json"))
 
-    async def _search_channels(self, request: web.Request) -> web.Response:
-        query = SearchChannelsRequest.model_validate(dict(request.query))
+    async def _list_channels(self, request: web.Request) -> web.Response:
+        query = ListChannelsRequest.model_validate(dict(request.query))
         store = self._active_store()
-        result = await self._call(lambda: store.search_channels(query))
+        result = await self._call(lambda: store.list_channels(query))
 
         return web.json_response(
             [channel.model_dump(mode="json") for channel in result]
         )
 
+    async def _set_subscription(self, request: web.Request) -> web.Response:
+        subscription = SubscriptionRequest.model_validate_json(await request.read())
+        store = self._active_store()
+        await self._call(lambda: store.set_subscription(subscription))
+
+        return web.json_response(subscription.model_dump(mode="json"))
+
     async def _post_message(self, request: web.Request) -> web.Response:
         message = PostMessageRequest.model_validate_json(await request.read())
         store = self._active_store()
         result = await self._call(lambda: store.post_message(message))
+        self._notify_waiters()
 
         return web.json_response(result.model_dump(mode="json"))
 
@@ -271,6 +296,38 @@ class Server:
         return web.json_response(
             [message.model_dump(mode="json") for message in result]
         )
+
+    async def _search_messages(self, request: web.Request) -> web.Response:
+        query = SearchMessagesRequest.model_validate(dict(request.query))
+        store = self._active_store()
+        result = await self._call(lambda: store.search_messages(query))
+
+        return web.json_response(
+            [message.model_dump(mode="json") for message in result]
+        )
+
+    async def _read_update(self, request: web.Request) -> web.Response:
+        query = ReadUpdateRequest.model_validate(dict(request.query))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + query.wait
+
+        while True:
+            # Take the event before the read. A change after the read then sets
+            # this event, so the wait below cannot miss it.
+            changed = self._changed
+            read = partial(self._active_store().read_update, query)
+            update = await self._call(read)
+            remaining = deadline - loop.time()
+            if not update.is_empty or remaining <= 0:
+                break
+
+            # Read again after the timeout, which then ends the loop.
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=remaining)
+            except TimeoutError:
+                pass
+
+        return web.json_response(update.model_dump(mode="json"))
 
     async def _snapshot(self, request: web.Request) -> web.Response:
         store = self._active_store()

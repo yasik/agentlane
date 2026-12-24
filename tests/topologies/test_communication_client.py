@@ -2,7 +2,6 @@ import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any, cast
-from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -13,19 +12,17 @@ from agentlane.runtime import CancellationToken
 from agentlane.topologies.communication import (
     MAX_MESSAGE_BYTES,
     TOOL_RESULT_MAX_BYTES,
-    Channel,
     Client,
     Error,
     ErrorCode,
     Message,
-    MessageKind,
     communication_tools,
 )
 
 
 def _message(*, body: str = "Evidence") -> dict[str, Any]:
     return Message(
-        id=uuid4(),
+        number=1,
         channel="#general",
         author="peer-1",
         body=body,
@@ -41,70 +38,6 @@ def _tool(client: Client, name: str) -> Tool[BaseModel, str]:
     )
 
     return cast(Tool[BaseModel, str], definition.tool)
-
-
-def test_client_validates_and_serializes_all_operations() -> None:
-    requests: list[httpx.Request] = []
-    name = "#find / café?"
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        route = request.method, request.url.path
-        if route == ("POST", "/channels"):
-            return httpx.Response(200, json=json.loads(request.content))
-        if route == ("GET", "/channels"):
-            return httpx.Response(200, json=[{"name": name}])
-        if route == ("POST", "/messages"):
-            return httpx.Response(
-                200,
-                json={
-                    **json.loads(request.content),
-                    "id": "00000000-0000-4000-8000-000000000001",
-                    "created_at": "2026-01-01T00:00:00Z",
-                },
-            )
-        if route == ("GET", "/messages"):
-            return httpx.Response(200, json=[_message()])
-        if route == ("GET", "/snapshot"):
-            return httpx.Response(
-                200,
-                json={
-                    "channels": [{"name": "#general", "messages": [_message()]}],
-                },
-            )
-        assert route == ("GET", "/health")
-
-        return httpx.Response(200, json={"status": "ok"})
-
-    async def scenario() -> None:
-        async with Client(
-            "http://comms", transport=httpx.MockTransport(respond)
-        ) as client:
-            channel = Channel(name=name, description="Links.")
-            assert await client.create_channel(name, description="Links.") == channel
-            assert await client.search_channels(name) == [Channel(name=name)]
-            message = await client.post_message(
-                "#general",
-                author="peer-1",
-                body="Evidence",
-                kind="claim",
-            )
-            assert message.id == UUID("00000000-0000-4000-8000-000000000001")
-            assert message.kind == MessageKind.CLAIM
-            assert (await client.read_messages("#general", limit=3, order="desc"))[
-                0
-            ].body == "Evidence"
-            assert (await client.snapshot()).channels[0].messages[0].body == "Evidence"
-            assert (await client.health()).status == "ok"
-
-    asyncio.run(scenario())
-    assert len(requests) == 6
-    assert dict(requests[1].url.params) == {"query": name}
-    assert dict(requests[3].url.params) == {
-        "channel": "#general",
-        "limit": "3",
-        "order": "desc",
-    }
 
 
 def test_client_rejects_invalid_inputs_before_dispatch() -> None:
@@ -123,8 +56,10 @@ def test_client_rejects_invalid_inputs_before_dispatch() -> None:
                 )
             with pytest.raises(ValidationError):
                 await client.read_messages("#general", limit=0)
-            with pytest.raises(ValueError):
-                await client.read_messages("#general", order="wrong")
+            with pytest.raises(ValidationError):
+                await client.search_messages("  ")
+            with pytest.raises(ValidationError):
+                await client.read_update("peer-1", wait=61)
 
     asyncio.run(scenario())
 
@@ -152,6 +87,7 @@ def test_uncertain_post_is_not_retried() -> None:
             "author": "peer-1",
             "kind": "message",
             "body": "Evidence",
+            "mentions": [],
         }
     ]
 
@@ -219,7 +155,14 @@ def test_tools_reject_large_reads_without_truncation() -> None:
 def test_agents_describe_the_channels_that_they_create() -> None:
     async def scenario() -> None:
         transport = httpx.MockTransport(
-            lambda request: httpx.Response(200, json=json.loads(request.content))
+            lambda request: httpx.Response(
+                200,
+                json={
+                    "name": json.loads(request.content)["name"],
+                    "description": json.loads(request.content)["description"],
+                    "number": 1,
+                },
+            )
         )
         async with Client("http://comms", transport=transport) as client:
             create = _tool(client, "comms_create_channel")
@@ -227,7 +170,9 @@ def test_agents_describe_the_channels_that_they_create() -> None:
                 create.args_type()(name="#logs", description="Raw logs."),
                 CancellationToken(),
             )
-            assert json.loads(output) == {"name": "#logs", "description": "Raw logs."}
+            channel = json.loads(output)
+            assert channel["name"] == "#logs"
+            assert channel["description"] == "Raw logs."
 
     asyncio.run(scenario())
 

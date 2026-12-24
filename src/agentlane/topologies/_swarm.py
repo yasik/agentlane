@@ -278,7 +278,7 @@ def create_peer(
             AgentDescriptor(name="peer-1", model=model, tools=tools),
             population=3,
             communication=client,
-            channels=await client.search_channels(),
+            channels=await client.list_channels(),
             hooks=ModelCallLimit(100),
         )
         result = await agent.run(goal)
