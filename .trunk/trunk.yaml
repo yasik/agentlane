@@ -61,6 +61,10 @@ lint:
       paths:
         - tests/**
         - packages/*/tests/**
+    # Harbor is not a project dependency, so these linters cannot resolve its types.
+    - linters: [mypy, pyright]
+      paths:
+        - examples/topologies/harbor_swarm/**
 actions:
   enabled:
     - trunk-announce
