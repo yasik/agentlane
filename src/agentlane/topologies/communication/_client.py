@@ -93,10 +93,16 @@ class Client:
         """Close HTTP resources; leave the communication server running."""
         await self._http.aclose()
 
-    async def create_channel(self, name: str) -> Channel:
-        """Create a channel or return the channel with the same name."""
+    async def create_channel(self, name: str, *, description: str = "") -> Channel:
+        """Create a channel or return the channel with the same name.
+
+        An existing channel keeps its description and its messages.
+        """
         return await self._request(
-            "POST", "channels", _CHANNEL, body=Channel(name=name)
+            "POST",
+            "channels",
+            _CHANNEL,
+            body=Channel(name=name, description=description),
         )
 
     async def search_channels(self, query: str = "") -> list[Channel]:

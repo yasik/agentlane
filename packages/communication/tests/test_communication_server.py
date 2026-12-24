@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from agentlane_comms import Server
+from pydantic import ValidationError
 
 from agentlane.topologies.communication import (
     MAX_MESSAGE_BYTES,
@@ -78,6 +79,23 @@ async def test_channels_create_once_and_search_literal_names(tmp_path: Path) -> 
             ]
             assert await client.read_messages("#mixed") == []
             assert (await client.health()).status == "ok"
+
+
+@pytest.mark.asyncio
+async def test_first_description_of_a_channel_stays(tmp_path: Path) -> None:
+    async with Server(tmp_path / "channels.sqlite") as server:
+        async with Client(server.url) as client:
+            created = await client.create_channel("#results", description="Evidence.")
+            assert created.description == "Evidence."
+
+            # The acknowledgement shows the stored channel, not the request.
+            assert await client.create_channel("#results", description="x") == created
+            assert await client.search_channels() == [created]
+
+            # Prompts show a description on one line.
+            for invalid in ("two\nlines", "é" * 257):
+                with pytest.raises(ValidationError):
+                    await client.create_channel("#invalid", description=invalid)
 
 
 @pytest.mark.asyncio
@@ -235,7 +253,7 @@ async def test_snapshot_export_restores_exact_committed_contents(
     ) as server:
         async with Client(server.url) as client:
             await client.create_channel("#empty")
-            await client.create_channel("#evidence")
+            await client.create_channel("#evidence", description="Reports.")
             await client.post_message(
                 "#evidence",
                 author="peer-1",
@@ -255,7 +273,7 @@ async def test_snapshot_export_restores_exact_committed_contents(
     "payload",
     [
         "{not-json}",
-        '{"version":1,"channels":[{"name":"#same"},{"name":"#same"}]}',
+        '{"channels":[{"name":"#same"},{"name":"#same"}]}',
     ],
 )
 async def test_invalid_restore_leaves_no_partial_channels(

@@ -15,6 +15,9 @@ from strenum import LowercaseStrEnum
 MAX_NAME_BYTES = 128
 """Maximum UTF-8 bytes in a channel or author name."""
 
+MAX_DESCRIPTION_BYTES = 512
+"""Maximum UTF-8 bytes in a channel description."""
+
 MAX_MESSAGE_BYTES = 16 * 1024
 """Maximum UTF-8 body size accepted for one stored message."""
 
@@ -31,10 +34,24 @@ def _name(value: str) -> str:
         raise ValueError("names must be nonempty and have no surrounding whitespace")
     if len(value.encode("utf-8")) > MAX_NAME_BYTES:
         raise ValueError("name exceeds 128 UTF-8 bytes")
-    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+    if _has_control_character(value):
         raise ValueError("names must not contain control characters")
 
     return value
+
+
+def _description(value: str) -> str:
+    """Keep descriptions on one line, because prompts show them in a list."""
+    if len(value.encode("utf-8")) > MAX_DESCRIPTION_BYTES:
+        raise ValueError("channel description exceeds 512 UTF-8 bytes")
+    if _has_control_character(value):
+        raise ValueError("channel descriptions must not contain control characters")
+
+    return value
+
+
+def _has_control_character(value: str) -> bool:
+    return any(ord(character) < 32 or ord(character) == 127 for character in value)
 
 
 def _body(value: str) -> str:
@@ -57,6 +74,9 @@ def _query(value: str) -> str:
 
 type Name = Annotated[str, AfterValidator(_name)]
 """Literal protocol identifier validated at each external boundary."""
+
+type Description = Annotated[str, AfterValidator(_description)]
+"""Short text on one line that tells agents what a channel is for."""
 
 type MessageBody = Annotated[str, AfterValidator(_body)]
 """Nonblank message text whose bytes are preserved after validation."""
@@ -98,6 +118,8 @@ class Channel(_Record):
     """A named channel, including channels with no messages."""
 
     name: Name
+    description: Description = ""
+    """Purpose of the channel. Agents read it to choose the correct channel."""
 
 
 class SearchChannelsRequest(_Record):
@@ -139,14 +161,12 @@ class ChannelSnapshot(_Record):
     """Complete chronological contents of one channel."""
 
     name: Name
+    description: Description = ""
     messages: tuple[Message, ...] = ()
 
 
 class Snapshot(_Record):
-    """Versioned full store export."""
-
-    version: int = Field(default=1, strict=True, ge=1, le=1)
-    """Snapshot schema version; unknown versions must not be restored."""
+    """Full store export."""
 
     channels: tuple[ChannelSnapshot, ...] = ()
 

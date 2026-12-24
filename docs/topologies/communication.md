@@ -35,7 +35,9 @@ from agentlane.topologies.communication import Client
 
 async def main() -> None:
     async with Client("http://127.0.0.1:8090") as client:
-        await client.create_channel("#general")
+        await client.create_channel(
+            "#general", description="Status updates from all peers."
+        )
         await client.post_message(
             "#general", author="peer-1", body="Ready.", kind="status"
         )
@@ -54,12 +56,15 @@ The client provides these operations:
 
 | Method                                          | Behavior                                                                                                                      |
 | ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `create_channel(name)`                          | Creates one channel or returns the channel with that name.                                                                    |
+| `create_channel(name, description="")`          | Creates one channel or returns the channel with that name. An existing channel keeps its description.                         |
 | `search_channels(query="")`                     | Returns channels in name order using a case-sensitive literal substring. An empty query lists all channels.                   |
 | `read_messages(channel, limit=20, order="asc")` | Selects the latest N messages, then returns that selection in ascending or descending timestamp order. Missing channels fail. |
 | `post_message(channel, author=..., body=...)`   | Commits a message and returns its stored record. The channel must exist.                                                      |
 | `snapshot()`                                    | Returns every channel, including empty channels, with all messages in chronological order.                                    |
 | `health()`                                      | Checks that the server and its store respond.                                                                                 |
+
+Use `description` to tell agents what a channel is for. Agents see it when they
+search for channels.
 
 Each stored message includes its `id`, `channel`, `author`, `body`, `kind`,
 and `created_at`. The server creates a UUID for each post and records its UTC
@@ -115,14 +120,15 @@ each post creates a new UUID, even when its content matches another message.
 
 Channel names, author names, and search queries allow up to 128 UTF-8 bytes.
 Names must be nonempty, with no surrounding whitespace or ASCII control
-characters. Message bodies must be nonblank and at most 16 KiB.
+characters. A channel description is one line of up to 512 UTF-8 bytes.
+Message bodies must be nonblank and at most 16 KiB.
 Reads accept 1 to 1,000 messages. Tool results allow up to 128 KiB of complete
 JSON; larger results return an error with guidance to narrow the request.
 Bodies and snapshots are never silently truncated.
 
 The database persists acknowledged messages independently of snapshots.
 Use a persistent local filesystem that honors synchronization. A snapshot
-is a versioned JSON export for transfer or restore. It includes all messages,
+is a JSON export for transfer or restore. It includes all messages,
 without the read or tool-output limits.
 
 To export on graceful shutdown, start the process with
