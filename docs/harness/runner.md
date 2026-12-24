@@ -594,8 +594,9 @@ narrow. Provider-specific retries still belong in the model client layer.
 Its `on_llm_start` counts each model attempt that the harness starts, in
 terminal and streaming runs, retries included. Delegated children inherit the
 hook, so one instance counts a run and all its helpers. Give the same instance
-to several agents to share one limit between them. A compaction shim calls its
-model directly, so its requests do not count.
+to several agents to share one limit between them. Two kinds of requests do not
+count: retries that a model client makes by itself, as `ResponsesClient` does, and
+requests from a compaction shim, which calls its model directly.
 
 When `max_calls` calls have started, the next call raises
 `ModelCallLimitError` before the harness sends it to the model. The run then

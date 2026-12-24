@@ -1,7 +1,11 @@
-# Swarm in a Harbor trial
+# Harbor swarm check
 
-This example runs a swarm as a [Harbor](https://docs.harborframework.com)
-agent. Each peer has its own container for its shell commands.
+For a small example, start with the
+[Harbor swarm quickstart](../harbor_swarm_quickstart/README.md). This example adds
+an executor that stops commands immediately, and it tests a swarm in live
+[Harbor](https://docs.harborframework.com) trials. Each peer has its own container
+for its shell commands. For how a swarm works, see
+[Swarm](../../../docs/topologies/swarm.md).
 
 ```text
 Harbor process                             Compose project of the trial

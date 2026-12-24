@@ -91,8 +91,9 @@ def create_centralized(
             helper have separate counts. A run that exceeds the limit fails
             with ``MaxTurnsExceededError``. A failed helper returns the error
             type and its partial work to the coordinator.
-        max_attempts: Total attempts for each model call. ``1`` disables
-            retries.
+        max_attempts: Attempts that the harness makes for each model call. It has
+            no effect on a model client that handles its own retries, such as
+            ``ResponsesClient``.
         is_retryable: Predicate that selects retryable model errors. When
             omitted, the runner uses its standard HTTP status check.
         hooks: Runner hooks for the coordinator and its helpers. Each

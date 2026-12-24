@@ -15,7 +15,8 @@ class ModelCallLimit(RunnerHooks):
     instance counts a run and its children. Pass the same instance to several
     agents to give them one shared count.
 
-    A compaction shim calls its model directly, so its requests do not count.
+    Retries that a model client makes by itself do not count. A compaction shim
+    calls its model directly, so its requests do not count either.
 
     When `max_calls` calls have started, the next call raises
     `ModelCallLimitError` before the harness sends it to the model. The

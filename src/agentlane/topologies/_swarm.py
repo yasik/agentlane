@@ -53,7 +53,7 @@ class PeerResult:
     """
 
     output: object | None
-    """Final answer, or `None` when the peer did not finish."""
+    """Final answer, or `None` when the peer did not finish or gave an empty one."""
 
     error: BaseException | None
     """Exception that ended the peer's own run, if it failed.
@@ -159,8 +159,9 @@ async def run_swarm(
             the calls of the full swarm. Put it before other hooks. Each
             callback receives the task that runs it, and
             `task.task_id.type.value` is the peer name.
-        max_attempts: Total attempts for each model call. `1` disables
-            retries.
+        max_attempts: Attempts that the harness makes for each model call. It has
+            no effect on a model client that handles its own retries, such as
+            `ResponsesClient`.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
@@ -302,8 +303,9 @@ def create_peer(
         hooks: Runner hooks for this peer. A `ModelCallLimit` counts only the
             calls in this process, so it does not include peers in other
             processes.
-        max_attempts: Total attempts for each model call. `1` disables
-            retries.
+        max_attempts: Attempts that the harness makes for each model call. It has
+            no effect on a model client that handles its own retries, such as
+            `ResponsesClient`.
 
     Returns:
         A `DefaultAgent` that is ready to run.
