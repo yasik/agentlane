@@ -110,6 +110,7 @@ dev = [
   "vulture>=2.16",
   "pytest-asyncio>=1.4.0",
   "mcp>=2.2,<3",
+  "harbor==0.29.0",
 ]
 
 [build-system]

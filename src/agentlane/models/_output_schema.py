@@ -127,7 +127,7 @@ class OutputSchema(OutputSchemaBase[OutT_co]):
                     _WRAPPER_DICT_KEY: output_type,  # type: ignore
                 },
             )
-            self._type_adapter = TypeAdapter(OutputType)  # type: ignore[assignment,unused-ignore]
+            self._type_adapter = TypeAdapter(OutputType)  # type: ignore[arg-type,assignment,unused-ignore]
             self._output_schema = self._type_adapter.json_schema()
         else:
             self._type_adapter = TypeAdapter(output_type)

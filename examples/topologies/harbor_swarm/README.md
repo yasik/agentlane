@@ -22,7 +22,7 @@ You need Docker. The peers follow a script, so you need no model and no API key.
 Run this command from the root of the repository:
 
 ```bash
-uv run --with harbor==0.29.0 python -m examples.topologies.harbor_swarm.check
+uv run python -m examples.topologies.harbor_swarm.check
 ```
 
 The check runs six live trials:

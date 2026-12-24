@@ -191,7 +191,10 @@ class SwarmAgent(BaseAgent):
         max_model_calls: int = 300,
         **kwargs: Any,
     ) -> None:
-        super().__init__(logs_dir=logs_dir, model_name=model_name, **kwargs)
+        # Harbor does not annotate the `**kwargs` of its base class.
+        super().__init__(  # pyright: ignore[reportUnknownMemberType]
+            logs_dir=logs_dir, model_name=model_name, **kwargs
+        )
         self._population = population
         self._swarm_timeout = swarm_timeout
         self._max_model_calls = max_model_calls
