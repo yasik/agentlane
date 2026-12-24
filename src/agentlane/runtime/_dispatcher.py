@@ -51,7 +51,8 @@ class Dispatcher:
                 task.recipient,
                 engine=self._engine,
             )
-        except LookupError as exc:
+        except Exception as exc:  # noqa: BLE001
+            # A missing or failing factory must not leave the sender without an outcome.
             return DeliveryOutcome.failed(
                 status=DeliveryStatus.UNDELIVERABLE,
                 message_id=task.envelope.message_id,

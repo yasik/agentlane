@@ -84,6 +84,27 @@ This is why concurrency in AgentLane is easier to reason about than a general
 task pool. Parallelism comes from using different recipients, not from
 re-entering the same one.
 
+By default, the runtime sets no limit on the number of recipients that are
+active at the same time. An agent that waits for a different agent does not
+prevent that agent from starting.
+
+To set a limit, pass `worker_count` to `SingleThreadedRuntimeEngine` or
+`WorkerAgentRuntime`:
+
+```python
+runtime = SingleThreadedRuntimeEngine(worker_count=4)
+```
+
+With this limit, at most four handlers run at the same time, and other
+deliveries wait in their mailboxes. A handler that waits for a different agent
+still counts toward the limit. If all active handlers wait for agents that
+cannot start, the runtime makes no progress. Set the limit higher than the
+largest number of handlers that can wait at the same time.
+
+Without a limit, one publish to many subscribers starts all their handlers
+together. If these handlers call a service that has a rate limit, set
+`worker_count` or limit the calls in your application.
+
 Mailboxes are bounded (default capacity 2048 per recipient). Over-capacity
 enqueue is rejected with `SchedulerRejectedError`: `send_message(...)` converts
 that into a `POLICY_REJECTED` `DeliveryOutcome`, while `publish_message(...)`
@@ -115,10 +136,9 @@ the handler as `context.cancellation_token`:
 3. forward `context.cancellation_token` to nested outbound sends so one cancel
    propagates down a call chain
 
-Cancelling a delivery leaves runtime workers available for later deliveries.
+When you cancel one delivery, the runtime continues to run other deliveries.
 The runtime waits for the delivery's cleanup before it starts the next delivery
-for that recipient. Runtime shutdown still cancels workers and their active
-deliveries.
+for that recipient. Runtime shutdown cancels all active and queued deliveries.
 
 In distributed mode the token is not propagated across the process boundary, so
 cooperative cancellation applies within the worker that runs the delivery.
@@ -161,8 +181,7 @@ class WorkerAgent(BaseAgent):
         return {"reply": payload.value.upper()}
 
 
-# worker_count controls cross-recipient concurrency and defaults to 10.
-runtime = SingleThreadedRuntimeEngine(worker_count=4)
+runtime = SingleThreadedRuntimeEngine()
 runtime.register_factory("worker", WorkerAgent)
 
 result = await runtime.send_message(

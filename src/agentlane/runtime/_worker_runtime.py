@@ -78,7 +78,7 @@ class WorkerAgentRuntime(SingleThreadedRuntimeEngine):
         *,
         host_address: str | None,
         address: str = "127.0.0.1:0",
-        worker_count: int = 10,
+        worker_count: int | None = None,
     ) -> None:
         super().__init__(worker_count=worker_count)
         self._host_address = host_address

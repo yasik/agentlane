@@ -31,7 +31,7 @@ async def run_demo() -> None:
     if not openai_api_key or not anthropic_api_key:
         raise ValueError("OPENAI_API_KEY and ANTHROPIC_API_KEY must be non-empty.")
 
-    runtime = SingleThreadedRuntimeEngine(worker_count=2)
+    runtime = SingleThreadedRuntimeEngine()
     ClaudeAgent.bind(
         runtime,
         CLAUDE_ID,

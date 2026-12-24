@@ -3,7 +3,7 @@
 This module provides:
 
 1. `RuntimeEngine`: a shared orchestration layer for messaging APIs.
-2. `SingleThreadedRuntimeEngine`: in-process execution via scheduler + worker pool.
+2. `SingleThreadedRuntimeEngine`: in-process execution via scheduler + delivery tasks.
 
 `RuntimeEngine` wires high-level behavior:
 
@@ -119,7 +119,7 @@ class RuntimeEngine(Engine, abc.ABC):
         if self._is_started:
             return
 
-        # Mark started before creating worker tasks so they observe running state.
+        # Mark started before creating runtime tasks so they observe running state.
         self._is_started = True
         try:
             await self._start_runtime()
@@ -634,10 +634,10 @@ class RuntimeEngine(Engine, abc.ABC):
 
 
 class SingleThreadedRuntimeEngine(RuntimeEngine):
-    """In-process runtime with scheduler-backed worker pool execution.
+    """In-process runtime that runs each delivery in its own task.
 
-    The scheduler enforces per-recipient serialization, while worker count
-    controls cross-recipient concurrency.
+    The scheduler gives each recipient one active delivery at a time, in FIFO
+    order. Different recipients run concurrently, without a limit by default.
     """
 
     def __init__(
@@ -647,17 +647,32 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         registry: AgentRegistry | None = None,
         scheduler: PerAgentMailboxScheduler | None = None,
         serializer_registry: SerializerRegistry | None = None,
-        worker_count: int = 10,
+        worker_count: int | None = None,
     ) -> None:
-        """Create single-threaded runtime with configurable worker pool size."""
-        if worker_count <= 0:
+        """Create an in-process runtime.
+
+        Args:
+            routing: Publish/RPC routing resolver.
+            registry: Agent factory/instance registry.
+            scheduler: Mailbox scheduler for queued deliveries.
+            serializer_registry: Transport serializer registry.
+            worker_count: Maximum number of deliveries that run at the same time.
+                `None` sets no limit. An agent that waits for a different agent
+                still counts, so a limit that is too low can stop all progress.
+
+        Raises:
+            ValueError: If `worker_count` is not greater than zero.
+        """
+        if worker_count is not None and worker_count <= 0:
             raise ValueError("worker_count must be greater than zero.")
 
         self._worker_count = worker_count
-        # Worker pool executes tasks concurrently across distinct recipients.
-        self._worker_pool: set[asyncio.Task[None]] = set()
-        # Tracks current dispatch per worker so shutdown can cancel in-flight tasks.
-        self._inflight_by_worker: dict[asyncio.Task[None], DeliveryTask] = {}
+        self._slots: asyncio.Semaphore | None = None
+        self._dispatch_loop: asyncio.Task[None] | None = None
+        # Shutdown cancels the dispatch tasks and then waits for the settle tasks.
+        self._inflight: dict[asyncio.Task[DeliveryOutcome], DeliveryTask] = {}
+        self._settling: set[asyncio.Task[None]] = set()
+        self._is_stopping = False
 
         super().__init__(
             routing=routing,
@@ -667,25 +682,30 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         )
 
     async def _start_runtime(self) -> None:
-        """Start detached worker tasks that pull from scheduler."""
-        # Workers are detached; lifecycle is controlled by start/stop methods.
-        for _ in range(self._worker_count):
-            worker_task = asyncio.create_task(self._run_worker())
-            self._worker_pool.add(worker_task)
+        """Start the loop that takes deliveries from the scheduler."""
+        self._is_stopping = False
+        self._slots = (
+            None
+            if self._worker_count is None
+            else asyncio.Semaphore(self._worker_count)
+        )
+        self._dispatch_loop = asyncio.create_task(self._run_dispatch_loop())
 
     async def _stop_runtime(self) -> None:
         """Stop immediately and cancel both in-flight and queued deliveries."""
-        # Ask currently running handlers to cooperate via context cancellation token.
-        for inflight_task in self._inflight_by_worker.values():
-            inflight_task.cancellation_token.cancel()
+        self._is_stopping = True
 
-        if self._worker_pool:
-            # Forcefully stop worker loops; in-flight tasks become CANCELED outcomes.
-            for worker_task in self._worker_pool:
-                worker_task.cancel()
-            await asyncio.gather(*self._worker_pool, return_exceptions=True)
-            self._worker_pool.clear()
-            self._inflight_by_worker.clear()
+        # Stop the loop first so that no new delivery can start.
+        if self._dispatch_loop is not None:
+            self._dispatch_loop.cancel()
+            await asyncio.gather(self._dispatch_loop, return_exceptions=True)
+            self._dispatch_loop = None
+
+        # Request cooperative cancellation, then cancel each running handler.
+        for dispatch, task in self._inflight.items():
+            task.cancellation_token.cancel()
+            dispatch.cancel()
+        await asyncio.gather(*self._settling, return_exceptions=True)
 
         # Any task not yet dispatched is canceled eagerly during shutdown.
         queued_tasks = await self._scheduler.drain()
@@ -698,43 +718,55 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         await self._stop_runtime()
 
     async def _submit(self, task: DeliveryTask) -> None:
-        """Queue one task into scheduler for eventual worker dispatch."""
+        """Queue one task into scheduler for eventual dispatch."""
         await self._scheduler.enqueue(task)
 
-    async def _run_worker(self) -> None:
-        """Worker loop that repeatedly pops tasks and dispatches handlers."""
-        while self.is_running:
+    async def _run_dispatch_loop(self) -> None:
+        """Take deliveries from the scheduler and start each in its own task."""
+        while True:
+            # Get a free slot first so that waiting work stays in its mailbox.
+            if self._slots is not None:
+                await self._slots.acquire()
             task = await self._scheduler.pop_next()
-            worker_task = asyncio.current_task()
-            if worker_task is not None:
-                # Mark inflight before dispatch so stop() can target active work.
-                self._inflight_by_worker[worker_task] = task
-            try:
-                # A delivery owns its cancellation and task-local resources.
-                # Await its whole lifecycle before releasing the recipient slot.
-                delivery = asyncio.create_task(self._dispatcher.dispatch(task))
-                outcome = await delivery
-                if worker_task is not None and worker_task.cancelling():
-                    # A handler can settle and return after shutdown cancels it.
-                    # The worker must still exit instead of waiting for more work.
-                    raise asyncio.CancelledError
 
-                # RPC path: complete awaiting caller with terminal delivery outcome.
-                if task.response_future is not None and not task.response_future.done():
-                    task.response_future.set_result(outcome)
-            except asyncio.CancelledError:
-                stopping = worker_task is not None and worker_task.cancelling() > 0
-                self._cancel_task(
-                    task=task,
-                    message=_IN_FLIGHT_CANCELED if stopping else _DELIVERY_CANCELED,
-                )
-                if stopping:
-                    raise
-            finally:
-                if worker_task is not None:
-                    self._inflight_by_worker.pop(worker_task, None)
-                # Every popped task must decrement pending count exactly once.
-                await self._scheduler.mark_done(task.recipient)
+            # A handler can cancel its own task. A separate task records the
+            # result, so the recipient is always released.
+            dispatch = asyncio.create_task(self._dispatcher.dispatch(task))
+            settling = asyncio.create_task(self._settle(dispatch, task))
+            self._inflight[dispatch] = task
+            self._settling.add(settling)
+            settling.add_done_callback(self._settling.discard)
+
+    async def _settle(
+        self,
+        dispatch: asyncio.Task[DeliveryOutcome],
+        task: DeliveryTask,
+    ) -> None:
+        """Wait for one delivery, send its outcome, and release its recipient."""
+        try:
+            outcome = await dispatch
+
+            # A handler can suppress cancellation and return during shutdown.
+            if self._is_stopping:
+                raise asyncio.CancelledError
+
+            # RPC path: complete awaiting caller with terminal delivery outcome.
+            if task.response_future is not None and not task.response_future.done():
+                task.response_future.set_result(outcome)
+        except asyncio.CancelledError:
+            self._cancel_task(
+                task=task,
+                message=(
+                    _IN_FLIGHT_CANCELED if self._is_stopping else _DELIVERY_CANCELED
+                ),
+            )
+        finally:
+            del self._inflight[dispatch]
+            if self._slots is not None:
+                self._slots.release()
+
+            # Every popped task must decrement pending count exactly once.
+            await self._scheduler.mark_done(task.recipient)
 
     def _cancel_task(self, task: DeliveryTask, message: str) -> None:
         """Request cancellation and resolve pending response future if present."""

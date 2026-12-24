@@ -22,9 +22,8 @@ The example prints three labeled stages:
    and tool result.
 3. The native AgentLane agent uses that result to write the final answer.
 
-The shared runtime uses `worker_count=2`. One worker runs the native agent while
-it waits for its tool. The second worker handles the nested Claude delivery. A
-one-worker runtime cannot make progress in this topology.
+Both agents share one runtime. The native agent stays active while it waits for
+its tool, and the runtime runs the nested Claude delivery at the same time.
 
 ## Data and credentials
 
