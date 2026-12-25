@@ -6,14 +6,22 @@
     },
     {
       "name": "#general",
+      "creator": "peer-1",
+      "subscriptions": [
+        {
+          "agent": "peer-1",
+          "since": 2
+        }
+      ],
       "messages": [
         {
-          "id": "c15cfa97-487f-4c96-9ab2-7dacd5dc13c1",
+          "number": 3,
           "channel": "#general",
           "author": "peer-1",
           "kind": "artifact",
           "body": "Evidence: café\n/published/peer-1/result.txt",
-          "created_at": "2026-01-01T12:00:00Z"
+          "created_at": "2026-01-01T12:00:00Z",
+          "mentions": ["peer-2"]
         }
       ]
     }

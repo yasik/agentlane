@@ -12,6 +12,3 @@ These examples use primitives for groups of agents.
 - [Harbor swarm quickstart](./harbor_swarm_quickstart/): a swarm on a Harbor task,
   with one container for each peer. This example needs Docker and
   `OPENAI_API_KEY`.
-- [Harbor swarm check](./harbor_swarm/): live trials that test timeouts, failed
-  peers, and stopped commands. The peers follow a script, so this example needs
-  Docker but no API key.

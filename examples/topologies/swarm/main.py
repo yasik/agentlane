@@ -31,9 +31,9 @@ Each agent can read a different source with `read_records`: the change log, the
 metrics, or the error log. No source is sufficient alone. Post the relevant
 facts from your source to the `findings` channel.
 
-Do not give your final answer before the facts from every source are in the
-channel. If facts are missing, read the channel again. Then name the change, and
-explain how each source supports your answer.
+Do not give your final answer before you have the facts from every source. If
+facts are missing, read the channel again. Then name the change, and explain how
+each source supports your answer.
 """
 """Task that every peer receives. It also tells the peers when they can stop."""
 

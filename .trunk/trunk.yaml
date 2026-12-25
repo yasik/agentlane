@@ -65,7 +65,6 @@ lint:
     # checks these files.
     - linters: [mypy]
       paths:
-        - examples/topologies/harbor_swarm/**
         - examples/topologies/harbor_swarm_quickstart/**
 actions:
   enabled:

@@ -38,8 +38,8 @@ Your `bash` tool works in your own container. The other agents cannot see your
 files, and you cannot see their files. Work in this order:
 
 1. Read your files, and post the facts to the `findings` channel.
-2. Read the channel until it has facts from every other agent. If facts are
-   missing, run `sleep 5`, and read the channel again.
+2. Wait for the facts from every other agent, which arrive between your steps. If
+   facts are missing, check your files again, or read the channel.
 3. Compare the facts from all agents. Only then give your final answer.
 """
 """How the peers work together. The task itself comes from `instruction.md`."""
@@ -156,12 +156,11 @@ def create_model(model_name: str) -> ResponsesClient:
 def container_tools(environment: BaseEnvironment, *, service: str) -> Tools:
     """Give one peer a shell that works only in its own container."""
 
+    # The model reads the first paragraph of the docstring, so keep the limits there.
     @as_tool
     async def bash(command: str) -> str:
-        """Run a bash command in your container.
-
-        The command stops after 60 seconds. If the output is longer than 20,000
-        characters, you get only the end of it.
+        """Run a bash command in your container. The command stops after 60 seconds.
+        If the output is longer than 20,000 characters, you get only the end of it.
         """
         # `timeout` runs in the container, so it also stops the command there.
         result = await environment.service_exec(

@@ -1,0 +1,166 @@
+"""Connect one agent to the board of its task."""
+
+from collections.abc import Sequence
+
+from agentlane.harness.shims import (
+    BoundShim,
+    DelegatingBoundShim,
+    PreparedTurn,
+    Shim,
+    ShimBindingContext,
+    ToolSourceBinding,
+)
+from agentlane.harness.tools import HarnessToolsShim
+from agentlane.models import MessageDict, internal_message
+
+from ._client import Client
+from ._errors import Error
+from ._prompt import render_update
+from ._tools import communication_tools
+from ._types import DEFAULT_MAX_UPDATE_CHARS, Position
+
+
+class CommunicationShim(Shim):
+    """Give one agent the communication tools and its updates.
+
+    Before each model call, the shim asks the server what is new for the agent.
+    If there is something, it adds one message to the end of the conversation.
+    An update never starts a run, interrupts a tool, or delays a final answer:
+
+    ```python
+    AgentDescriptor(
+        name="peer-1",
+        model=model,
+        shims=(
+            CommunicationShim(
+                client, agent="peer-1", known_agents=["peer-1", "peer-2"]
+            ),
+        ),
+    )
+    ```
+
+    The run state keeps the position of the last update, so a resumed run gets
+    each message only once. Continue a saved run with the same board. If the
+    server does not respond, the agent continues without an update after the
+    `timeout` of the client, and gets the missed messages later.
+
+    Put this shim before a `CompactionShim`, so that compaction counts the
+    update. Helpers that the agent starts do not get this shim, because they
+    are not agents on the board.
+
+    Args:
+        client: Open client for the channel server. The caller owns it and keeps
+            it open during the run.
+        agent: Name of the agent. It is the author of its messages.
+        known_agents: Names of all agents on the board. The agent then gets an
+            error when it mentions any other name.
+        max_update_chars: Characters of message and channel records at which an
+            update is truncated. A truncated update names what it does not show.
+            The default is a safety limit that normal updates do not reach.
+    """
+
+    def __init__(
+        self,
+        client: Client,
+        *,
+        agent: str,
+        known_agents: Sequence[str] | None = None,
+        max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
+    ) -> None:
+        if max_update_chars < 1:
+            raise ValueError("max_update_chars must be at least 1")
+
+        self._client = client
+        self._agent = agent
+        self._max_update_chars = max_update_chars
+        self._tools = HarnessToolsShim(
+            communication_tools(client, author=agent, known_agents=known_agents),
+            name="communication",
+        )
+
+    @property
+    def name(self) -> str:
+        return self._tools.name
+
+    async def bind(self, context: ShimBindingContext) -> BoundShim:
+        return _BoundCommunicationShim(
+            await self._tools.bind(context),
+            client=self._client,
+            agent=self._agent,
+            max_update_chars=self._max_update_chars,
+            position_key=f"{self.name}:{self._agent}:position",
+        )
+
+
+class _BoundCommunicationShim(DelegatingBoundShim):
+    """Add updates to one conversation; the inner shim supplies the tools."""
+
+    def __init__(
+        self,
+        inner: BoundShim,
+        *,
+        client: Client,
+        agent: str,
+        max_update_chars: int,
+        position_key: str,
+    ) -> None:
+        super().__init__(inner)
+        self._client = client
+        self._agent = agent
+        self._max_update_chars = max_update_chars
+        self._position_key = position_key
+        self._pending_position: Position | None = None
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        """Add what is new to the end of the conversation."""
+        await super().prepare_request(turn)
+        self._pending_position = None
+
+        # The run state holds only JSON values.
+        stored = turn.run_state.shim_state.get(self._position_key, {})
+        position = Position.model_validate(stored)
+
+        # A board problem must not end the work of the agent. The position does
+        # not move, so the next request asks for the same messages again.
+        try:
+            update = await self._client.read_update(
+                self._agent,
+                after=position,
+                max_chars=self._max_update_chars,
+            )
+        except Error:
+            return
+
+        self._pending_position = update.position
+        if update.is_empty:
+            return
+
+        # Mark the message as host context, so that compaction does not take it
+        # for the request of the user.
+        text = render_update(update, agent=self._agent)
+        turn.append_history_item(
+            internal_message({"role": "user", "content": text}, origin="communication")
+        )
+
+    async def on_request_prepared(
+        self,
+        turn: PreparedTurn,
+        messages: list[MessageDict],
+        error: BaseException | None,
+    ) -> None:
+        """Move the position only if the request keeps the update."""
+        await super().on_request_prepared(turn, messages, error)
+
+        # After a rejected request, the harness restores the history but not
+        # the state of the shims.
+        position, self._pending_position = self._pending_position, None
+        if error is None and position is not None:
+            turn.run_state.shim_state[self._position_key] = position.model_dump()
+
+    def inherit_tools(
+        self, names: frozenset[str]
+    ) -> tuple[ToolSourceBinding, ...] | None:
+        """Keep helpers off the board; they would receive its full history."""
+        del names
+
+        return ()

@@ -22,11 +22,15 @@ from agentlane.harness import (
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import ExcludeToolsShim
-from agentlane.harness.tools import HarnessToolsShim
 from agentlane.models import Tools
 
 from ._prompt import render_peer_instructions
-from .communication import Channel, Client, communication_tools
+from .communication import (
+    DEFAULT_MAX_UPDATE_CHARS,
+    Channel,
+    Client,
+    CommunicationShim,
+)
 
 _NO_LIMIT = sys.maxsize
 """Value for harness limits that must not end the work of a peer."""
@@ -94,6 +98,7 @@ async def run_swarm(
     timeout: float = 900,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
     max_attempts: int = 1,
+    max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
 ) -> SwarmResult:
     """Run equal peers on one goal at the same time and return their answers.
 
@@ -127,6 +132,10 @@ async def run_swarm(
         )
     ```
 
+    Between its steps, a peer gets the messages that mention it, the messages in
+    its channels, and the names of new channels. Peers can open a channel for
+    one issue and mention the peers that they need.
+
     A peer that finishes early does not stop the others. A peer that fails, the
     timeout, or a `ModelCallLimit` stops all peers that still work. These
     endings return a result with the finished answers and the partial work.
@@ -137,8 +146,9 @@ async def run_swarm(
     model calls, put a new `ModelCallLimit` in `hooks` for each run.
 
     The swarm has no completion protocol: describe rules such as proposals or
-    votes in the instructions, or supply tools for them. Messages stay on the
-    channel server, so use a new server for a run that must not see them.
+    votes in the instructions, or supply tools for them. Messages stay in the
+    database of the channel server, so use a new database for a run that must
+    not see them.
 
     All peers run in this process. Their tools can work in other places, such as
     one container for each peer.
@@ -147,13 +157,14 @@ async def run_swarm(
         goal: Task that every peer receives.
         peers: Description of each peer, at least 2. The name must be unique.
             It is the author of the peer's channel messages and its key in the
-            result. For other rules, see `create_peer`.
+            result. The other peers read the name and the `description`. For
+            other rules, see `create_peer`.
         communication: Open client for the channel server. The caller owns the
             client and the server, and keeps both open during the run.
         channels: Channels that all peers share, at least 1. The setup creates
-            them, and the instructions of each peer list their names and
-            descriptions. A channel that already exists keeps its messages.
-            Peers can create more channels during the run.
+            them and subscribes all peers, and the instructions of each peer
+            list their names and descriptions. A channel that already exists
+            keeps its messages. Peers can create more channels during the run.
         timeout: Maximum time in seconds that the peers work.
         hooks: Runner hooks that all peers share, so one `ModelCallLimit` counts
             the calls of the full swarm. Put it before other hooks. Each
@@ -162,6 +173,9 @@ async def run_swarm(
         max_attempts: Attempts that the harness makes for each model call. It has
             no effect on a model client that handles its own retries, such as
             `ResponsesClient`.
+        max_update_chars: Characters of messages at which one update of a peer
+            is truncated. The default is a safety limit that normal updates do
+            not reach.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
@@ -169,7 +183,7 @@ async def run_swarm(
     Raises:
         ValueError: If there are fewer than 2 peers or no channels, if two peers
             have the same name, if a name is not a valid message author, or if
-            `timeout` is not positive.
+            `timeout` or `max_update_chars` is not positive.
         agentlane.topologies.communication.Error: If the setup cannot create a
             channel.
     """
@@ -177,27 +191,26 @@ async def run_swarm(
         raise ValueError("timeout must be positive")
     if len(peers) < 2:
         raise ValueError("a swarm needs at least 2 peers")
-    if len({peer.name for peer in peers}) != len(peers):
-        raise ValueError("peer names must be unique")
 
     captures = {peer.name: _PeerCapture() for peer in peers}
     agents = {
         peer.name: create_peer(
             peer,
-            population=len(peers),
+            peers=peers,
             communication=communication,
             channels=channels,
             hooks=coerce_runner_hooks(captures[peer.name], hooks),
             max_attempts=max_attempts,
+            max_update_chars=max_update_chars,
         )
         for peer in peers
     }
 
     # Finish the setup before the first model call, so that every peer finds the
-    # channels that its instructions name.
+    # channels that its instructions name and misses no message in them.
     for channel in channels:
         await communication.create_channel(
-            channel.name, description=channel.description
+            channel.name, description=channel.description, subscribers=list(agents)
         )
 
     # Wait until all peers finish, one peer fails, or the time is over.
@@ -245,11 +258,12 @@ async def run_swarm(
 def create_peer(
     peer: AgentDescriptor,
     *,
-    population: int,
+    peers: Sequence[AgentDescriptor],
     communication: Client,
     channels: Sequence[Channel],
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
     max_attempts: int = 1,
+    max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
 ) -> DefaultAgent:
     """Create one swarm peer that runs apart from the other peers.
 
@@ -260,25 +274,33 @@ def create_peer(
 
     This function creates only the agent. It does not create channels or contact
     the server, because no single peer can do the setup for the others. The
-    application does the setup one time, before it starts the first peer:
+    application does the setup one time, before it starts the first peer. The
+    subscribers get the messages of the channel without a request:
 
     ```python
+    peers = [AgentDescriptor(name=f"peer-{number}") for number in range(1, 4)]
+    channels = [
+        Channel(name="findings", description="Verified results with evidence.")
+    ]
     async with Client(server_url) as client:
-        await client.create_channel(
-            "findings", description="Verified results with evidence."
-        )
+        for channel in channels:
+            await client.create_channel(
+                channel.name,
+                description=channel.description,
+                subscribers=[peer.name for peer in peers],
+            )
     ```
 
-    Then each process creates and runs its own peer. It can read the channels
-    from the server:
+    Then each process creates and runs its own peer, with the same lists of
+    peers and channels:
 
     ```python
     async with Client(server_url) as client:
         agent = create_peer(
             AgentDescriptor(name="peer-1", model=model, tools=tools),
-            population=3,
+            peers=peers,
             communication=client,
-            channels=await client.search_channels(),
+            channels=channels,
             hooks=ModelCallLimit(100),
         )
         result = await agent.run(goal)
@@ -292,39 +314,51 @@ def create_peer(
     Args:
         peer: Description of the peer. Its name must be unique in the swarm and
             is the author of its channel messages. The function adds the channel
-            tools and a short guide about equal peers and channels, and it
-            removes the generic `agent` tool.
-        population: Number of peers in the swarm, at least 2. The peer reads
-            this number in its instructions.
+            tools, the updates, and a short guide about equal peers and
+            channels, so do not add a `CommunicationShim`. It removes the
+            generic `agent` tool.
+        peers: All peers of the swarm, at least 2, which includes this one. The
+            function uses only the name and the `description`. The peer reads
+            them in its instructions, and it can mention only these names.
         communication: Open client for the channel server. The caller owns the
             client and keeps it open during the run.
-        channels: Existing channels that all peers share, at least 1. The
-            instructions of the peer list their names and descriptions.
+        channels: Existing channels that all peers share and subscribe to, at
+            least 1. The instructions of the peer list their names and
+            descriptions.
         hooks: Runner hooks for this peer. A `ModelCallLimit` counts only the
             calls in this process, so it does not include peers in other
             processes.
         max_attempts: Attempts that the harness makes for each model call. It has
             no effect on a model client that handles its own retries, such as
             `ResponsesClient`.
+        max_update_chars: Characters of messages at which one update of the peer
+            is truncated. The default is a safety limit that normal updates do
+            not reach.
 
     Returns:
         A `DefaultAgent` that is ready to run.
 
     Raises:
-        ValueError: If `population` is less than 2, if there are no channels,
-            or if the name is not a valid message author.
+        ValueError: If there are fewer than 2 peers or no channels, if two peers
+            have the same name, if `peers` does not include this peer, if the
+            peer has its own `CommunicationShim`, if the name is not a valid
+            message author, or if `max_update_chars` is not positive.
     """
-    if population < 2:
+    names = [other.name for other in peers]
+    if len(names) < 2:
         raise ValueError("a swarm needs at least 2 peers")
+    if len(set(names)) != len(names):
+        raise ValueError("peer names must be unique")
+    if peer.name not in names:
+        raise ValueError("peers must include the peer itself")
     if not channels:
         raise ValueError("a swarm needs at least 1 channel")
 
-    instructions = render_peer_instructions(
-        peer.name,
-        population=population,
-        channels=channels,
-        instructions=peer.instructions,
-    )
+    # Two of these shims save their position under one key and lose messages.
+    if any(isinstance(shim, CommunicationShim) for shim in peer.shims or ()):
+        raise ValueError("a peer must not have its own CommunicationShim")
+
+    instructions = render_peer_instructions(peer, peers=peers, channels=channels)
 
     # After the default of 10 round trips, the harness removes all tools from
     # the model request, which would end a long run early.
@@ -334,9 +368,12 @@ def create_peer(
     )
 
     shims = (
-        HarnessToolsShim(
-            communication_tools(communication, author=peer.name),
-            name="swarm-communication",
+        # Add updates first, so that a compaction shim of the caller counts them.
+        CommunicationShim(
+            communication,
+            agent=peer.name,
+            known_agents=names,
+            max_update_chars=max_update_chars,
         ),
         *(peer.shims or ()),
         # Shims can add the helper tool, so remove it on each turn.

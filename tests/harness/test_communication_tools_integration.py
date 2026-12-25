@@ -13,7 +13,8 @@ from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.tools import HarnessToolsShim
 from agentlane.models import Tool
 from agentlane.runtime import SingleThreadedRuntimeEngine
-from agentlane.topologies.communication import Client, communication_tools
+from agentlane.topologies.communication import Client
+from agentlane.topologies.communication._tools import communication_tools
 
 from .tools_test_utils import SequenceModel, make_assistant_response, make_tool_call
 
@@ -29,7 +30,7 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
             200,
             json={
                 **payload,
-                "id": "00000000-0000-4000-8000-000000000001",
+                "number": 1,
                 "created_at": "2026-01-01T00:00:00Z",
             },
         )
@@ -44,7 +45,7 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
             with pytest.raises(ValidationError):
                 post.args_type()(channel="#general", body="Evidence", author="peer-2")
             assert not post.retry_on_timeout
-            assert not cast(Tool[BaseModel, str], definitions[0].tool).retry_on_timeout
+            assert not cast(Tool[BaseModel, str], definitions[1].tool).retry_on_timeout
             model = SequenceModel(
                 [
                     make_assistant_response(
@@ -80,10 +81,10 @@ def test_tools_bind_author_and_execute_through_default_agent() -> None:
                 item.tool.name for item in definitions
             }
             system = str(model.calls[0][0]["content"])
-            assert "Read channels explicitly" in system
+            assert "each post creates a new message" in system
             response = next(
                 message for message in model.calls[1] if message["role"] == "tool"
             )
-            assert json.loads(str(response["content"]))["author"] == "peer-1"
+            assert response["content"] == "Posted message 1."
 
     asyncio.run(scenario())

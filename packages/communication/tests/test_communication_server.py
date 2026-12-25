@@ -3,7 +3,6 @@
 import asyncio
 import json
 from pathlib import Path
-from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -57,26 +56,22 @@ class _LosePostResponse(httpx.AsyncBaseTransport):
 
 
 @pytest.mark.asyncio
-async def test_channels_create_once_and_search_literal_names(tmp_path: Path) -> None:
+async def test_channels_create_once_and_list_by_literal_text(tmp_path: Path) -> None:
     async with Server(tmp_path / "channels.sqlite") as server:
         async with Client(server.url) as client:
             names = ("#a_100%", "#aX100Z", "#Mixed", "#mixed")
             for name in names:
                 created = await client.create_channel(name)
                 assert await client.create_channel(name) == created
+            await client.create_channel("#units", description="Is source A in mg?")
 
-            assert [item.name for item in await client.search_channels()] == sorted(
-                names
-            )
-            assert [item.name for item in await client.search_channels("_100%")] == [
-                "#a_100%"
-            ]
-            assert [item.name for item in await client.search_channels("Mixed")] == [
-                "#Mixed"
-            ]
-            assert [item.name for item in await client.search_channels("#Mixed")] == [
-                "#Mixed"
-            ]
+            async def listed(query: str = "") -> list[str]:
+                return [channel.name for channel in await client.list_channels(query)]
+
+            assert await listed() == sorted([*names, "#units"])
+            assert await listed("_100%") == ["#a_100%"]
+            assert await listed("Mixed") == ["#Mixed", "#mixed"]
+            assert await listed("SOURCE A") == ["#units"]
             assert await client.read_messages("#mixed") == []
             assert (await client.health()).status == "ok"
 
@@ -90,7 +85,8 @@ async def test_first_description_of_a_channel_stays(tmp_path: Path) -> None:
 
             # The acknowledgement shows the stored channel, not the request.
             assert await client.create_channel("#results", description="x") == created
-            assert await client.search_channels() == [created]
+            [listed] = await client.list_channels()
+            assert listed.description == "Evidence."
 
             # Prompts show a description on one line.
             for invalid in ("two\nlines", "é" * 257):
@@ -99,13 +95,13 @@ async def test_first_description_of_a_channel_stays(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_posts_select_latest_before_ordering(tmp_path: Path) -> None:
+async def test_concurrent_posts_get_consecutive_numbers(tmp_path: Path) -> None:
     async with Server(tmp_path / "messages.sqlite") as server:
         async with Client(server.url) as client:
             await client.create_channel("#general")
             await client.create_channel("#other")
 
-            # Response order can differ from timestamp order.
+            # Responses can arrive in a different order than the numbers.
             posted = await asyncio.gather(
                 *(
                     client.post_message(
@@ -116,38 +112,25 @@ async def test_concurrent_posts_select_latest_before_ordering(tmp_path: Path) ->
                     for index in range(32)
                 )
             )
-            assert len({message.id for message in posted}) == 32
-            assert all(isinstance(message.id, UUID) for message in posted)
-            general = sorted(
+            assert sorted(message.number for message in posted) == list(range(1, 33))
+            expected = sorted(
                 (message for message in posted if message.channel == "#general"),
-                key=lambda message: message.created_at,
+                key=lambda message: message.number,
             )
-            expected = general[-5:]
 
+            # Read the latest messages, or continue after a known message.
+            assert await client.read_messages("#general", limit=5) == expected[-5:]
             assert (
-                await client.read_messages("#general", limit=5, order="asc") == expected
+                await client.read_messages(
+                    "#general", after=expected[2].number, limit=5
+                )
+                == expected[3:8]
             )
-            assert await client.read_messages(
-                "#general", limit=5, order="desc"
-            ) == list(reversed(expected))
+            assert (
+                await client.read_messages("#general", after=expected[-1].number) == []
+            )
             snapshot = await client.snapshot()
             assert sum(len(channel.messages) for channel in snapshot.channels) == 32
-
-
-@pytest.mark.asyncio
-async def test_each_post_gets_a_server_uuid(tmp_path: Path) -> None:
-    async with Server(tmp_path / "uuid.sqlite") as server:
-        async with Client(server.url) as client:
-            await client.create_channel("#general")
-            original = await client.post_message(
-                "#general", author="peer-1", body="Repeated content"
-            )
-            repeated = await client.post_message(
-                "#general", author="peer-1", body="Repeated content"
-            )
-            assert original.id.version == repeated.id.version == 4
-            assert original.id != repeated.id
-            assert await client.read_messages("#general") == [original, repeated]
 
 
 @pytest.mark.asyncio
@@ -178,7 +161,7 @@ async def test_fixture_restore_preserves_all_records(
             next_message = await client.post_message(
                 "#general", author="peer-2", kind=MessageKind.STATUS, body="Next"
             )
-            assert next_message.id != snapshot.channels[1].messages[0].id
+            assert next_message.number == snapshot.channels[1].messages[0].number + 1
             expected = await client.snapshot()
 
     async with Server(database) as reopened:
@@ -187,45 +170,34 @@ async def test_fixture_restore_preserves_all_records(
 
 
 @pytest.mark.asyncio
-async def test_restore_orders_timestamps_independent_of_input_order_and_offset(
+async def test_restore_orders_messages_by_number(
     tmp_path: Path, snapshot_file: Path
 ) -> None:
     payload = json.loads(snapshot_file.read_text())
     original = payload["channels"][1]["messages"][0]
-    values = (
-        ("Middle", "2026-01-01T12:00:00.000001Z"),
-        ("Latest", "2026-01-01T12:00:01Z"),
-        ("Earliest", "2026-01-01T13:00:00+01:00"),
-    )
     payload["channels"][1]["messages"] = [
-        {**original, "id": str(uuid4()), "body": body, "created_at": timestamp}
-        for body, timestamp in values
+        {**original, "number": number, "body": f"Message {number}"}
+        for number in (5, 9, 4)
     ]
     restored_file = tmp_path / "unordered.json"
     restored_file.write_text(json.dumps(payload))
 
     async with Server(tmp_path / "ordered.sqlite", restore=restored_file) as server:
         async with Client(server.url) as client:
-            ascending = await client.read_messages("#general", limit=2)
-            descending = await client.read_messages("#general", limit=2, order="desc")
-            assert [message.body for message in ascending] == ["Middle", "Latest"]
-            assert descending == list(reversed(ascending))
-            snapshot = await client.snapshot()
-            assert [message.body for message in snapshot.channels[1].messages] == [
-                "Earliest",
-                "Middle",
-                "Latest",
-            ]
+            latest = await client.read_messages("#general", limit=2)
+            assert [message.number for message in latest] == [5, 9]
+            [_, general] = (await client.snapshot()).channels
+            assert [message.number for message in general.messages] == [4, 5, 9]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid_record", ["duplicate_id", "wrong_channel"])
+@pytest.mark.parametrize("invalid_record", ["duplicate_number", "wrong_channel"])
 async def test_invalid_snapshot_records_roll_back_import(
     tmp_path: Path, snapshot_file: Path, invalid_record: str
 ) -> None:
     payload = json.loads(snapshot_file.read_text())
     messages = payload["channels"][1]["messages"]
-    if invalid_record == "duplicate_id":
+    if invalid_record == "duplicate_number":
         messages.append(dict(messages[0]))
     else:
         messages[0]["channel"] = "#empty"
@@ -347,7 +319,7 @@ async def test_http_rejects_invalid_input_without_committing(tmp_path: Path) -> 
             invalid_queries: tuple[dict[str, str], ...] = (
                 {"channel": channel, "limit": "0"},
                 {"channel": channel, "limit": "1001"},
-                {"channel": channel, "order": "sideways"},
+                {"channel": channel, "after": "-1"},
             )
             for query in invalid_queries:
                 assert (await raw.get("/messages", params=query)).status_code == 400
@@ -369,7 +341,7 @@ async def test_missing_channels_do_not_implicitly_create_state(tmp_path: Path) -
                     "#missing", author="peer-1", body="Do not create"
                 )
             assert missing_post.value.code == ErrorCode.NOT_FOUND
-            assert await client.search_channels() == []
+            assert await client.list_channels() == []
 
 
 @pytest.mark.asyncio

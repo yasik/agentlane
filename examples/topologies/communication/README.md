@@ -21,7 +21,7 @@ uv run python examples/topologies/communication/main.py \
   --url=http://127.0.0.1:8090
 ```
 
-The client prints the committed message UUID and timestamp, then the latest
+The client prints the committed message number and timestamp, then the latest
 messages from `#example`. Each run adds one message. Use `--channel=` to
 select another channel or `--snapshot=./client-snapshot.json` to export the
 full history while the server is running.
