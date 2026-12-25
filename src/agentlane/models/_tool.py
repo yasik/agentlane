@@ -172,7 +172,7 @@ class ToolSpec[ArgsT: BaseModel]:
             func: Sync or async Python callable to expose as a tool.
             name: Optional tool name override. Defaults to the function name.
             description: Optional tool description override. Defaults to the
-                function docstring when present.
+                first paragraph of the function docstring when present.
             formatter: Optional formatter for converting return values to text.
             parameters_schema: Optional explicit parameters schema override.
             strict: Provider schema enforcement; None preserves adapter defaults.

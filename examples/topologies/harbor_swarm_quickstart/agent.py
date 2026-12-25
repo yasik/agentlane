@@ -156,12 +156,11 @@ def create_model(model_name: str) -> ResponsesClient:
 def container_tools(environment: BaseEnvironment, *, service: str) -> Tools:
     """Give one peer a shell that works only in its own container."""
 
+    # The model reads the first paragraph of the docstring, so keep the limits there.
     @as_tool
     async def bash(command: str) -> str:
-        """Run a bash command in your container.
-
-        The command stops after 60 seconds. If the output is longer than 20,000
-        characters, you get only the end of it.
+        """Run a bash command in your container. The command stops after 60 seconds.
+        If the output is longer than 20,000 characters, you get only the end of it.
         """
         # `timeout` runs in the container, so it also stops the command there.
         result = await environment.service_exec(
