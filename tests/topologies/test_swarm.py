@@ -211,6 +211,7 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     assert "The other agents are:\n- peer-1: Reads the logs.\n\n" in system
     assert "channels:\n- findings: Verified results.\n- general\n\n" in system
     assert "you get a <board_update> when there is something new" in system
+    assert "The other agents see only what you post" in system
     assert "Publish in out/peer-2." in system
     assert {"echo", "comms_post_message"} <= model.tool_names["peer-2"]
     assert DEFAULT_AGENT_TOOL_NAME not in model.tool_names["peer-2"]

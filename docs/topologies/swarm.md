@@ -104,6 +104,9 @@ The swarm tells each peer how this works, and gives it the names of the other
 peers. If the peers have different roles, set the `description` of each
 `AgentDescriptor`. The other peers read it to decide whom to mention.
 
+Tell the peers in the goal which facts to post, and in which channel. Without this,
+peers can search the board for facts that no other peer posted.
+
 The swarm does not control what peers discuss, how many channels they open, or
 how a discussion ends. To change this behavior, use the goal or the
 `instructions` of the peers.
