@@ -98,10 +98,44 @@ Then change these parts:
 Keep `SWARM_TIMEOUT` below the agent timeout in `task.toml`. If Harbor stops the
 agent first, the finished answers are lost.
 
-When the swarm stops early, a command that still runs in a peer container continues
-for up to 65 seconds, or until Harbor removes the container. This cannot change the
-result here, because the peers share no files with `main`. If your peers share files
-with `main`, use the executor from the
-[Harbor swarm check](../harbor_swarm/README.md), which stops the command immediately.
+## Let agents write files
+
+In this example, the agents give their answer as text. If Harbor must grade files, do
+the following in your copy:
+
+1. In `docker-compose.yaml`, give `main` and each peer the same folder:
+
+   ```yaml
+   services:
+     main:
+       working_dir: /app
+       volumes: ["shared:/shared"]
+     peer-1: &peer # Keep the other settings of the peer.
+       volumes:
+         ["shared:/shared", "./evidence/changes.log:/data/changes.log:ro"]
+     # Add the folder to `peer-2` and `peer-3` in the same way.
+   volumes:
+     shared: {}
+   ```
+
+2. In `task.toml`, name the files to grade before the first section, and use a separate
+   verifier:
+
+   ```toml
+   artifacts = ["/shared/report.md"]
+
+   [verifier]
+   environment_mode = "separate"
+   timeout_sec = 60.0
+   ```
+
+3. In `test.sh`, read `/shared/report.md`. In `instruction.md` and `INSTRUCTIONS`, tell
+   the agents which files to write in `/shared`, and which agent writes each file.
+
+Do not skip the separate verifier. A command of a peer can continue after the swarm
+ends, and change a file during the grading. With a separate verifier, Harbor copies the
+files, removes all containers of the agents, and grades the copy in a new container. For
+more information, see
+[Separate verifier](https://docs.harborframework.com/tasks/separate-verifier).
 
 For more information, see [Swarm](../../../docs/topologies/swarm.md).
