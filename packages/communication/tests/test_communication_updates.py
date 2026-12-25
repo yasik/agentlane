@@ -74,13 +74,14 @@ async def test_subscription_delivers_only_later_messages(client: Client) -> None
     update = await client.read_update("peer-2")
     assert _bodies(update) == ["During"]
     assert update.channels == ()
-    [units] = await client.list_channels()
-    assert units.subscribers == ("peer-2",)
+    [units] = await client.list_channels(agent="peer-2")
+    assert units.subscribed
+    assert units.subscriber_count == 1
     assert units.message_count == 2
     assert units.last_message_at == update.messages[0].created_at
 
     # After the end of the subscription, only a mention arrives.
-    await client.unsubscribe("units", agent="peer-2")
+    assert not (await client.unsubscribe("units", agent="peer-2")).subscribed
     await client.post_message("units", author="peer-1", body="After")
     await client.post_message(
         "units", author="peer-1", body="Mention", mentions=["peer-2"]
@@ -107,10 +108,10 @@ async def test_truncated_update_names_everything_that_it_omits(client: Client) -
     )
     await client.create_channel("new", creator="peer-1")
 
-    # The limit has room for the mention and the first two messages. The third
-    # message ends the update.
+    # The limit is one character too small for the third message. It ends the
+    # update, although the shorter record of the new channel would still fit.
     fitting = [mention, posted[0], posted[1]]
-    limit = sum(len(message.model_dump_json()) for message in fitting)
+    limit = sum(len(item.model_dump_json()) for item in (*fitting, posted[2])) - 1
     update = await client.read_update("peer-2", max_chars=limit)
     assert list(update.messages) == fitting
     assert update.channels == ()
@@ -130,6 +131,22 @@ async def test_truncated_update_names_everything_that_it_omits(client: Client) -
     assert await client.read_messages(
         "a", after=omitted.first - 1, limit=omitted.count
     ) == [posted[2], posted[4]]
+
+
+@pytest.mark.asyncio
+async def test_update_finds_each_message_once(client: Client) -> None:
+    """A message can concern an agent in more than one way."""
+    await client.create_channel("findings", subscribers=["peer-1", "peer-2"])
+    both = await client.post_message(
+        "findings", author="peer-1", body="Both", mentions=["peer-2", "peer-2"]
+    )
+    await client.post_message(
+        "findings", author="peer-2", body="Own", mentions=["peer-2"]
+    )
+
+    update = await client.read_update("peer-2")
+    assert update.messages == (both,)
+    assert both.mentions == ("peer-2", "peer-2")
 
 
 @pytest.mark.asyncio
@@ -175,8 +192,17 @@ async def test_restored_server_keeps_subscriptions_and_search(tmp_path: Path) ->
             await client.post_message("units", author="peer-1", body="Micrograms")
             expected = await client.read_update("peer-2")
 
+            # This name sorts before `units`, but the channel is newer.
+            await client.create_channel("dose", creator="peer-1")
+
     async with Server(tmp_path / "b.sqlite", restore=exported) as restored:
         async with Client(restored.url) as client:
-            assert await client.read_update("peer-2") == expected
+            assert (await client.read_update("peer-2")).messages == expected.messages
             assert _bodies(expected) == ["Micrograms"]
             assert await client.search_messages("micrograms") == list(expected.messages)
+
+            # An agent continues at the position that it had on the first server.
+            await client.post_message("units", author="peer-1", body="Later")
+            following = await client.read_update("peer-2", after=expected.position)
+            assert _bodies(following) == ["Later"]
+            assert [channel.name for channel in following.channels] == ["dose"]

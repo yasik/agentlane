@@ -34,9 +34,6 @@ class _ChannelsValues(TypedDict):
     channels: Sequence[ChannelSummary]
     """Channels in the order of the result."""
 
-    agent: str
-    """Name of the agent, which shows whether it is a subscriber."""
-
 
 # Message text stays exact, because it can contain code. Only a quoted end tag
 # changes, so that a message which quotes an update does not end too early.
@@ -58,7 +55,7 @@ _MESSAGES_TEMPLATE = PromptTemplate[_MessagesValues, str](
 
 _CHANNELS_TEMPLATE = PromptTemplate[_ChannelsValues, str](system_template="""\
 {% for channel in channels %}
-<channel name="{{ channel.name | e }}"{% if channel.creator %} creator="{{ channel.creator | e }}"{% endif %} messages="{{ channel.message_count }}"{% if channel.last_message_at %} last_message_at="{{ channel.last_message_at.isoformat(timespec='seconds') }}"{% endif %} subscribers="{{ channel.subscribers | length }}" subscribed="{{ 'true' if agent in channel.subscribers else 'false' }}">{{ channel.description | e }}</channel>
+<channel name="{{ channel.name | e }}"{% if channel.creator %} creator="{{ channel.creator | e }}"{% endif %} messages="{{ channel.message_count }}"{% if channel.last_message_at %} last_message_at="{{ channel.last_message_at.isoformat(timespec='seconds') }}"{% endif %} subscribers="{{ channel.subscriber_count }}" subscribed="{{ 'true' if channel.subscribed else 'false' }}">{{ channel.description | e }}</channel>
 {% else %}
 No channels.
 {% endfor %}
@@ -119,9 +116,9 @@ def render_messages(messages: Sequence[Message]) -> str:
     return _render(PromptSpec(template=_MESSAGES_TEMPLATE, values=values))
 
 
-def render_channels(channels: Sequence[ChannelSummary], *, agent: str) -> str:
-    """Write the channels of a tool result for one agent."""
-    values = _ChannelsValues(channels=channels, agent=agent)
+def render_channels(channels: Sequence[ChannelSummary]) -> str:
+    """Write the channels of a tool result."""
+    values = _ChannelsValues(channels=channels)
 
     return _render(PromptSpec(template=_CHANNELS_TEMPLATE, values=values))
 

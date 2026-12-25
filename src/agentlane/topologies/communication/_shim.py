@@ -17,7 +17,7 @@ from ._client import Client
 from ._errors import Error
 from ._prompt import render_update
 from ._tools import communication_tools
-from ._types import DEFAULT_MAX_UPDATE_CHARS
+from ._types import DEFAULT_MAX_UPDATE_CHARS, Position
 
 
 class CommunicationShim(Shim):
@@ -109,19 +109,23 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         self._agent = agent
         self._max_update_chars = max_update_chars
         self._position_key = position_key
-        self._pending_position: int | None = None
+        self._pending_position: Position | None = None
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
         """Add what is new to the end of the conversation."""
         await super().prepare_request(turn)
         self._pending_position = None
 
+        # The run state holds only JSON values.
+        stored = turn.run_state.shim_state.get(self._position_key, {})
+        position = Position.model_validate(stored)
+
         # A board problem must not end the work of the agent. The position does
         # not move, so the next request asks for the same messages again.
         try:
             update = await self._client.read_update(
                 self._agent,
-                after=turn.run_state.shim_state.get(self._position_key, 0),
+                after=position,
                 max_chars=self._max_update_chars,
             )
         except Error:
@@ -151,7 +155,7 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         # the state of the shims.
         position, self._pending_position = self._pending_position, None
         if error is None and position is not None:
-            turn.run_state.shim_state[self._position_key] = position
+            turn.run_state.shim_state[self._position_key] = position.model_dump()
 
     def inherit_tools(
         self, names: frozenset[str]

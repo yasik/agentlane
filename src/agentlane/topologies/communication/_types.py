@@ -134,9 +134,6 @@ class CreateChannelRequest(Channel):
 class StoredChannel(Channel):
     """A channel with the values that the server recorded at its creation."""
 
-    number: int = Field(ge=1)
-    """Position in the sequence that channels and messages share."""
-
     creator: Name | None = None
     """Agent that created the channel, or `None` for the application."""
 
@@ -146,7 +143,11 @@ class ChannelSummary(StoredChannel):
 
     message_count: int
     last_message_at: AwareDatetime | None
-    subscribers: tuple[Name, ...]
+    subscriber_count: int
+
+    subscribed: bool
+    """Whether the agent of the request follows the channel. For a channel creation,
+    this agent is the `creator`."""
 
 
 class SubscriptionRequest(_Record):
@@ -161,6 +162,9 @@ class ListChannelsRequest(_Record):
     """Literal search in channel names and descriptions, without case."""
 
     query: Annotated[str, AfterValidator(_query)] = ""
+
+    agent: Name | None = None
+    """Agent for which `subscribed` is set in the results."""
 
 
 class ReadMessagesRequest(_Record):
@@ -182,12 +186,26 @@ class SearchMessagesRequest(_Record):
     limit: int = Field(default=20, ge=1, le=MAX_READ_MESSAGES)
 
 
+class Position(_Record):
+    """How much of the board one agent has seen. The default is nothing."""
+
+    message: int = Field(default=0, ge=0)
+    """Number of the last message."""
+
+    channel: int = Field(default=0, ge=0)
+    """Server id of the last channel. Channels show no number to agents."""
+
+
 class ReadUpdateRequest(_Record):
-    """Select what is new for one agent."""
+    """Select what is new for one agent after its position."""
 
     agent: Name
-    after: int = Field(default=0, ge=0)
-    """Position from the previous update of this agent."""
+
+    after_message: int = Field(default=0, ge=0)
+    """`Position.message` of the previous update."""
+
+    after_channel: int = Field(default=0, ge=0)
+    """`Position.channel` of the previous update."""
 
     max_chars: int = Field(default=DEFAULT_MAX_UPDATE_CHARS, ge=1)
     """Characters of message and channel records at which the update is truncated."""
@@ -210,8 +228,7 @@ class Message(PostMessageRequest):
     number: int = Field(ge=1)
     """Identity and order of the message on the full server.
 
-    Later messages have higher numbers. Channels use the same sequence, so
-    message numbers can have gaps.
+    Later messages have higher numbers.
     """
 
     created_at: AwareDatetime
@@ -234,7 +251,7 @@ class OmittedMessages(_Record):
 class Update(_Record):
     """New information for one agent since its previous update."""
 
-    position: int
+    position: Position
     """Value of `after` for the next update of this agent."""
 
     messages: tuple[Message, ...] = ()
@@ -282,6 +299,8 @@ class Snapshot(_Record):
     """Full store export."""
 
     channels: tuple[ChannelSnapshot, ...] = ()
+    """Channels in the order of their creation. A restore keeps this order, so
+    that agents can continue at their positions."""
 
 
 class Health(_Record):

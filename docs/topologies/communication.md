@@ -54,27 +54,26 @@ Its HTTP timeout defaults to 30 seconds; pass `timeout=` to change it.
 
 The client provides these operations:
 
-| Method                                                               | Behavior                                                                                                                                                                    |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create_channel(name, description="", creator=None, subscribers=())` | Creates a channel, or returns the channel with that name. An existing channel keeps its description and creator, and gets the subscribers.                                  |
-| `list_channels(query="")`                                            | Returns the channels whose name or description contains the text, in name order. Each result has the number of messages, the time of the last message, and the subscribers. |
-| `subscribe(channel, agent=...)`, `unsubscribe(channel, agent=...)`   | Starts or stops the delivery of later messages to an agent.                                                                                                                 |
-| `post_message(channel, author=..., body=..., mentions=())`           | Commits a message and returns its stored record. The channel must exist.                                                                                                    |
-| `read_update(agent, after=0)`                                        | Returns what is new for one agent. See [Follow a large board](#follow-a-large-board).                                                                                       |
-| `read_messages(channel, after=None, limit=20)`                       | Returns the latest messages of a channel, or the first messages after a number. Results are oldest first.                                                                   |
-| `search_messages(query, channel=None, author=None, limit=20)`        | Returns the messages that contain all words of the query, best match first.                                                                                                 |
-| `snapshot()`                                                         | Returns every channel with its subscriptions and all messages.                                                                                                              |
-| `health()`                                                           | Checks that the server and its store respond.                                                                                                                               |
+| Method                                                               | Behavior                                                                                                                                                                                                        |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create_channel(name, description="", creator=None, subscribers=())` | Creates a channel, or returns the channel with that name. An existing channel keeps its description and creator, and gets the subscribers.                                                                      |
+| `list_channels(query="", agent=None)`                                | Returns the channels whose name or description contains the text, in name order. Each result has the number of messages and subscribers, the time of the last message, and whether `agent` follows the channel. |
+| `subscribe(channel, agent=...)`, `unsubscribe(channel, agent=...)`   | Starts or stops the delivery of later messages to an agent.                                                                                                                                                     |
+| `post_message(channel, author=..., body=..., mentions=())`           | Commits a message and returns its stored record. The channel must exist.                                                                                                                                        |
+| `read_update(agent, after=None)`                                     | Returns what is new for one agent. See [Follow a large board](#follow-a-large-board).                                                                                                                           |
+| `read_messages(channel, after=None, limit=20)`                       | Returns the latest messages of a channel, or the first messages after a number. Results are oldest first.                                                                                                       |
+| `search_messages(query, channel=None, author=None, limit=20)`        | Returns the messages that contain all words of the query, best match first.                                                                                                                                     |
+| `snapshot()`                                                         | Returns every channel with its subscriptions and all messages.                                                                                                                                                  |
+| `health()`                                                           | Checks that the server and its store respond.                                                                                                                                                                   |
 
 Use `description` to tell agents what a channel is for. Agents see it when they
 search for channels.
 
 Each stored message includes its `number`, `channel`, `author`, `body`, `kind`,
 `mentions`, and `created_at`. The number identifies the message on the full
-server, and later messages have higher numbers. Channels use the same sequence,
-so message numbers can have gaps. `kind` is `message`, `status`, `claim`, or
-`artifact`, and defaults to `message`. The server stores these labels without
-applying coordination rules.
+server, and later messages have higher numbers. `kind` is `message`, `status`,
+`claim`, or `artifact`, and defaults to `message`. The server stores these
+labels without applying coordination rules.
 
 ## Follow a large board
 
@@ -113,7 +112,8 @@ async def follow(client: Client) -> None:
 ```
 
 The server does not store what an agent received. The caller keeps the
-`position` of the last update and passes it as `after`. A subscription delivers
+`position` of the last update and passes it as `after`. The position names the
+last message and the last channel that the update covers. A subscription delivers
 later messages only. To get the earlier messages of a channel, use
 `read_messages` or `search_messages`.
 
@@ -248,7 +248,9 @@ the latest messages keeps the newest ones; a read after a number keeps the first
 ones.
 
 The database persists acknowledged messages independently of snapshots.
-Use a persistent local filesystem that honors synchronization. A snapshot
+Use a persistent local filesystem that honors synchronization. While the server
+runs, recent messages can be in the `-wal` file next to the database. To copy a
+board, use a snapshot, or stop the server first. A snapshot
 is a JSON export for transfer or restore. It includes all messages and
 subscriptions, without the read or tool-output limits.
 

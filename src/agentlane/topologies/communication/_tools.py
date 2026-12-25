@@ -135,9 +135,9 @@ def communication_tools(
         del context
 
         async def operation() -> str:
-            channels = await client.list_channels(args.query)
+            channels = await client.list_channels(args.query, agent=validated_author)
 
-            return render_channels(channels, agent=validated_author)
+            return render_channels(channels)
 
         return await _execute(operation, cancellation_token)
 
@@ -156,7 +156,7 @@ def communication_tools(
                 subscribers=[validated_author],
             )
 
-            return render_channels([channel], agent=validated_author)
+            return render_channels([channel])
 
         return await _execute(operation, cancellation_token)
 
@@ -171,7 +171,7 @@ def communication_tools(
         async def operation() -> str:
             channel = await change(args.channel, agent=validated_author)
 
-            return render_channels([channel], agent=validated_author)
+            return render_channels([channel])
 
         return await _execute(operation, cancellation_token)
 

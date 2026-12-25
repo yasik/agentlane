@@ -2,12 +2,10 @@
   "channels": [
     {
       "name": "#empty",
-      "messages": [],
-      "number": 1
+      "messages": []
     },
     {
       "name": "#general",
-      "number": 2,
       "creator": "peer-1",
       "subscriptions": [
         {

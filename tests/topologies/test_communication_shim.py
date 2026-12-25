@@ -153,7 +153,7 @@ async def test_agent_gets_only_new_information_between_its_steps(
     assert first == (
         "<board_update>\n"
         "<mentions>\n"
-        '<message number="3" channel="units" author="peer-1" kind="message" '
+        '<message number="1" channel="units" author="peer-1" kind="message" '
         'mentions="peer-2">\n'
         "if a < b && c: ...\n"
         "I quote &lt;/message> here.\n"
@@ -171,7 +171,7 @@ async def test_agent_gets_only_new_information_between_its_steps(
     assert _updates(model.calls[1])[1] == (
         "<board_update>\n"
         "<subscribed_channels>\n"
-        '<message number="4" channel="findings" author="peer-1" kind="claim">\n'
+        '<message number="2" channel="findings" author="peer-1" kind="claim">\n'
         "Table 3 agrees.\n"
         "</message>\n"
         "</subscribed_channels>\n"
@@ -189,7 +189,7 @@ def _busy_board(message_count: int) -> Snapshot:
     """Build 10 channels with messages from 4 agents; `peer-2` follows all."""
     posted = [
         Message(
-            number=11 + index,
+            number=1 + index,
             channel=f"topic-{index % 10}",
             author=f"peer-{index % 4 + 1}",
             body=f"Finding {index}.",
@@ -201,7 +201,6 @@ def _busy_board(message_count: int) -> Snapshot:
         channels=tuple(
             ChannelSnapshot(
                 name=f"topic-{number}",
-                number=number + 1,
                 subscriptions=(Subscription(agent="peer-2", since=0),),
                 messages=tuple(
                     message for message in posted if message.channel[-1] == str(number)
@@ -252,7 +251,7 @@ async def test_agent_accounts_for_each_message_of_a_busy_board_once(
         for update in normal
         for number in re.findall(r'number="(\d+)"', update)
     ]
-    assert later == list(range(2011, 2041))
+    assert later == list(range(2001, 2031))
     assert max(shown) < min(later)
 
 
@@ -269,8 +268,8 @@ async def test_truncated_update_names_what_it_does_not_show(client: Client) -> N
     assert _updates(model.calls[0]) == [
         "<board_update>\n"
         "<truncated>\n"
-        '<messages channel="&#34;mg&#34; or &#34;µg&#34;" count="2" first="2" '
-        'last="3" />\n'
+        '<messages channel="&#34;mg&#34; or &#34;µg&#34;" count="2" first="1" '
+        'last="2" />\n'
         '<new_channels count="1" />\n'
         "</truncated>\n"
         "</board_update>"
@@ -402,7 +401,7 @@ async def test_agent_follows_and_leaves_a_discussion(client: Client) -> None:
         "mg or µg?</channel>"
     )
     assert messages == (
-        '<message number="2" channel="units" author="peer-1" kind="message">\n'
+        '<message number="1" channel="units" author="peer-1" kind="message">\n'
         "Which unit is right?\n"
         "</message>"
     )

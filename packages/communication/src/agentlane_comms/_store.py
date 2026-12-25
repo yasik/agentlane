@@ -1,14 +1,13 @@
 """Serialized SQLite storage for one task's communication history."""
 
 import json
-import os
 import sqlite3
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from agentlane.topologies.communication import (
     ChannelSnapshot,
@@ -20,6 +19,7 @@ from agentlane.topologies.communication import (
     ListChannelsRequest,
     Message,
     OmittedMessages,
+    Position,
     PostMessageRequest,
     ReadMessagesRequest,
     ReadUpdateRequest,
@@ -31,107 +31,23 @@ from agentlane.topologies.communication import (
     Update,
 )
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS channels (
-    name TEXT PRIMARY KEY,
-    description TEXT NOT NULL,
-    number INTEGER NOT NULL UNIQUE,
-    creator TEXT
-);
-CREATE TABLE IF NOT EXISTS subscriptions (
-    channel TEXT NOT NULL REFERENCES channels(name),
-    agent TEXT NOT NULL,
-    since INTEGER NOT NULL,
-    PRIMARY KEY (channel, agent)
-);
-CREATE TABLE IF NOT EXISTS messages (
-    number INTEGER PRIMARY KEY,
-    channel TEXT NOT NULL REFERENCES channels(name),
-    author TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    body TEXT NOT NULL,
-    mentions TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS messages_channel ON messages(channel, number);
-CREATE VIRTUAL TABLE IF NOT EXISTS message_words
-    USING fts5(body, content='messages', content_rowid='number');
-"""
-"""Durable channels and messages, with a word index that does not copy the text."""
-
-_LAST_NUMBER = """
-SELECT max(
-    (SELECT ifnull(max(number), 0) FROM channels),
-    (SELECT ifnull(max(number), 0) FROM messages)
-)
-"""
-"""Find the end of the sequence that channels and messages share."""
-
-_SUMMARIZE_CHANNELS = """
-SELECT
-    channels.*,
-    (SELECT count(*) FROM messages WHERE channel = name) AS message_count,
-    (SELECT created_at FROM messages WHERE channel = name
-        ORDER BY messages.number DESC LIMIT 1) AS last_message_at
-FROM channels
-"""
-"""Describe channels; each use adds its own filter."""
-
-_LIST_CHANNELS = _SUMMARIZE_CHANNELS + """
-WHERE instr(lower(name), lower(:query)) > 0
-    OR instr(lower(description), lower(:query)) > 0
-ORDER BY name
-"""
-"""List channels whose name or description contains the literal query."""
-
-_SEARCH_MESSAGES = """
-SELECT messages.*
-FROM message_words JOIN messages ON messages.number = message_words.rowid
-WHERE message_words MATCH :words
-    AND (:channel IS NULL OR channel = :channel)
-    AND (:author IS NULL OR author = :author)
-ORDER BY message_words.rank, messages.number DESC
-LIMIT :limit
-"""
-"""Find messages by word, the best match first and then the latest one."""
-
-_NEW_MESSAGES = """
-SELECT
-    messages.*,
-    EXISTS (
-        SELECT 1 FROM json_each(messages.mentions) WHERE value = :agent
-    ) AS mentioned
-FROM messages LEFT JOIN subscriptions
-    ON subscriptions.channel = messages.channel AND subscriptions.agent = :agent
-WHERE number > :after AND author != :agent AND (mentioned OR number > since)
-ORDER BY mentioned DESC, number
-"""
-"""Select unseen messages for one agent, those that mention it first."""
-
-_NEW_CHANNELS = """
-SELECT * FROM channels
-WHERE number > :after AND creator IS NOT :agent
-    AND name NOT IN (SELECT channel FROM subscriptions WHERE agent = :agent)
-ORDER BY number
-"""
-"""Select unseen channels that one agent did not create and does not follow."""
+from . import _queries
+from ._snapshot import load_snapshot, save_snapshot
 
 
 class Store:
     """Own one connection, used only by the server's single storage thread."""
 
     def __init__(self, database: Path, restore: Path | None) -> None:
-        restored = _load_snapshot(restore) if restore is not None else None
+        restored = load_snapshot(restore) if restore is not None else None
         database.parent.mkdir(parents=True, exist_ok=True)
         self._connection = sqlite3.connect(database)
         self._connection.row_factory = sqlite3.Row
 
-        # Durable acknowledgement depends on the database commit, not export.
+        # Prepare the database, and close the connection if this fails.
         try:
-            self._connection.execute("PRAGMA journal_mode = DELETE")
-            self._connection.execute("PRAGMA synchronous = EXTRA")
-            self._connection.execute("PRAGMA foreign_keys = ON")
-            self._connection.executescript(_SCHEMA)
+            self._connection.executescript(_queries.CONFIGURE_CONNECTION)
+            self._connection.executescript(_queries.CREATE_SCHEMA)
             if restored is not None:
                 self._restore(restored)
         except BaseException:
@@ -141,61 +57,53 @@ class Store:
     def create_channel(self, request: CreateChannelRequest) -> ChannelSummary:
         """Create a channel, or return the stored one. Then add its subscribers."""
         with self._connection:
-            self._connection.execute(
-                "INSERT OR IGNORE INTO channels (name, description, number, creator) "
-                "VALUES (?, ?, ?, ?)",
-                (
-                    request.name,
-                    request.description,
-                    self._last_number() + 1,
-                    request.creator,
-                ),
-            )
-            for agent in request.subscribers:
-                self._subscribe(request.name, agent)
+            self._connection.execute(_queries.ADD_CHANNEL, request.model_dump())
+            self._subscribe(request.name, request.subscribers)
 
-        return self._describe(request.name)
+        return self._summary(request.name, agent=request.creator)
 
     def list_channels(self, request: ListChannelsRequest) -> list[ChannelSummary]:
         """Describe the matching channels in the order of their names."""
         rows = self._connection.execute(
-            _LIST_CHANNELS, {"query": request.query}
-        ).fetchall()
+            _queries.MATCHING_CHANNELS, request.model_dump()
+        )
 
-        return [self._summary(row) for row in rows]
+        return [ChannelSummary(**dict(row)) for row in rows]
 
     def set_subscription(self, request: SubscriptionRequest) -> ChannelSummary:
         """Start or stop a subscription; a repeated request changes nothing."""
         self._require_channel(request.channel)
         with self._connection:
             if request.subscribed:
-                self._subscribe(request.channel, request.agent)
+                self._subscribe(request.channel, [request.agent])
             else:
-                self._connection.execute(
-                    "DELETE FROM subscriptions WHERE channel = ? AND agent = ?",
-                    (request.channel, request.agent),
-                )
+                self._connection.execute(_queries.UNSUBSCRIBE, request.model_dump())
 
-        return self._describe(request.channel)
+        return self._summary(request.channel, agent=request.agent)
+
+    def post_message(self, request: PostMessageRequest) -> Message:
+        """Commit a message before returning it with its number and time."""
+        self._require_channel(request.channel)
+        created_at = datetime.now(UTC)
+        with self._connection:
+            number = self._insert_message(request, created_at=created_at)
+
+        return Message(**request.model_dump(), number=number, created_at=created_at)
 
     def read_messages(self, request: ReadMessagesRequest) -> list[Message]:
         """Return the latest messages, or the first ones after a number."""
         self._require_channel(request.channel)
         if request.after is None:
             rows = self._connection.execute(
-                "SELECT * FROM messages WHERE channel = ? "
-                "ORDER BY number DESC LIMIT ?",
-                (request.channel, request.limit),
+                _queries.LATEST_MESSAGES, request.model_dump()
             ).fetchall()
             rows.reverse()
         else:
             rows = self._connection.execute(
-                "SELECT * FROM messages WHERE channel = ? AND number > ? "
-                "ORDER BY number LIMIT ?",
-                (request.channel, request.after, request.limit),
+                _queries.MESSAGES_AFTER, request.model_dump()
             ).fetchall()
 
-        return [_message(row) for row in rows]
+        return [_parse_message(row) for row in rows]
 
     def search_messages(self, request: SearchMessagesRequest) -> list[Message]:
         """Find messages that contain all words of the query."""
@@ -207,103 +115,53 @@ class Store:
             '"' + word.replace('"', '""') + '"' for word in request.query.split()
         )
         rows = self._connection.execute(
-            _SEARCH_MESSAGES,
-            {
-                "words": words,
-                "channel": request.channel,
-                "author": request.author,
-                "limit": request.limit,
-            },
-        ).fetchall()
+            _queries.SEARCH_MESSAGES, {**request.model_dump(), "words": words}
+        )
 
-        return [_message(row) for row in rows]
+        return [_parse_message(row) for row in rows]
 
     def read_update(self, request: ReadUpdateRequest) -> Update:
         """Collect what is new for one agent, up to its size limit."""
-        selection = {"agent": request.agent, "after": request.after}
-        remaining = request.max_chars
+        selection = request.model_dump()
+        messages = self._connection.execute(_queries.NEW_MESSAGES, selection).fetchall()
+        channels = self._connection.execute(_queries.NEW_CHANNELS, selection).fetchall()
+        position = self._connection.execute(_queries.LAST_POSITION).fetchone()
 
-        # The first message that does not fit ends the update. The rest is only
-        # counted, so that the agent knows what to read.
-        messages: list[Message] = []
-        omitted: defaultdict[str, list[int]] = defaultdict(list)
-        for row in self._connection.execute(_NEW_MESSAGES, selection):
-            message = _message(row)
-            size = len(message.model_dump_json())
-            if omitted or size > remaining:
-                omitted[message.channel].append(message.number)
-                continue
-            messages.append(message)
-            remaining -= size
-
-        # New channels come last and use what is left of the same limit.
-        channels: list[StoredChannel] = []
-        omitted_channels = 0
-        for row in self._connection.execute(_NEW_CHANNELS, selection):
-            channel = StoredChannel(**dict(row))
-            size = len(channel.model_dump_json())
-            if omitted or omitted_channels or size > remaining:
-                omitted_channels += 1
-                continue
-            channels.append(channel)
-            remaining -= size
-
-        return Update(
-            position=self._last_number(),
-            messages=tuple(messages),
-            channels=tuple(channels),
-            omitted_messages=tuple(
-                OmittedMessages(
-                    channel=name,
-                    first=min(numbers),
-                    last=max(numbers),
-                    count=len(numbers),
-                )
-                for name, numbers in omitted.items()
-            ),
-            omitted_channels=omitted_channels,
+        # Messages come first. New channels use what is left of the limit. Read
+        # the text of a message only when it is next, because a backlog can be large.
+        shown_messages, remaining = _fit(
+            (self._message(row["number"]) for row in messages), request.max_chars
+        )
+        shown_channels, _ = _fit(
+            (StoredChannel(**dict(row)) for row in channels), remaining
         )
 
-    def post_message(self, request: PostMessageRequest) -> Message:
-        """Assign a number and timestamp, then commit before returning."""
-        self._require_channel(request.channel)
-        with self._connection:
-            message = Message(
-                **request.model_dump(),
-                number=self._last_number() + 1,
-                created_at=datetime.now(UTC),
-            )
-            self._insert_message(message)
-
-        return message
+        return Update(
+            position=Position(**dict(position)),
+            messages=tuple(shown_messages),
+            channels=tuple(shown_channels),
+            omitted_messages=_describe_omitted(messages[len(shown_messages) :]),
+            omitted_channels=len(channels) - len(shown_channels),
+        )
 
     def snapshot(self) -> Snapshot:
-        """Read all channels and messages from one database view."""
-        with self._connection:
-            self._connection.execute("BEGIN")
-            rows = self._connection.execute(
-                "SELECT * FROM channels ORDER BY name"
-            ).fetchall()
-            channels = tuple(
+        """Read all channels, in the order of their creation."""
+        rows = self._connection.execute(_queries.ALL_CHANNELS)
+
+        return Snapshot(
+            channels=tuple(
                 ChannelSnapshot(
                     **dict(row),
-                    subscriptions=self._subscriptions(row["name"]),
-                    messages=tuple(
-                        _message(message)
-                        for message in self._connection.execute(
-                            "SELECT * FROM messages WHERE channel = ? ORDER BY number",
-                            (row["name"],),
-                        )
-                    ),
+                    subscriptions=self._channel_subscriptions(row["name"]),
+                    messages=self._channel_messages(row["name"]),
                 )
                 for row in rows
             )
-
-        return Snapshot(channels=channels)
+        )
 
     def health(self) -> Health:
         """Verify that the storage connection still accepts queries."""
-        self._connection.execute("SELECT 1").fetchone()
+        self._connection.execute(_queries.CHECK_HEALTH).fetchone()
 
         return Health()
 
@@ -311,121 +169,138 @@ class Store:
         """Export after admitted writes and close even if export fails."""
         try:
             if snapshot_path is not None:
-                _save_snapshot(self.snapshot(), snapshot_path)
+                save_snapshot(self.snapshot(), snapshot_path)
         finally:
             self._connection.close()
 
-    def _last_number(self) -> int:
-        return int(self._connection.execute(_LAST_NUMBER).fetchone()[0])
-
-    def _describe(self, channel: str) -> ChannelSummary:
-        row = self._connection.execute(
-            _SUMMARIZE_CHANNELS + "WHERE name = ?", (channel,)
-        ).fetchone()
-
-        return self._summary(row)
-
-    def _summary(self, row: sqlite3.Row) -> ChannelSummary:
-        subscriptions = self._subscriptions(row["name"])
-
-        return ChannelSummary(
-            **dict(row),
-            subscribers=tuple(subscription.agent for subscription in subscriptions),
-        )
-
-    def _subscribe(self, channel: str, agent: str) -> None:
-        """Deliver later messages only; keep the start of an existing subscription."""
-        self._connection.execute(
-            "INSERT OR IGNORE INTO subscriptions (channel, agent, since) "
-            "VALUES (?, ?, ?)",
-            (channel, agent, self._last_number()),
-        )
-
-    def _subscriptions(self, channel: str) -> tuple[Subscription, ...]:
-        rows = self._connection.execute(
-            "SELECT agent, since FROM subscriptions WHERE channel = ? ORDER BY agent",
-            (channel,),
-        )
-
-        return tuple(Subscription(**dict(row)) for row in rows)
-
-    def _insert_message(self, message: Message) -> None:
-        """Store a message and index its words in the same transaction."""
-        self._connection.execute(
-            "INSERT INTO messages "
-            "(number, channel, author, kind, body, mentions, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                message.number,
-                message.channel,
-                message.author,
-                message.kind.value,
-                message.body,
-                json.dumps(message.mentions),
-                message.created_at.astimezone(UTC).isoformat(timespec="microseconds"),
-            ),
-        )
-        self._connection.execute(
-            "INSERT INTO message_words (rowid, body) VALUES (?, ?)",
-            (message.number, message.body),
-        )
-
     def _require_channel(self, name: str) -> None:
         row = self._connection.execute(
-            "SELECT name FROM channels WHERE name = ?", (name,)
+            _queries.FIND_CHANNEL, {"channel": name}
         ).fetchone()
         if row is None:
             raise Error(ErrorCode.NOT_FOUND, "channel does not exist")
 
+    def _summary(self, channel: str, *, agent: str | None) -> ChannelSummary:
+        row = self._connection.execute(
+            _queries.CHANNEL_SUMMARY,
+            {"channel": channel, "agent": agent},
+        ).fetchone()
+
+        return ChannelSummary(**dict(row))
+
+    def _channel_subscriptions(self, channel: str) -> tuple[Subscription, ...]:
+        rows = self._connection.execute(
+            _queries.CHANNEL_SUBSCRIPTIONS, {"channel": channel}
+        )
+
+        return tuple(Subscription(**dict(row)) for row in rows)
+
+    def _message(self, number: int) -> Message:
+        row = self._connection.execute(_queries.MESSAGE, {"number": number}).fetchone()
+
+        return _parse_message(row)
+
+    def _channel_messages(self, channel: str) -> tuple[Message, ...]:
+        rows = self._connection.execute(_queries.CHANNEL_MESSAGES, {"channel": channel})
+
+        return tuple(_parse_message(row) for row in rows)
+
+    def _subscribe(self, channel: str, agents: Iterable[str]) -> None:
+        self._connection.executemany(
+            _queries.SUBSCRIBE,
+            [{"agent": agent, "channel": channel} for agent in agents],
+        )
+
+    def _insert_message(
+        self,
+        message: PostMessageRequest,
+        *,
+        created_at: datetime,
+        number: int | None = None,
+    ) -> int:
+        """Store and index a message. Without a number, it gets the next one."""
+        [stored] = self._connection.execute(
+            _queries.ADD_MESSAGE,
+            {
+                "number": number,
+                "channel": message.channel,
+                "author": message.author,
+                "kind": message.kind.value,
+                "body": message.body,
+                "mentions": json.dumps(message.mentions),
+                "created_at": created_at.astimezone(UTC).isoformat(
+                    timespec="microseconds"
+                ),
+            },
+        )
+        stored_number: int = stored["number"]
+
+        # Index the message by the agents that it mentions, and by its words.
+        self._connection.executemany(
+            _queries.ADD_MENTION,
+            [{"agent": agent, "message": stored_number} for agent in message.mentions],
+        )
+        self._connection.execute(
+            _queries.ADD_MESSAGE_WORDS,
+            {"message": stored_number, "body": message.body},
+        )
+
+        return stored_number
+
     def _restore(self, snapshot: Snapshot) -> None:
-        # Database constraints reject duplicate records within one atomic import.
+        """Import a snapshot into an empty store, completely or not at all."""
+        if self._connection.execute(_queries.FIND_ANY_CHANNEL).fetchone():
+            raise Error(
+                ErrorCode.INVALID_REQUEST,
+                "snapshot restore requires an empty store",
+            )
+
+        # Database constraints reject duplicate records.
         try:
             with self._connection:
-                self._connection.execute("BEGIN IMMEDIATE")
-                if self._connection.execute(
-                    "SELECT 1 FROM channels LIMIT 1"
-                ).fetchone():
-                    raise Error(
-                        ErrorCode.INVALID_REQUEST,
-                        "snapshot restore requires an empty store",
-                    )
-
                 for channel in snapshot.channels:
-                    self._connection.execute(
-                        "INSERT INTO channels (name, description, number, creator) "
-                        "VALUES (?, ?, ?, ?)",
-                        (
-                            channel.name,
-                            channel.description,
-                            channel.number,
-                            channel.creator,
-                        ),
-                    )
-                    self._connection.executemany(
-                        "INSERT INTO subscriptions (channel, agent, since) "
-                        "VALUES (?, ?, ?)",
-                        [
-                            (channel.name, subscription.agent, subscription.since)
-                            for subscription in channel.subscriptions
-                        ],
-                    )
-                    for message in channel.messages:
-                        if message.channel != channel.name:
-                            raise Error(
-                                ErrorCode.INVALID_REQUEST,
-                                "snapshot message does not match its channel",
-                            )
-                        self._insert_message(message)
+                    self._restore_channel(channel)
         except sqlite3.IntegrityError as exc:
             raise Error(
                 ErrorCode.INVALID_REQUEST, "snapshot contains duplicate records"
             ) from exc
 
+    def _restore_channel(self, channel: ChannelSnapshot) -> None:
+        """Import one channel. The order of channels gives them the same ids."""
+        self._connection.execute(
+            _queries.RESTORE_CHANNEL,
+            {
+                "name": channel.name,
+                "description": channel.description,
+                "creator": channel.creator,
+            },
+        )
+        self._connection.executemany(
+            _queries.RESTORE_SUBSCRIPTION,
+            [
+                {
+                    "agent": subscription.agent,
+                    "channel": channel.name,
+                    "since": subscription.since,
+                }
+                for subscription in channel.subscriptions
+            ],
+        )
+        for message in channel.messages:
+            if message.channel != channel.name:
+                raise Error(
+                    ErrorCode.INVALID_REQUEST,
+                    "snapshot message does not match its channel",
+                )
+            self._insert_message(
+                message, created_at=message.created_at, number=message.number
+            )
 
-def _message(row: sqlite3.Row) -> Message:
+
+def _parse_message(row: sqlite3.Row) -> Message:
     """Validate persisted data at the database boundary."""
     try:
-        values = {name: row[name] for name in Message.model_fields}
+        values = dict(row)
         values["mentions"] = json.loads(values["mentions"])
 
         return Message.model_validate(values)
@@ -435,29 +310,36 @@ def _message(row: sqlite3.Row) -> Message:
         ) from exc
 
 
-def _load_snapshot(path: Path) -> Snapshot:
-    try:
-        return Snapshot.model_validate_json(path.read_bytes())
-    except ValidationError as exc:
-        raise Error(
-            ErrorCode.INVALID_REQUEST, "invalid communication snapshot"
-        ) from exc
+def _fit[RecordT: BaseModel](
+    records: Iterable[RecordT], max_chars: int
+) -> tuple[list[RecordT], int]:
+    """Return the records before the first one that does not fit, and what is left.
+
+    Nothing is left after a record that does not fit, so later records of the same
+    update cannot take its place.
+    """
+    shown: list[RecordT] = []
+    remaining = max_chars
+    for record in records:
+        size = len(record.model_dump_json())
+        if size > remaining:
+            return shown, 0
+        shown.append(record)
+        remaining -= size
+
+    return shown, remaining
 
 
-def _save_snapshot(snapshot: Snapshot, destination: Path) -> None:
-    """Replace an export only after its complete contents have been flushed."""
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=destination.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(snapshot.model_dump_json())
-            stream.flush()
-            os.fsync(stream.fileno())
+def _describe_omitted(messages: Iterable[sqlite3.Row]) -> tuple[OmittedMessages, ...]:
+    """Name the messages of each channel, so that the agent can read them."""
+    numbers: defaultdict[str, list[int]] = defaultdict(list)
+    for message in messages:
+        numbers[message["channel"]].append(message["number"])
 
-        os.replace(temporary, destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    # Mentions come first, so the numbers of a channel are not in order.
+    return tuple(
+        OmittedMessages(
+            channel=channel, first=min(omitted), last=max(omitted), count=len(omitted)
+        )
+        for channel, omitted in numbers.items()
+    )

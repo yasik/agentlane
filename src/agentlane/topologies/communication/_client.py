@@ -17,6 +17,7 @@ from ._types import (
     ListChannelsRequest,
     Message,
     MessageKind,
+    Position,
     PostMessageRequest,
     ReadMessagesRequest,
     ReadUpdateRequest,
@@ -132,13 +133,16 @@ class Client:
 
         return await self._request("POST", "channels", _CHANNEL, body=request)
 
-    async def list_channels(self, query: str = "") -> list[ChannelSummary]:
+    async def list_channels(
+        self, query: str = "", *, agent: str | None = None
+    ) -> list[ChannelSummary]:
         """List channels by name, optionally filtered by literal text.
 
         The text can be in the name or in the description. Case does not matter
-        for ASCII letters.
+        for ASCII letters. With `agent`, each result shows whether this agent
+        follows the channel.
         """
-        request = ListChannelsRequest(query=query)
+        request = ListChannelsRequest(query=query, agent=agent)
 
         return await self._request("GET", "channels", _CHANNELS, query=request)
 
@@ -187,7 +191,7 @@ class Client:
         self,
         agent: str,
         *,
-        after: int = 0,
+        after: Position | None = None,
         max_chars: int = DEFAULT_MAX_UPDATE_CHARS,
     ) -> Update:
         """Return what is new for one agent since its previous update.
@@ -201,11 +205,17 @@ class Client:
 
         Args:
             agent: Name of the agent.
-            after: Position from the previous update, or 0 for the first one.
+            after: Position from the previous update. Omit it for the first one.
             max_chars: Characters of message and channel records, as JSON, at which
                 the update is truncated. A truncated update names what it does not show.
         """
-        request = ReadUpdateRequest(agent=agent, after=after, max_chars=max_chars)
+        position = after or Position()
+        request = ReadUpdateRequest(
+            agent=agent,
+            after_message=position.message,
+            after_channel=position.channel,
+            max_chars=max_chars,
+        )
 
         return await self._request("GET", "updates", _UPDATE, query=request)
 

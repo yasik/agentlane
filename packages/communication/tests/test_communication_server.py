@@ -95,7 +95,7 @@ async def test_first_description_of_a_channel_stays(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_posts_share_one_number_sequence(tmp_path: Path) -> None:
+async def test_concurrent_posts_get_consecutive_numbers(tmp_path: Path) -> None:
     async with Server(tmp_path / "messages.sqlite") as server:
         async with Client(server.url) as client:
             await client.create_channel("#general")
@@ -112,8 +112,7 @@ async def test_concurrent_posts_share_one_number_sequence(tmp_path: Path) -> Non
                     for index in range(32)
                 )
             )
-            # The two channels have the first two numbers of the sequence.
-            assert sorted(message.number for message in posted) == list(range(3, 35))
+            assert sorted(message.number for message in posted) == list(range(1, 33))
             expected = sorted(
                 (message for message in posted if message.channel == "#general"),
                 key=lambda message: message.number,
@@ -246,7 +245,7 @@ async def test_snapshot_export_restores_exact_committed_contents(
     "payload",
     [
         "{not-json}",
-        '{"channels":[{"name":"#same","number":1},{"name":"#same","number":2}]}',
+        '{"channels":[{"name":"#same"},{"name":"#same"}]}',
     ],
 )
 async def test_invalid_restore_leaves_no_partial_channels(
