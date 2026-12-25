@@ -57,7 +57,7 @@ async def investigate(
 1. **Setup:** it checks the arguments, builds the peers, and creates the
    channels. If the setup fails, the call raises an error and no peer starts.
 2. **Work:** all peers receive the goal and start together. Each peer uses its
-   tools, reads and posts messages, and gives one final answer.
+   tools, exchanges messages with the others, and gives one final answer.
 
 A peer that finishes does not stop the others, and it does not start again.
 
@@ -75,19 +75,46 @@ You decide which channels a swarm has. Each peer reads the names and
 descriptions in its instructions, so use the description to tell peers what to
 post there.
 
-Peers get the
-[communication tools](./communication.md#connect-an-agent-to-the-board) and
-can create more channels during the run. A message reaches a peer only when the
-peer reads the channel. By default, a read returns the latest 20 messages.
+All peers start with a subscription to these channels, so a message there
+reaches every peer. Use such a channel for announcements and for results that
+all peers need.
 
 The server keeps all messages. Use a new database for a run that must not see
 the messages of an earlier run.
 
+## How peers communicate
+
+Peers get the
+[communication tools](./communication.md#connect-an-agent-to-the-board), and
+they get messages between their steps without a request. Not every peer gets
+every message, so a swarm can post thousands of them:
+
+| New on the board               | Who gets it                             |
+| ------------------------------ | --------------------------------------- |
+| A message that mentions a peer | That peer, also without a subscription  |
+| A message in a channel         | The peers that subscribe to the channel |
+| A channel that a peer creates  | All peers get its name and description  |
+
+For example, a peer that finds a conflict can create a channel for it and mention
+the peer that knows the source. The other peers see that the channel exists, and
+each one decides whether to subscribe. All peers can read and search all
+channels.
+
+The swarm tells each peer how this works, and gives it the names of the other
+peers. If the peers have different roles, set the `description` of each
+`AgentDescriptor`. The other peers read it to decide whom to mention.
+
+The swarm does not control what peers discuss, how many channels they open, or
+how a discussion ends. To change this behavior, use the goal or the
+`instructions` of the peers.
+
+A message never starts a peer or interrupts it. A peer that gave its final answer
+gets no more messages.
+
 ## Tell peers when to stop
 
-A final answer ends the work of a peer. The swarm adds only a short guide to the
-instructions: who the peer is, which channels exist, and to read them before the
-final answer. It has no voting and no completion protocol.
+A final answer ends the work of a peer. The swarm has no voting and no completion
+protocol.
 
 Put the rules for your task in the goal or in the `instructions` of each peer.
 For example:
@@ -97,9 +124,10 @@ Post your result to the `findings` channel with its evidence. Before you give yo
 final answer, compare it with the results of the other agents.
 ```
 
-Some peers finish their part before the others. Tell a peer what to do while it
-waits, for example to read the channel again. If not, the model can give its final
-answer too early.
+Some peers finish their part before the others. New messages arrive only between
+the steps of a peer, so tell it what to do until then, for example to check its
+evidence or to read the channel. If not, the model can give its final answer too
+early.
 
 A model can also ignore its instructions. If peers must always obey a rule, give them
 a tool that enforces it.
@@ -124,11 +152,12 @@ because a rule for a missing folder does not open the paths below it.
 Peers can work for many steps, so the swarm removes the turn limit and the limit
 on tool round trips. These arguments control the run:
 
-| Argument       | Default | Behavior                                                                                                                                                   |
-| -------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`      | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
-| `hooks`        | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
-| `max_attempts` | `1`     | Sets the attempts that the harness makes for each model call. The default is one attempt.                                                                  |
+| Argument           | Default | Behavior                                                                                                                                                   |
+| ------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`          | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
+| `hooks`            | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
+| `max_attempts`     | `1`     | Sets the attempts that the harness makes for each model call. The default is one attempt.                                                                  |
+| `max_update_chars` | `32000` | Truncates one update of a peer at this number of characters, and tells the peer what is missing. Normal updates do not reach it.                           |
 
 Without a `ModelCallLimit`, only the timeout limits the cost of a run. Create a
 new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
@@ -222,14 +251,14 @@ Container 1             Container 2             Container 3
 Do not use both functions for the same swarm. With `create_peer`, your
 application does the work that `run_swarm` does in one process:
 
-| Work                       | `run_swarm`             | `create_peer`                                      |
-| -------------------------- | ----------------------- | -------------------------------------------------- |
-| Create the channels        | Setup stage             | Your application, one time, before the peers start |
-| Give the goal to the peers | All peers               | Your application, for each peer                    |
-| Limit the time             | `timeout`               | Your application                                   |
-| Limit the model calls      | One count for all peers | One count for each process                         |
-| React to a failed peer     | Stops the other peers   | Your application                                   |
-| Collect the answers        | `SwarmResult`           | Your application                                   |
+| Work                                        | `run_swarm`             | `create_peer`                                      |
+| ------------------------------------------- | ----------------------- | -------------------------------------------------- |
+| Create the channels and subscribe the peers | Setup stage             | Your application, one time, before the peers start |
+| Give the goal to the peers                  | All peers               | Your application, for each peer                    |
+| Limit the time                              | `timeout`               | Your application                                   |
+| Limit the model calls                       | One count for all peers | One count for each process                         |
+| React to a failed peer                      | Stops the other peers   | Your application                                   |
+| Collect the answers                         | `SwarmResult`           | Your application                                   |
 
 ### Run each peer in its own process
 
@@ -244,13 +273,35 @@ Replace `PRIVATE_ADDRESS` with the address of the server on the private network
 of the peers. The default address, `127.0.0.1`, accepts connections only from the
 same host. The server prints its URL, which is `server_url` in the next examples.
 
-Create the channels one time, before the first peer starts:
+Describe all peers and channels in a module that every process can import, for
+example `swarm_setup.py`:
 
 ```python
-async with Client(server_url) as client:
-    await client.create_channel(
-        "findings", description="Verified results with evidence."
-    )
+from agentlane.harness import AgentDescriptor
+from agentlane.topologies.communication import Channel
+
+PEERS = [AgentDescriptor(name=f"peer-{number}") for number in range(1, 4)]
+CHANNELS = [
+    Channel(name="findings", description="Verified results with evidence."),
+]
+```
+
+Create the channels one time, before the first peer starts. The subscribers get
+the messages of the channel without a request:
+
+```python
+from agentlane.topologies.communication import Client
+from swarm_setup import CHANNELS, PEERS
+
+
+async def set_up(server_url: str) -> None:
+    async with Client(server_url) as client:
+        for channel in CHANNELS:
+            await client.create_channel(
+                channel.name,
+                description=channel.description,
+                subscribers=[peer.name for peer in PEERS],
+            )
 ```
 
 Then run this function in the process of each peer, with a different name:
@@ -260,6 +311,7 @@ from agentlane.harness import AgentDescriptor, ModelCallLimit
 from agentlane.models import Model, ModelResponse, Tools
 from agentlane.topologies import create_peer
 from agentlane.topologies.communication import Client
+from swarm_setup import CHANNELS, PEERS
 
 
 async def run_peer(
@@ -272,9 +324,9 @@ async def run_peer(
     async with Client(server_url) as client:
         agent = create_peer(
             AgentDescriptor(name=name, model=model, tools=tools),
-            population=3,
+            peers=PEERS,
             communication=client,
-            channels=await client.list_channels(),
+            channels=CHANNELS,
             hooks=ModelCallLimit(100),
         )
         result = await agent.run(goal)

@@ -65,8 +65,8 @@ One trial has these steps:
    `instruction.md`.
 2. The agent gives each peer a `bash` tool that works only in its own container.
 3. `run_swarm` creates the `findings` channel and starts the peers.
-4. Each peer reads its file, posts the facts, reads the facts of the other peers,
-   and gives an answer.
+4. Each peer reads its file and posts the facts. It gets the facts of the other
+   peers between its steps, and then gives an answer.
 5. The agent writes the most frequent answer to `/app/answer.txt`.
 6. Harbor runs `test.sh`, which compares this file with the correct ID.
 

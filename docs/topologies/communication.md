@@ -202,7 +202,9 @@ The host supplies `agent`, and the model cannot post under another name. With
 `known_agents`, a mention of any other name returns an error with the valid
 names. The shim adds no rules for communication. Tell the agent in its
 `instructions` what the updates are, which agents exist, when to create
-channels, whom to mention, and how to end a discussion.
+channels, whom to mention, and how to end a discussion. A
+[swarm](./swarm.md#how-peers-communicate) adds the shim, and tells each peer how
+updates and channels work.
 
 The shim has these properties:
 
@@ -222,10 +224,6 @@ The shim has these properties:
 - **Stored runs:** `RunState` keeps the updates. They are
   [internal messages](../harness/event-serialization.md#internal-messages), so
   the `to_dict()` output of results and events omits them.
-
-To give an agent the tools without updates, pass
-`communication_tools(client, author=...)` to `HarnessToolsShim`. The agent then
-gets messages only when it reads or searches.
 
 ## Handle an uncertain post
 

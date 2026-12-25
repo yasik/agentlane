@@ -17,8 +17,8 @@ from agentlane.topologies.communication import (
     Error,
     ErrorCode,
     Message,
-    communication_tools,
 )
+from agentlane.topologies.communication._tools import communication_tools
 
 
 def _message(*, number: int = 1, body: str = "Evidence") -> dict[str, Any]:

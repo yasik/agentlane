@@ -22,7 +22,7 @@ TOOL_LOG_FILENAME = "tool_results.json"
 """File in the agent logs with the tool results that each peer received."""
 
 _AUTHOR_AND_BODY = r'author="(.+?)".*>\n(.+)\n</message>'
-"""Find the author and the text of each message in a tool result."""
+"""Find the author and the text of each message in a board update."""
 
 _ENDLESS_COMMAND = (
     "beat() { while true; do date +%s%N >$1; sleep 0.1; done; }; "
@@ -69,7 +69,7 @@ class ScriptedSwarmAgent(SwarmAgent):
 
 
 class _ScriptedModel(Model[ModelResponse]):
-    """Choose the next step of a peer from the tool results in its conversation."""
+    """Choose the next step of a peer from its tool results and board updates."""
 
     def __init__(self, scenario: Scenario, log_path: Path) -> None:
         self._scenario = scenario
@@ -98,7 +98,7 @@ class _ScriptedModel(Model[ModelResponse]):
 
         match self._scenario:
             case Scenario.SOLVE | Scenario.WRONG_ANSWER:
-                return await self._share_parts(name, results)
+                return self._share_parts(name, results, messages)
             case Scenario.COMMAND_TIMEOUT:
                 if results:
                     return _answer("The command timed out.")
@@ -110,26 +110,29 @@ class _ScriptedModel(Model[ModelResponse]):
             case _:
                 return _call(BASH_TOOL_NAME, command=_ENDLESS_COMMAND)
 
-    async def _share_parts(self, name: str, results: list[str]) -> ModelResponse:
-        """Read the own part, share it, and wait for the parts of the others."""
+    def _share_parts(
+        self, name: str, results: list[str], messages: list[MessageDict]
+    ) -> ModelResponse:
+        """Read the own part, share it, and work until the other parts arrive."""
         if not results:
             # All peers use the same path at the same time.
             command = f"echo {name} >owner; sleep 1; cat owner /data/part.txt"
             return _call(BASH_TOOL_NAME, command=command)
 
+        parts = {name: results[0].split()[-1]}
         if len(results) == 1:
-            part = results[0].split()[-1]
-            return _call("comms_post_message", channel=FINDINGS.name, body=part)
+            return _call("comms_post_message", channel=FINDINGS.name, body=parts[name])
 
-        if len(results) > 2:
-            messages = re.findall(_AUTHOR_AND_BODY, results[-1])
-            parts: dict[str, str] = dict(messages)
-            if len(parts) == POPULATION:
-                order = sorted(parts, reverse=self._scenario is Scenario.WRONG_ANSWER)
-                return _answer("-".join(parts[author] for author in order))
-            await asyncio.sleep(0.2)
+        # The other parts arrive in updates between the steps, without a read.
+        for item in messages:
+            if item["role"] == "user":
+                parts.update(re.findall(_AUTHOR_AND_BODY, str(item["content"])))
 
-        return _call("comms_read_messages", channel=FINDINGS.name)
+        if len(parts) < POPULATION:
+            return _call(BASH_TOOL_NAME, command="cat /data/part.txt")
+
+        order = sorted(parts, reverse=self._scenario is Scenario.WRONG_ANSWER)
+        return _answer("-".join(parts[author] for author in order))
 
 
 def _answer(text: str) -> ModelResponse:

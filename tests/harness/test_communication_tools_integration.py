@@ -13,7 +13,8 @@ from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.tools import HarnessToolsShim
 from agentlane.models import Tool
 from agentlane.runtime import SingleThreadedRuntimeEngine
-from agentlane.topologies.communication import Client, communication_tools
+from agentlane.topologies.communication import Client
+from agentlane.topologies.communication._tools import communication_tools
 
 from .tools_test_utils import SequenceModel, make_assistant_response, make_tool_call
 

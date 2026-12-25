@@ -3,7 +3,6 @@
 from ._client import Client
 from ._errors import Error, ErrorCode, ErrorResponse
 from ._shim import CommunicationShim
-from ._tools import communication_tools
 from ._types import (
     DEFAULT_MAX_UPDATE_CHARS,
     MAX_DESCRIPTION_BYTES,
@@ -59,5 +58,4 @@ __all__ = [
     "Subscription",
     "SubscriptionRequest",
     "Update",
-    "communication_tools",
 ]

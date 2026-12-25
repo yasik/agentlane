@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ from agentlane.harness import (
     RunState,
     Task,
 )
-from agentlane.harness.shims import Shim
+from agentlane.harness.shims import PreparedTurn, Shim
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.models import (
     MessageDict,
@@ -46,7 +47,12 @@ from agentlane.topologies import (
     create_peer,
     run_swarm,
 )
-from agentlane.topologies.communication import Channel, Client, Error
+from agentlane.topologies.communication import (
+    Channel,
+    Client,
+    CommunicationShim,
+    Error,
+)
 from agentlane.tracing import Span
 
 _CHANNELS = [
@@ -101,7 +107,7 @@ async def fixture_client(tmp_path: Path) -> AsyncGenerator[Client]:
             yield client
 
 
-def _call(name: str, **arguments: str) -> ModelResponse:
+def _call(name: str, /, **arguments: object) -> ModelResponse:
     return make_assistant_response(
         None,
         tool_calls=[
@@ -112,12 +118,12 @@ def _call(name: str, **arguments: str) -> ModelResponse:
     )
 
 
-def _peers(model: Model[ModelResponse]) -> list[AgentDescriptor]:
+def _peers(model: Model[ModelResponse], count: int = 2) -> list[AgentDescriptor]:
     return [
         AgentDescriptor(
             name=f"peer-{number}", model=model, tools=Tools(tools=(echo_tool("echo"),))
         )
-        for number in (1, 2)
+        for number in range(1, count + 1)
     ]
 
 
@@ -161,6 +167,7 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     peers = [
         AgentDescriptor(
             name=name,
+            description="Reads the logs." if name == "peer-1" else None,
             model=model,
             instructions=f"Publish in out/{name}.",
             tools=Tools(tools=(echo_tool("echo"),)),
@@ -201,13 +208,142 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     # Each peer keeps its own configuration, but cannot start helpers.
     system = str(model.requests["peer-2"][0][0]["content"])
     assert "one of 2 equal agents" in system
-    assert (
-        "share these channels:\n- findings: Verified results.\n- general\n\nRead"
-        in system
-    )
+    assert "The other agents are:\n- peer-1: Reads the logs.\n\n" in system
+    assert "channels:\n- findings: Verified results.\n- general\n\n" in system
+    assert "you get a <board_update> when there is something new" in system
     assert "Publish in out/peer-2." in system
     assert {"echo", "comms_post_message"} <= model.tool_names["peer-2"]
     assert DEFAULT_AGENT_TOOL_NAME not in model.tool_names["peer-2"]
+
+
+@pytest.mark.asyncio
+async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> None:
+    def board(name: str) -> str:
+        """Return all updates that a peer has at its current step."""
+        contents = [str(item.get("content")) for item in model.requests[name][-1]]
+        return "\n".join(text for text in contents if text.startswith("<board_update>"))
+
+    async def peer_1(call: int) -> ModelResponse:
+        # Open a channel for the issue, and ask one peer for help.
+        if call == 0:
+            return _call(
+                "comms_create_channel", name="units", description="Is B in mg?"
+            )
+        if call == 1:
+            return _call(
+                "comms_post_message",
+                channel="units",
+                body="Can you check B?",
+                mentions=["peer-2"],
+            )
+
+        # Work until the reply arrives, then tell the result to all peers.
+        if "B is in ug." not in board("peer-1"):
+            return _echo("other work")
+        if "Conclusion" not in str(model.requests["peer-1"][-1]):
+            return _call(
+                "comms_post_message", channel="findings", body="Conclusion: ug."
+            )
+        return make_assistant_response("ug")
+
+    async def peer_2(call: int) -> ModelResponse:
+        del call
+        updates = board("peer-2")
+        if "Conclusion: ug." in updates:
+            return make_assistant_response("ug")
+        if "Can you check B?" in updates and "B is in ug." not in str(
+            model.requests["peer-2"][-1]
+        ):
+            return _call("comms_post_message", channel="units", body="B is in ug.")
+        return _echo("other work")
+
+    async def peer_3(call: int) -> ModelResponse:
+        del call
+        if "Conclusion: ug." in board("peer-3"):
+            return make_assistant_response("ug")
+        return _echo("other work")
+
+    model = _PeerModel({"peer-1": peer_1, "peer-2": peer_2, "peer-3": peer_3})
+    result = await run_swarm(
+        "Compare the sources.",
+        _peers(model, count=3),
+        communication=client,
+        channels=_CHANNELS,
+        timeout=10,
+    )
+    assert result.error is None
+    assert [peer.output for peer in result.peers.values()] == ["ug"] * 3
+
+    # The mention reached a peer that does not subscribe to the new channel.
+    asked = board("peer-2")
+    assert "<mentions>" in asked
+    assert asked.count("Can you check B?") == 1
+
+    # The third peer learned that the channel exists, but got no text from it.
+    # The conclusion reached it through a channel of the setup.
+    informed = board("peer-3")
+    assert '<channel name="units" creator="peer-1">Is B in mg?</channel>' in informed
+    assert "check B" not in informed and "B is in ug." not in informed
+    assert "<subscribed_channels>" in informed
+
+
+@pytest.mark.asyncio
+async def test_mention_needs_the_name_of_a_peer(client: Client) -> None:
+    async def mention_nobody(call: int) -> ModelResponse:
+        if call == 0:
+            return _call(
+                "comms_post_message", channel="general", body="Help", mentions=["bob"]
+            )
+        return make_assistant_response("Done.")
+
+    model = _PeerModel({"peer-1": mention_nobody, "peer-2": _answer_at_once})
+    await run_swarm("Answer.", _peers(model), communication=client, channels=_CHANNELS)
+
+    assert "Known agents: peer-1, peer-2" in str(model.requests["peer-1"][1])
+    assert await client.read_messages("general") == []
+
+
+@pytest.mark.asyncio
+async def test_swarm_limits_the_size_of_an_update(client: Client) -> None:
+    await client.create_channel("general", subscribers=["peer-1"])
+    await client.post_message("general", author="peer-9", body="A long backlog.")
+
+    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+    await run_swarm(
+        "Answer.",
+        _peers(model),
+        communication=client,
+        channels=_CHANNELS,
+        max_update_chars=1,
+    )
+
+    request = str(model.requests["peer-1"][0])
+    assert "<truncated>" in request
+    assert "A long backlog." not in request
+
+
+@pytest.mark.asyncio
+async def test_shim_of_the_caller_sees_the_update(client: Client) -> None:
+    seen: list[str] = []
+
+    class ReadHistory(Shim):
+        @property
+        def name(self) -> str:
+            return "read-history"
+
+        async def prepare_request(self, turn: PreparedTurn) -> None:
+            seen.append(str(turn.run_state.history))
+
+    await client.create_channel("general", subscribers=["peer-1"])
+    await client.post_message("general", author="peer-9", body="Sensor 4 lies.")
+
+    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+    peers = _peers(model)
+    peers[0].shims = (ReadHistory(),)
+    await run_swarm("Answer.", peers, communication=client, channels=_CHANNELS)
+
+    # A compaction shim must count the update that the next request contains.
+    assert "Sensor 4 lies." in seen[0]
 
 
 @pytest.mark.asyncio
@@ -438,8 +574,8 @@ async def test_peer_keeps_its_own_instructions(client: Client) -> None:
 
     # The caller's text follows the guide that names the peer.
     prompts = [str(model.requests[peer.name][0][0]["content"]) for peer in peers]
-    assert "until you have it.\n\nKeep {{ name }} as text." in prompts[0]
-    assert "until you have it.\n\nCheck logs first." in prompts[1]
+    assert "can read it.\n\nKeep {{ name }} as text." in prompts[0]
+    assert "can read it.\n\nCheck logs first." in prompts[1]
 
 
 @pytest.mark.asyncio
@@ -557,9 +693,25 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
             "Answer.", peers, communication=client, channels=_CHANNELS, timeout=0
         )
     with pytest.raises(ValueError, match="at least 2 peers"):
+        create_peer(peers[0], peers=peers[:1], communication=client, channels=_CHANNELS)
+    with pytest.raises(ValueError, match="unique"):
         create_peer(
             peers[0],
-            population=1,
+            peers=[peers[0], peers[0]],
+            communication=client,
+            channels=_CHANNELS,
+        )
+    with pytest.raises(ValueError, match="its own CommunicationShim"):
+        create_peer(
+            replace(peers[0], shims=(CommunicationShim(client, agent="peer-1"),)),
+            peers=peers,
+            communication=client,
+            channels=_CHANNELS,
+        )
+    with pytest.raises(ValueError, match="include the peer itself"):
+        create_peer(
+            AgentDescriptor(name="peer-3"),
+            peers=peers,
             communication=client,
             channels=_CHANNELS,
         )
@@ -568,6 +720,7 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
 @pytest.mark.asyncio
 async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> None:
     posted = asyncio.Event()
+    peers = [AgentDescriptor(name="peer-1"), AgentDescriptor(name="peer-2")]
 
     async def peer_1(call: int) -> ModelResponse:
         if call == 0:
@@ -576,12 +729,12 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
         return make_assistant_response("Answer one.")
 
     async def peer_2(call: int) -> ModelResponse:
-        # A long run must keep its tools until the last read.
+        # A long run must keep its tools until its last step.
         if call < 12:
             return _echo(f"step {call}")
         if call == 12:
             await posted.wait()
-            return _call("comms_read_messages", channel="general")
+            return _echo("last step")
         return make_assistant_response("Answer two.")
 
     async def run_peer(
@@ -594,9 +747,9 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
                 AgentDescriptor(
                     name=name, model=model, tools=Tools(tools=(echo_tool("echo"),))
                 ),
-                population=2,
+                peers=peers,
                 communication=client,
-                channels=await client.list_channels(),
+                channels=_CHANNELS,
                 hooks=limit,
             )
             return model, limit, await agent.run("Explain the conflict.")
@@ -606,7 +759,9 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
         async with Client(server.url) as client:
             for channel in _CHANNELS:
                 await client.create_channel(
-                    channel.name, description=channel.description
+                    channel.name,
+                    description=channel.description,
+                    subscribers=[peer.name for peer in peers],
                 )
 
         (_, limit_1, result_1), (model_2, limit_2, result_2) = await asyncio.wait_for(
@@ -637,9 +792,10 @@ async def test_separate_peer_stops_at_its_own_limit(client: Client) -> None:
             self.calls += 1
 
     limit, hooks = ModelCallLimit(3), CountedCalls()
+    peers = _peers(_PeerModel({"peer-1": endless_work}))
     peer = create_peer(
-        _peers(_PeerModel({"peer-1": endless_work}))[0],
-        population=2,
+        peers[0],
+        peers=peers,
         communication=client,
         channels=_CHANNELS,
         hooks=[limit, hooks],
