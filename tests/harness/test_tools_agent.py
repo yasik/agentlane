@@ -1,11 +1,18 @@
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
 
-from agentlane.harness import AgentDescriptor, Runner
+from agentlane.harness import (
+    Agent,
+    AgentDescriptor,
+    Runner,
+    RunnerHooks,
+    RunState,
+    Task,
+)
 from agentlane.harness._handoff import (
     default_agent_tool_instructions,
     delegated_result_text,
@@ -298,6 +305,59 @@ def test_agent_tool_supports_parallel_spawned_agents() -> None:
 
         assert result.final_output == "Both helpers finished."
         assert set(child_model.tasks) == {"Handle alpha.", "Handle beta."}
+
+    asyncio.run(scenario())
+
+
+def test_parallel_helpers_keep_their_own_configuration() -> None:
+    """Each parallel call runs the helper that it named, with its own task."""
+
+    class RecordHelpers(RunnerHooks):
+        def __init__(self) -> None:
+            self.tasks_by_name: dict[str, object] = {}
+
+        async def on_agent_start(self, task: Task, state: RunState) -> None:
+            if task.parent_task_id is not None:
+                name = cast(Agent, task).name
+                self.tasks_by_name[name] = state.history[-1]
+
+    async def scenario() -> None:
+        parent_model = SequenceModel(
+            [
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[
+                        make_tool_call(
+                            tool_id=f"call_{name}",
+                            name="agent",
+                            arguments=f'{{"name":"{name}","task":"task for {name}"}}',
+                        )
+                        for name in ("alice", "bob")
+                    ],
+                ),
+                make_assistant_response(content="Both are done."),
+            ]
+        )
+        child_model = SequenceModel(
+            [make_assistant_response(content="done") for _ in range(2)]
+        )
+        hooks = RecordHelpers()
+        agent = DefaultAgent(
+            hooks=hooks,
+            descriptor=AgentDescriptor(
+                name="Manager",
+                model=parent_model,
+                tools=Tools(tools=[], parallel_tool_calls=True),
+                shims=(HarnessToolsShim((agent_tool(model=child_model),)),),
+            ),
+        )
+
+        await agent.run("Delegate two tasks")
+
+        assert hooks.tasks_by_name == {
+            "alice": "task for alice",
+            "bob": "task for bob",
+        }
 
     asyncio.run(scenario())
 
