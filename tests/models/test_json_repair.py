@@ -1,5 +1,6 @@
 """Tests for JSON repair helpers."""
 
+import json
 from typing import Any, cast
 
 from agentlane.models import parse_json_dict
@@ -208,27 +209,39 @@ def test_none_input() -> None:
     assert parse_json_dict("\n\n") is None
 
 
+def test_valid_json_keeps_escaped_backslashes() -> None:
+    """Repair must not read a backslash and a letter as a newline or a tab."""
+    content = {
+        "path": r"C:\new\table",
+        "pattern": r"\n+|\t",
+        "nested": {"formula": r"\nu"},
+    }
+
+    assert parse_json_dict(json.dumps(content)) == content
+    assert parse_json_dict(f"```json\n{json.dumps(content)}\n```") == content
+
+
 def test_double_escaped_newlines() -> None:
-    r"""Double-escaped newlines should normalize to actual newlines."""
-    json_str = '{"text": "line1\\\\nline2"}'
+    r"""Repair of invalid JSON should normalize double-escaped newlines."""
+    json_str = '{text: "line1\\\\nline2"}'
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert result == {"text": "line1\nline2"}
 
-    json_str = '{"text": "line1\\\\nline2\\\\nline3"}'
+    json_str = '{text: "line1\\\\nline2\\\\nline3"}'
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert result == {"text": "line1\nline2\nline3"}
 
-    json_str = '{"text": "Hello\\\\n\\\\nWorld"}'
+    json_str = '{text: "Hello\\\\n\\\\nWorld"}'
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert result == {"text": "Hello\n\nWorld"}
 
 
 def test_double_escaped_tabs() -> None:
-    r"""Double-escaped tabs should normalize to actual tabs."""
-    json_str = '{"text": "col1\\\\tcol2\\\\tcol3"}'
+    r"""Repair of invalid JSON should normalize double-escaped tabs."""
+    json_str = '{text: "col1\\\\tcol2\\\\tcol3"}'
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert result == {"text": "col1\tcol2\tcol3"}
@@ -257,7 +270,7 @@ def test_raw_carriage_returns_in_strings() -> None:
 
 def test_code_blocks_with_newlines_in_strings() -> None:
     """Markdown code blocks inside JSON string values should preserve newlines."""
-    json_str = '{"text": "```python\\\\nprint(\'hello\')\\\\n```"}'
+    json_str = "{text: \"```python\\\\nprint('hello')\\\\n```\"}"
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert "```python" in result["text"]
@@ -274,7 +287,7 @@ def test_code_blocks_with_newlines_in_strings() -> None:
 def test_real_world_llm_output_double_escaped() -> None:
     """Real-world double-escaped LLM output should normalize correctly."""
     json_str = (
-        '{"text": "consider targeted nutritional strategies.\\\\n\\\\n* '
+        '{text: "consider targeted nutritional strategies.\\\\n\\\\n* '
         "**Reduced albumin synthesis (moderate strength)**: Albumin below "
         'optimal suggests a mild reduction."}'
     )
@@ -286,7 +299,7 @@ def test_real_world_llm_output_double_escaped() -> None:
 
 def test_real_world_llm_output_code_blocks() -> None:
     """Code blocks embedded in LLM JSON should retain their structure."""
-    json_str = '{"analysis": "```\\\\nA mild hepatic synthetic shift\\\\n```"}'
+    json_str = '{analysis: "```\\\\nA mild hepatic synthetic shift\\\\n```"}'
     result = parse_json_dict(json_str)
     assert isinstance(result, dict)
     assert "```" in result["analysis"]

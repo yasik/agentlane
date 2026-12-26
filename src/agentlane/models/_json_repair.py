@@ -3,6 +3,7 @@
 
 """This module provides utilities for parsing JSON strings into dictionaries."""
 
+import json
 import re
 from typing import Any, cast
 
@@ -30,6 +31,9 @@ def parse_json_dict(maybe_json_str: str) -> dict[str, Any] | None:
     """Parse the input string into a dictionary. If the input string is not a valid JSON string,
     we will try to repair it. If repair fails, we will return None.
 
+    Repair can change string content, for example an escaped backslash before
+    ``n``, so valid JSON keeps its escapes.
+
     Args:
         maybe_json_str: The input string to parse.
 
@@ -50,14 +54,22 @@ def parse_json_dict(maybe_json_str: str) -> dict[str, Any] | None:
     if not _looks_like_json(maybe_json_str):
         return None
 
+    # Decode valid JSON as it is, before any step that can change its strings.
+    try:
+        valid_json: object = json.loads(maybe_json_str)
+    except ValueError:
+        pass
+    else:
+        if isinstance(valid_json, dict):
+            return _decode_nested_json(cast(dict[str, Any], valid_json))
+
     # Sanitize the JSON string (order matters!):
     # 1. First escape raw newlines inside strings (converts literal \n to \\n)
     # 2. Then fix double-escaped newlines (converts \\\\n to \\n)
     sanitized = _escape_raw_newlines_in_strings(maybe_json_str)
     sanitized = _fix_double_escaped_newlines(sanitized)
 
-    # Try to parse the content as JSON first, assuming it's a string. If it's
-    # a full valid JSON object or array, we'll return it as is.
+    # Try the relaxed parser on the sanitized content.
     parsed_dict: dict[str, Any] | None = _parse_from_json_str(sanitized)
     if parsed_dict is not None:
         return parsed_dict
@@ -81,56 +93,56 @@ def _maybe_unescape_json(input_str: str) -> str:
     return input_str
 
 
+def _decode_nested_json(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Decode top-level string values that contain a JSON object or array."""
+    for key, value in parsed.items():
+        if isinstance(value, str):
+            # Clean the value by stripping whitespace and trailing commas/semicolons
+            # to handle cases like '[{"key": "value"}],'
+            cleaned_value = value.strip().rstrip(",;").strip()
+            if (cleaned_value.startswith("{") and cleaned_value.endswith("}")) or (
+                cleaned_value.startswith("[")
+                and cleaned_value.endswith("]")
+                and _looks_like_json_array(cleaned_value)
+            ):
+                try:
+                    # Try parsing the cleaned value
+                    parsed[key] = _decode_relaxed_json(cleaned_value)
+                except Exception:
+                    fixed_value = cleaned_value  # Initialize before try
+                    try:
+                        # Fix string values inside the inner JSON
+                        fixed_value = _double_escape_string_values_only(cleaned_value)
+                        parsed[key] = _decode_relaxed_json(fixed_value)
+                    except Exception:
+                        # Final fallback: use json_repair on cleaned value
+                        repaired = _repair_json(cleaned_value)
+                        # Guard: if json_repair produced a single-element
+                        # list with a primitive, it likely just bracket-
+                        # wrapped a plain string (e.g. "[<=3.00]" -> [3.0]).
+                        # Legitimate nested JSON arrays produce multi-
+                        # element lists or lists containing dicts/lists.
+                        repaired_list: list[Any] = repaired  # type: ignore[assignment]
+                        if not (
+                            isinstance(repaired, list)
+                            and len(repaired_list) == 1
+                            and not isinstance(repaired_list[0], (dict, list))
+                        ):
+                            parsed[key] = repaired
+
+    return parsed
+
+
 def _parse_from_json_str(input_str: str) -> dict[str, Any] | None:
-    """Parse the input string assuming it's a valid JSON string."""
+    """Parse JSON-like content with the relaxed parser."""
 
     def _decode_and_post_process(s: str) -> dict[str, Any] | None:
         """Decode the input string and post-process the result."""
         parsed_value = _decode_relaxed_json(s)
         if not isinstance(parsed_value, dict):
             return None
-        parsed: dict[str, Any] = cast(dict[str, Any], parsed_value)
 
-        # If the value is a string that is a valid JSON object or array,
-        # try to parse it as JSON. We process only the top level keys for now.
-        for key, value in parsed.items():
-            if isinstance(value, str):
-                # Clean the value by stripping whitespace and trailing commas/semicolons
-                # to handle cases like '[{"key": "value"}],'
-                cleaned_value = value.strip().rstrip(",;").strip()
-                if (cleaned_value.startswith("{") and cleaned_value.endswith("}")) or (
-                    cleaned_value.startswith("[")
-                    and cleaned_value.endswith("]")
-                    and _looks_like_json_array(cleaned_value)
-                ):
-                    try:
-                        # Try parsing the cleaned value
-                        parsed[key] = _decode_relaxed_json(cleaned_value)
-                    except Exception:
-                        fixed_value = cleaned_value  # Initialize before try
-                        try:
-                            # Fix string values inside the inner JSON
-                            fixed_value = _double_escape_string_values_only(
-                                cleaned_value
-                            )
-                            parsed[key] = _decode_relaxed_json(fixed_value)
-                        except Exception:
-                            # Final fallback: use json_repair on cleaned value
-                            repaired = _repair_json(cleaned_value)
-                            # Guard: if json_repair produced a single-element
-                            # list with a primitive, it likely just bracket-
-                            # wrapped a plain string (e.g. "[<=3.00]" -> [3.0]).
-                            # Legitimate nested JSON arrays produce multi-
-                            # element lists or lists containing dicts/lists.
-                            repaired_list: list[Any] = repaired  # type: ignore[assignment]
-                            if not (
-                                isinstance(repaired, list)
-                                and len(repaired_list) == 1
-                                and not isinstance(repaired_list[0], (dict, list))
-                            ):
-                                parsed[key] = repaired
-
-        return parsed
+        return _decode_nested_json(cast(dict[str, Any], parsed_value))
 
     try:
         return _decode_and_post_process(input_str)

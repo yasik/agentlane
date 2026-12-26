@@ -170,7 +170,7 @@ class OutputSchema(OutputSchemaBase[OutT_co]):
         Args:
             json_str: The JSON string to validate.
             strict: Whether to validate the JSON string in strict mode.
-                - strict=False (default, recommended): Uses JSON repair to handle common LLM output
+                - strict=False (default, recommended): Repairs invalid JSON to handle common LLM output
                   issues like unquoted keys, internal quotes, raw/over-escaped newlines, and
                   markdown code blocks. Also searches for nested matching objects when the
                   top-level doesn't match the schema.
