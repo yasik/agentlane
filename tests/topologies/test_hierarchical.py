@@ -16,6 +16,7 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
+    RESTRICT_TOOLS,
     AgentDescriptor,
     ModelCallLimit,
     RunnerHooks,
@@ -91,12 +92,45 @@ class _Script(Model[ModelResponse]):
         return [tool.name for tool in self.tools.normalized_tools] if self.tools else []
 
 
+class _Models:
+    """Give each model name in a Markdown file its script."""
+
+    def __init__(self, **models: Model[ModelResponse]) -> None:
+        self._models = models
+
+    def resolve(
+        self, model_spec: str, *, model_args: dict[str, Any]
+    ) -> Model[ModelResponse]:
+        del model_args
+        return self._models[model_spec]
+
+
 def _call(name: str, /, **arguments: object) -> ModelResponse:
     return make_assistant_response(
         None,
         tool_calls=[
             make_tool_call(tool_id="call", name=name, arguments=json.dumps(arguments))
         ],
+    )
+
+
+def _hold(started: asyncio.Event, stopped: asyncio.Event) -> _Step:
+    """Return a model call that waits until the hierarchy cancels it."""
+
+    async def hold() -> ModelResponse:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+        raise AssertionError("The hierarchy must cancel this call.")
+
+    return hold
+
+
+def _tools_shim(*names: str, name: str = "tools") -> HarnessToolsShim:
+    return HarnessToolsShim(
+        [HarnessToolDefinition(tool=echo_tool(tool)) for tool in names], name=name
     )
 
 
@@ -222,14 +256,13 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
         shims=[HarnessToolsShim((agent_tool(), plot))],
     )
     review = create_role("review", "Finds gaps.", model=review_model)
-    search = HarnessToolDefinition(tool=echo_tool("search"))
     hierarchy = create_hierarchical(
         lead_model,
         communication=client,
         channels=_CHANNELS,
         instructions="Write one page.",
         shared_tools=[echo_tool("read")],
-        shared_shims=[HarnessToolsShim((search,), name="shared")],
+        shared_shims=[_tools_shim("search", name="shared")],
     ).add_roles(analysis, review)
     await _run(hierarchy)
 
@@ -271,6 +304,121 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
         )
         assert "use the delegate tool" in agent.system
         assert DEFAULT_AGENT_TOOL_NAME not in agent.tool_names
+
+
+@pytest.mark.asyncio
+async def test_markdown_file_describes_a_role(client: Client, tmp_path: Path) -> None:
+    path = tmp_path / "role.md"
+    path.write_text(
+        "---\nname: statistics\ndescription: Checks numbers.\nmodel: worker\n---\n"
+        "# How you work\n\nUse exact values.\n"
+    )
+    model = _Script("Checked.")
+    lead = _Script(_delegate(("statistics", "Go.")), "Done.")
+    role = Role.from_markdown(path, model_resolver=_Models(worker=model))
+    await _run(_hierarchy(client, lead, role))
+
+    # All agents read the description. Only the role reads the text of the file.
+    assert "- statistics: Checks numbers.\n" in lead.system
+    assert "\n# How you work\n\nUse exact values.\n</instructions>" in model.system
+    assert "Use exact values" not in lead.system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("", {"read", "write", "find", "bash"}),
+        ("tools: [read, find, unknown]", {"read", "find"}),
+        ("tools: []", set[str]()),
+        ("disallowedTools: [write, bash]", {"read", "find"}),
+    ],
+)
+async def test_markdown_file_selects_the_shared_tools(
+    client: Client, tmp_path: Path, line: str, expected: set[str]
+) -> None:
+    path = tmp_path / "role.md"
+    path.write_text(f"---\nname: analysis\nmodel: worker\n{line}\n---\n")
+    model = _Script(_call("comms_list_channels"), "Listed.")
+    lead = _Script(_delegate(("analysis", "Go.")), "Done.")
+    hierarchy = create_hierarchical(
+        lead,
+        communication=client,
+        channels=_CHANNELS,
+        shared_tools=[echo_tool("read"), echo_tool("write")],
+        shared_shims=[_tools_shim("find", "bash")],
+    ).add_roles(
+        Role.from_markdown(path, model_resolver=_Models(worker=model)),
+        create_role("review", ""),
+    )
+    await _run(hierarchy)
+
+    # The tools of the team are not part of the list. Other agents have no limit.
+    team = {name for name in lead.tool_names if name.startswith("comms_")} | {
+        "delegate"
+    }
+    assert set(model.tool_names) == expected | team
+    assert set(lead.tool_names) == {"read", "write", "find", "bash"} | team
+
+
+@pytest.mark.asyncio
+async def test_role_without_the_delegate_tool_does_not_read_about_it(
+    client: Client, tmp_path: Path
+) -> None:
+    path = tmp_path / "role.md"
+    path.write_text(
+        "---\nname: analysis\nmodel: worker\ndisallowedTools: [delegate]\n---\n"
+    )
+    model = _Script("Ok.")
+    lead = _Script(_delegate(("analysis", "Go.")), "Done.")
+    hierarchy = create_hierarchical(
+        lead, communication=client, channels=_CHANNELS
+    ).add_roles(
+        Role.from_markdown(path, model_resolver=_Models(worker=model)),
+        create_role("review", ""),
+    )
+    await _run(hierarchy)
+
+    assert "use the delegate tool" in lead.system
+    assert "delegate" not in model.system
+    assert "delegate" not in model.tool_names
+
+
+@pytest.mark.asyncio
+async def test_limited_role_keeps_its_own_tools(client: Client) -> None:
+    async def write() -> str:
+        """Own tool."""
+        return ""
+
+    async def bash() -> str:
+        """Own tool."""
+        return ""
+
+    model = _Script("Ok.")
+    own_write, own_bash = Tool.from_function(write), Tool.from_function(bash)
+    role = Role(
+        AgentDescriptor(
+            name="analysis",
+            model=model,
+            tools=RESTRICT_TOOLS.only("read", tools=Tools(tools=[own_write])),
+            shims=[HarnessToolsShim([HarnessToolDefinition(tool=own_bash)])],
+        )
+    )
+    hierarchy = create_hierarchical(
+        _Script(_delegate(("analysis", "Go.")), "Done."),
+        communication=client,
+        channels=_CHANNELS,
+        shared_tools=[echo_tool("read"), echo_tool("write")],
+        shared_shims=[_tools_shim("find", "bash", name="shared")],
+    ).add_roles(role)
+    await _run(hierarchy)
+
+    # Its own `write` and `bash` replace the shared ones that it cannot use.
+    assert model.tools is not None
+    tools = {tool.name: tool for tool in model.tools.normalized_tools}
+    assert tools["write"] is own_write
+    assert tools["bash"] is own_bash
+    assert "read" in tools and "find" not in tools
 
 
 @pytest.mark.asyncio
@@ -444,14 +592,6 @@ async def test_failed_task_does_not_block_the_other_direction(client: Client) ->
 async def test_failed_coordinator_stops_the_roles(client: Client) -> None:
     started, stopped = asyncio.Event(), asyncio.Event()
 
-    async def hold() -> ModelResponse:
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.set()
-        raise AssertionError("The hierarchy must cancel this call.")
-
     async def fail() -> str:
         """Fail while the role works."""
         await started.wait()
@@ -466,7 +606,7 @@ async def test_failed_coordinator_stops_the_roles(client: Client) -> None:
         _delegate(("analysis", "Again.")),
         "Done.",
     )
-    analysis = _Script(hold, "Ok.")
+    analysis = _Script(_hold(started, stopped), "Ok.")
     hierarchy = create_hierarchical(
         lead,
         communication=client,
@@ -485,15 +625,7 @@ async def test_failed_coordinator_stops_the_roles(client: Client) -> None:
 async def test_cancellation_stops_active_and_queued_work(client: Client) -> None:
     started, stopped = asyncio.Event(), asyncio.Event()
 
-    async def hold() -> ModelResponse:
-        started.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            stopped.set()
-        raise AssertionError("The hierarchy must cancel this call.")
-
-    analysis = _Script(hold, "Later.")
+    analysis = _Script(_hold(started, stopped), "Later.")
     lead = _Script(
         _delegate(("analysis", "First."), ("analysis", "Second.")),
         _delegate(("analysis", "Again.")),

@@ -9,16 +9,22 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field
 
 from agentlane.harness import (
+    INHERIT_TOOLS,
     AgentDescriptor,
     RunnerHooks,
     RunResult,
     RunState,
     Task,
     coerce_runner_hooks,
+    inherited_tool_names,
     resolve_tools,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import Shim
+from agentlane.harness.agents.definitions import (
+    ModelResolver,
+    descriptor_from_markdown,
+)
+from agentlane.harness.shims import ExcludeToolsShim, LimitToolsShim, Shim
 from agentlane.models import (
     Model,
     ModelResponse,
@@ -127,7 +133,52 @@ class _Manager:
 
 
 class Role(_Manager):
-    """One declared role and the roles that report to it. See `create_role`."""
+    """One declared role and the roles that report to it.
+
+    Use `create_role` to describe a role in code, and `from_markdown` to load it
+    from a file.
+    """
+
+    @classmethod
+    def from_markdown(
+        cls, path: str | Path, *, model_resolver: ModelResolver | None = None
+    ) -> Self:
+        """Load a role from a Markdown agent file.
+
+        The file describes one role. Build the tree in code, so that the same
+        file can be part of different teams:
+
+        ```python
+        analysis = Role.from_markdown("roles/analysis.md").add_roles(
+            Role.from_markdown("roles/statistics.md"),
+        )
+        ```
+
+        All agents read the `name` and the `description` of the file. Only this
+        role reads the text after the frontmatter, as its instructions. Always
+        set `name`: a role without one gets a random name, so a new hierarchy
+        cannot continue its conversation.
+
+        If the file has a `tools` list, the role gets only these tools from the
+        shared tools and shared shims. The list does not affect the `delegate`
+        tool and the channel tools. `disallowedTools` removes each tool that it
+        names.
+
+        Args:
+            path: Path of the file.
+            model_resolver: Creates the model client for the `model` of the file.
+                Without a resolver or a `model`, the role uses the model of the
+                agent that it reports to.
+
+        Returns:
+            The role, to pass to `add_roles` of a hierarchy or of another role.
+
+        Raises:
+            FileNotFoundError: If the file does not exist.
+            agentlane.harness.agents.definitions.AgentFileError: If the file has
+                no valid frontmatter.
+        """
+        return cls(descriptor_from_markdown(path, model_resolver=model_resolver))
 
 
 class Hierarchy(_Manager):
@@ -221,11 +272,27 @@ class Hierarchy(_Manager):
             name for name in self._descriptors if name not in (self._name, agent.name)
         ]
 
+        # A Markdown role can remove the tool with `disallowedTools`. The prompt must
+        # not explain it then.
+        if any(
+            isinstance(shim, ExcludeToolsShim)
+            and _DELEGATE_TOOL_NAME in shim.excluded_names
+            for shim in agent.shims or ()
+        ):
+            targets = []
+
+        # The tool policy of a role selects from the shared tools and shims.
+        shared_tools, shared_shims = self._shared_tools, self._shared_shims
+        allowed = inherited_tool_names(agent.tools)
+        if allowed is not None:
+            shared_tools = tuple(tool for tool in shared_tools if tool.name in allowed)
+            shared_shims = tuple(LimitToolsShim(shim, allowed) for shim in shared_shims)
+
         own_tools = resolve_tools(agent.tools) or Tools(tools=())
         tools = replace(
             own_tools,
             tools=(
-                *self._shared_tools,
+                *shared_tools,
                 *own_tools.normalized_tools,
                 *([self._delegate_tool(agent.name, targets)] if targets else []),
             ),
@@ -255,7 +322,7 @@ class Hierarchy(_Manager):
                 agent,
                 instructions=instructions,
                 tools=tools,
-                shims=(*self._shared_shims, *(agent.shims or ())),
+                shims=(*shared_shims, *(agent.shims or ())),
             ),
             communication=self._communication,
             known_agents=list(self._descriptors),
@@ -360,7 +427,9 @@ def create_role(
     tools: Sequence[ToolSpec[Any]] = (),
     shims: Sequence[Shim] = (),
 ) -> Role:
-    """Describe one role of a hierarchy.
+    """Describe one role of a hierarchy in code.
+
+    To load a role from a Markdown file, use `Role.from_markdown`.
 
     Use `add_role` or `add_roles` on the result to add the roles that report to
     it. Both return the same role, so calls chain:
@@ -399,7 +468,7 @@ def create_role(
             description=definition,
             model=model,
             instructions=instructions,
-            tools=Tools(tools=tools),
+            tools=INHERIT_TOOLS.with_tools(Tools(tools=tools)),
             shims=shims,
         )
     )
@@ -460,8 +529,9 @@ def create_hierarchical(
             them and subscribes all agents. A channel that already exists keeps
             its messages. Agents can create more channels.
         instructions: Instructions that only the coordinator gets.
-        shared_tools: Tools that all agents get. The model can call several tools
-            at the same time. For the harness base tools, put a
+        shared_tools: Tools that all agents get, if the Markdown file or the
+            descriptor of a role does not limit them. The model can call several
+            tools at the same time. For the harness base tools, put a
             `HarnessToolsShim` in `shared_shims`.
         shared_shims: Shims that all agents get, for example a `CompactionShim`
             for long conversations.
