@@ -711,6 +711,28 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
 
 
 @pytest.mark.asyncio
+async def test_peer_keeps_the_limits_of_its_tools(client: Client) -> None:
+    async def script(call: int) -> ModelResponse:
+        return _echo("step") if call == 0 else make_assistant_response("Answer.")
+
+    model = _PeerModel({"peer-1": script})
+    peer = AgentDescriptor(
+        name="peer-1",
+        model=model,
+        tools=Tools(tools=[echo_tool("echo")], max_tool_round_trips=1),
+    )
+    agent = create_peer(
+        peer,
+        peers=[peer, AgentDescriptor(name="peer-2")],
+        communication=client,
+        channels=_CHANNELS,
+    )
+    await agent.run("Explain the conflict.")
+
+    assert model.tool_names["peer-1"] == set()
+
+
+@pytest.mark.asyncio
 async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> None:
     posted = asyncio.Event()
     peers = [AgentDescriptor(name="peer-1"), AgentDescriptor(name="peer-2")]

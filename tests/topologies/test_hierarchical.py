@@ -16,6 +16,7 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
+    AgentDescriptor,
     ModelCallLimit,
     RunnerHooks,
     RunState,
@@ -524,9 +525,26 @@ async def test_long_task_keeps_its_tools(client: Client) -> None:
     role = create_role("analysis", "", model=analysis, tools=[echo_tool("echo")])
     await _run(_hierarchy(client, lead, role))
 
-    # The defaults of 10 tool round trips and 128 turns must not end the work.
+    # The default of 128 turns must not end the work.
     assert lead.conversation[-1] == "Long answer."
     assert "echo" in analysis.tool_names
+
+
+@pytest.mark.asyncio
+async def test_role_keeps_the_limits_of_its_tools(client: Client) -> None:
+    analysis = _Script(_call("echo", text="step"), "Short answer.")
+    lead = _Script(_delegate(("analysis", "Go.")), "Done.")
+    role = Role(
+        AgentDescriptor(
+            name="analysis",
+            model=analysis,
+            tools=Tools(tools=[echo_tool("echo")], max_tool_round_trips=1),
+        )
+    )
+    await _run(_hierarchy(client, lead, role))
+
+    assert lead.conversation[-1] == "Short answer."
+    assert analysis.tool_names == []
 
 
 @pytest.mark.asyncio

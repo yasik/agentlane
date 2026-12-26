@@ -403,8 +403,9 @@ because it can contain ephemeral messages.
 `turn_count` counts turns _started_, not completed: the runner increments it at
 the start of each turn, before shims prepare the turn and before the model is
 called. While turn N is being prepared or executed, `turn_count` is `N`, so the
-first turn observes `turn_count == 1`; after the run finishes it equals the
-total number of turns that ran (`RunResult.turn_count` is this final value).
+first turn observes `turn_count == 1`. A later run of the same conversation
+continues the count, so after a run finishes, `RunResult.turn_count` is the
+total number of turns of all completed runs so far.
 Gate first-turn logic on `turn_count == 1` rather than reading it as a
 completed-turns count.
 
@@ -567,7 +568,7 @@ that the hook raises does not replace the run error.
 
 When a run starts more model turns than `max_turns` allows, the runner raises
 `MaxTurnsExceededError`, a `RuntimeError` subclass exported from
-`agentlane.harness`.
+`agentlane.harness`. See [Limit a run](#limit-a-run).
 
 ```python
 from agentlane.harness import RunnerHooks, RunState, Task
@@ -587,6 +588,28 @@ class FailureRecorder(RunnerHooks):
 
 The runner can also add an outer retry layer. That retry is intentionally
 narrow. Provider-specific retries still belong in the model client layer.
+
+### Limit a run
+
+The following settings limit how long an agent works:
+
+| Setting                               | Default | Scope                                    | At the limit                                                   |
+| ------------------------------------- | ------- | ---------------------------------------- | -------------------------------------------------------------- |
+| `Runner(max_turns=...)`               | `128`   | One run, with the agents it hands off to | The run fails with `MaxTurnsExceededError`.                    |
+| `Tools(max_tool_round_trips=...)`     | `None`  | One agent in one run                     | The model gets no more tools and must answer with what it has. |
+| [`ModelCallLimit`](#model-call-limit) | Not set | All agents and runs that use the hook    | The next model call fails with `ModelCallLimitError`.          |
+
+A turn is one model call and the tool calls that it requests. Each run of a
+conversation starts a new count of turns, so a persistent agent can continue for
+any number of runs. For a long task, set a higher `max_turns`.
+
+With `Tools(tool_choice="required")`, the model must call a tool in each turn, so
+it cannot give a final answer. Set `max_tool_round_trips` too. At that limit, the
+model gets no more tools and answers.
+
+`DefaultAgent.run(...)` raises a `RuntimeError` that keeps only the message of
+these errors. To get the error type, use the `on_agent_error` hook or a streamed
+run.
 
 ### Model-call limit
 

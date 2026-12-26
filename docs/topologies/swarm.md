@@ -152,8 +152,8 @@ because a rule for a missing folder does not open the paths below it.
 
 ## Limit the run
 
-Peers can work for many steps, so the swarm removes the turn limit and the limit
-on tool round trips. These arguments control the run:
+Peers can work for many steps, so the swarm removes the turn limit. These
+arguments control the run:
 
 | Argument           | Default | Behavior                                                                                                                                                   |
 | ------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |

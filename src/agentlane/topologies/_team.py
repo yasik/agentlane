@@ -10,11 +10,9 @@ from agentlane.harness import (
     AgentDescriptor,
     Runner,
     RunnerHooks,
-    resolve_tools,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import ExcludeToolsShim
-from agentlane.models import Tools
 
 from .communication import (
     DEFAULT_MAX_UPDATE_CHARS,
@@ -23,8 +21,8 @@ from .communication import (
     CommunicationShim,
 )
 
-_NO_LIMIT = sys.maxsize
-"""Value for harness limits that must not end the work of an agent."""
+_NO_TURN_LIMIT = sys.maxsize
+"""Turn limit of the runner that never ends the work of an agent."""
 
 
 async def create_channels(
@@ -53,8 +51,8 @@ def create_team_agent(
 ) -> DefaultAgent:
     """Create one agent of a team: a peer, a coordinator, or a role.
 
-    The agent gets the channel tools. It has no turn or tool round-trip limit, and
-    no generic `agent` tool.
+    The agent gets the channel tools. It has no turn limit and no generic `agent`
+    tool.
 
     Raises:
         ValueError: If the agent has its own `CommunicationShim`, if its name is
@@ -64,13 +62,6 @@ def create_team_agent(
     # Two of these shims save their position under one key and lose messages.
     if any(isinstance(shim, CommunicationShim) for shim in descriptor.shims or ()):
         raise ValueError(f"{descriptor.name} must not have its own CommunicationShim")
-
-    # After the default of 10 round trips, the harness removes all tools from
-    # the model request, which would end a long run early.
-    tools = replace(
-        resolve_tools(descriptor.tools) or Tools(tools=()),
-        max_tool_round_trips=_NO_LIMIT,
-    )
 
     shims = (
         # Add updates first, so that a compaction shim of the caller counts them.
@@ -86,8 +77,8 @@ def create_team_agent(
     )
 
     return DefaultAgent(
-        descriptor=replace(descriptor, tools=tools, shims=shims),
-        runner=Runner(max_turns=_NO_LIMIT, max_attempts=max_attempts),
+        descriptor=replace(descriptor, shims=shims),
+        runner=Runner(max_turns=_NO_TURN_LIMIT, max_attempts=max_attempts),
         hooks=hooks,
         state_path=state_path,
     )

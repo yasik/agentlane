@@ -178,7 +178,7 @@ class RunnerTask(Protocol):
 
 @dataclass(slots=True)
 class AgentDelegationState:
-    """Process-local guard state for generic spawned agent calls.
+    """Process-local guard state for spawned agent calls and handoffs.
 
     A caller that holds no slot, such as the root agent, waits for a free
     slot. Waiting callers wake in arrival order. A spawned child holds a slot,
@@ -197,6 +197,9 @@ class AgentDelegationState:
     _waiters: deque[asyncio.Future[None]] = field(
         default_factory=deque[asyncio.Future[None]]
     )
+    run_start_turns: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
+    """Turn count at the start of the run, for each agent that continues it
+    after a handoff."""
 
     async def reserve_child(
         self,
@@ -374,6 +377,11 @@ class RunLoop:
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
 
+        # A handoff continues the run of the previous agent and its turn limit.
+        self.run_start_turn = agent_delegation.run_start_turns.get(
+            agent.id, state.turn_count
+        )
+
         # Build the harness retry policy once for models that do not own retries.
         self._retryable_run_once = retry_on_errors(
             max_retries=self.max_attempts,
@@ -447,7 +455,7 @@ class RunLoop:
 
     async def _prepare_turn(self) -> PreparedTurn:
         self.state.turn_count += 1
-        if self.state.turn_count > self.max_turns:
+        if self.state.turn_count - self.run_start_turn > self.max_turns:
             raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
@@ -874,11 +882,10 @@ class RunLoop:
                 "Async call has no permitted local handler.", raw_response=None
             )
 
-        # Check both budgets before reserving a call slot.
+        # Check the call budget before reserving a call slot. A turn without
+        # remaining round trips has no tools, so it cannot reach this check.
         limit = (tools.tool_call_limits or {}).get(name)
-        if (
-            limit is not None and self.tool_call_counts.get(name, 0) >= limit
-        ) or self.tool_round_trips >= tools.max_tool_round_trips:
+        if limit is not None and self.tool_call_counts.get(name, 0) >= limit:
             raise _model_behavior_error(
                 "Async call exceeds the tool budget.", raw_response=None
             )
@@ -1375,28 +1382,34 @@ class RunLoop:
             handoff_descriptor.instructions
         )
 
+        # Let the next agent count its turns from the start of this run.
+        recipient = delegated_agent_id(
+            self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
+        )
+        run_start_turns = self.agent_delegation.run_start_turns
+        run_start_turns[recipient] = self.run_start_turn
+
         # Deliver through the runtime, forwarding events and controls for streamed runs.
-        if self.emit is None:
-            outcome = await self.agent_delivery.send(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                descriptor=handoff_descriptor,
-                run_input=transferred_state,
-                parent_tools=self.runner_task.base_tools,
-            )
-            handoff_result = require_handoff_result(outcome)
-        else:
-            handoff_result = await self.agent_delivery.stream_handoff(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                parent_tools=self.runner_task.base_tools,
-                descriptor=handoff_descriptor,
-                transferred_state=transferred_state,
-                emit=self.emit,
-                control_stream=self.control_stream,
-            )
+        try:
+            if self.emit is None:
+                outcome = await self.agent_delivery.send(
+                    recipient=recipient,
+                    descriptor=handoff_descriptor,
+                    run_input=transferred_state,
+                    parent_tools=self.runner_task.base_tools,
+                )
+                handoff_result = require_handoff_result(outcome)
+            else:
+                handoff_result = await self.agent_delivery.stream_handoff(
+                    recipient=recipient,
+                    parent_tools=self.runner_task.base_tools,
+                    descriptor=handoff_descriptor,
+                    transferred_state=transferred_state,
+                    emit=self.emit,
+                    control_stream=self.control_stream,
+                )
+        finally:
+            del run_start_turns[recipient]
 
         # Adopt the child state so parent cleanup observes the final handoff outcome.
         if handoff_result.run_state is not None:
@@ -1647,7 +1660,8 @@ def _limit_tools(
     if tools.tool_choice == ToolChoice.NONE.value:
         return tools
 
-    if tool_round_trips >= tools.max_tool_round_trips:
+    max_round_trips = tools.max_tool_round_trips
+    if max_round_trips is not None and tool_round_trips >= max_round_trips:
         return replace(tools, tools=(), tool_choice=ToolChoice.NONE.value)
 
     if not tools.tool_call_limits:

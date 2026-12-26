@@ -59,7 +59,7 @@ that own them:
 coordinator and all its helpers together, pass a
 [`ModelCallLimit`](../harness/runner.md#model-call-limit) in `hooks`.
 
-The following example restricts the helper tools, raises the turn, tool, and
+The following example restricts the helper tools, raises the turn and
 retry limits, and saves the coordinator state to a JSON file:
 
 ```python
@@ -71,7 +71,7 @@ agent = create_centralized(
     coordinator_model=lead_model,
     worker_model=worker_model,
     max_population=8,
-    tools=Tools(tools=[read, grep, bash], max_tool_round_trips=400),
+    tools=Tools(tools=[read, grep, bash]),
     worker_tools=RESTRICT_TOOLS.only("read", "grep", "bash"),
     max_turns=400,
     max_attempts=3,
@@ -97,13 +97,6 @@ For the format, see
 [Failed helper runs](../harness/tools/agent.md#failed-helper-runs). To keep the
 full history of a helper that fails, implement `on_agent_error`. It receives
 the helper's working state at the failure.
-
-After 10 tool round trips in one run, the harness removes the tools from the next
-model request, and the agent must answer without them. A round trip is one model
-response with tool calls and the results of these calls. For longer work, set
-`max_tool_round_trips` in the `Tools` that you pass, as in the preceding example.
-A higher `max_turns` alone does not permit more tool work. Helpers that inherit
-the tools use the same limit, but each run has its own count.
 
 The factory does not set a wall-clock limit or a total model-call limit for
 the coordinator and its helpers. For a wall-clock limit, cancel the run

@@ -150,7 +150,6 @@ async def run_demo() -> None:
                     tools=[],
                     tool_choice="auto",
                     parallel_tool_calls=False,
-                    max_tool_round_trips=12,
                 ),
                 shims=(
                     HarnessToolsShim(

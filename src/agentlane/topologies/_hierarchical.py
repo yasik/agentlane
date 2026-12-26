@@ -213,11 +213,12 @@ class Hierarchy(_Manager):
         names = [member.agent.name for member in team]
         targets = [name for name in names[1:] if name != agent.name]
 
-        own_tools = resolve_tools(agent.tools)
-        tools = Tools(
+        own_tools = resolve_tools(agent.tools) or Tools(tools=())
+        tools = replace(
+            own_tools,
             tools=(
                 *self._shared_tools,
-                *(own_tools.normalized_tools if own_tools else ()),
+                *own_tools.normalized_tools,
                 *([self._delegate_tool(agent.name, targets)] if targets else []),
             ),
             parallel_tool_calls=True,
@@ -432,9 +433,9 @@ def create_hierarchical(
     If a role fails, the agent that gave the task gets the type of the error and
     decides what to do. The role continues from its last completed task.
 
-    There is no turn limit and no tool round-trip limit. To limit the model
-    calls, put a `ModelCallLimit` in `hooks`. No agent gets the generic `agent`
-    tool, so the declared roles are the full team.
+    There is no turn limit. To limit the model calls, put a `ModelCallLimit` in
+    `hooks`. No agent gets the generic `agent` tool, so the declared roles are
+    the full team.
 
     Args:
         coordinator_model: Model client of the coordinator, and of each role that

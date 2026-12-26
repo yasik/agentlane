@@ -128,9 +128,9 @@ async def run_swarm(
     endings return a result with the finished answers and the partial work.
     Cancellation of this call stops all peers and propagates.
 
-    Only the timeout applies by default. Peers have no turn limit and no tool
-    round-trip limit, because their work can take many steps. To limit the
-    model calls, put a new `ModelCallLimit` in `hooks` for each run.
+    Only the timeout applies by default. Peers have no turn limit, because their
+    work can take many steps. To limit the model calls, put a new
+    `ModelCallLimit` in `hooks` for each run.
 
     The swarm has no completion protocol: describe rules such as proposals or
     votes in the instructions, or supply tools for them. Messages stay in the
@@ -291,8 +291,7 @@ def create_peer(
 
     The application also gives the same goal to each peer. It owns the timeout,
     the reaction to a failed peer, and the collection of the answers. The peer
-    has no turn limit and no tool round-trip limit, so set a timeout or a
-    `ModelCallLimit`.
+    has no turn limit, so set a timeout or a `ModelCallLimit`.
 
     Args:
         peer: Description of the peer. Its name must be unique in the swarm and
