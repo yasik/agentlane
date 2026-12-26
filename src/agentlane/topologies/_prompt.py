@@ -1,7 +1,7 @@
 """Prompts that the topologies add to their agents."""
 
-from collections.abc import Sequence
-from typing import NamedTuple, TypedDict
+from collections.abc import Mapping, Sequence
+from typing import TypedDict
 
 from agentlane.harness import AgentDescriptor
 from agentlane.models import PromptSpec, PromptTemplate, render_instruction_text
@@ -43,10 +43,12 @@ _CALLER_INSTRUCTIONS = """\
 {%- if instructions %}
 
 
+<instructions>
 {{ instructions }}
+</instructions>
 {%- endif %}
 """
-"""Instructions of the caller, which follow the instructions of the topology."""
+"""Instructions of the caller. The tag separates them from the topology text."""
 
 _PEER_TEMPLATE = PromptTemplate[_PeerValues, str](system_template="""\
 You are {{ name }}, one of {{ others | length + 1 }} equal agents that work on the same goal at the same time. No agent leads the others or sees their final answers. The other agents are:
@@ -58,24 +60,20 @@ You are {{ name }}, one of {{ others | length + 1 }} equal agents that work on t
 """Facts that a peer cannot learn from its tools or from the goal."""
 
 
-class TeamMember(NamedTuple):
-    """One agent of a hierarchy and its place in the tree."""
-
-    agent: AgentDescriptor
-    """Settings of the agent."""
-
-    depth: int
-    """Number of agents above it. The coordinator has none."""
-
-
 class _MemberValues(TypedDict):
     """Values for the system instructions of one agent of a hierarchy."""
 
     name: str
     """Name of the agent, which is also the author of its messages."""
 
-    team: Sequence[TeamMember]
-    """All agents, each one after the agent that it reports to."""
+    lead: str
+    """Name of the agent that leads the team."""
+
+    agents: Mapping[str, AgentDescriptor]
+    """Settings of all agents by name."""
+
+    subordinates: Mapping[str, Sequence[str]]
+    """Names of the roles that report to each agent."""
 
     delegate_tool: str | None
     """Name of the tool that gives work to a role, if the agent has it."""
@@ -88,19 +86,20 @@ class _MemberValues(TypedDict):
 
 
 _MEMBER_TEMPLATE = PromptTemplate[_MemberValues, str](system_template="""\
-{% if name == team[0].agent.name %}
+{% if name == lead %}
 You are {{ name }}. You lead a team of agents that work on one task. Your final answer is the answer of the team.
 {% else %}
 You are {{ name }}, one role in a team of agents that work on one task. Other agents of the team give you your tasks. Your final answer goes to the agent that gave you the task.
 {% endif %}
 
 The team, with each role below the agent that it reports to:
-{% for member in team %}
-{{ "  " * member.depth }}- {{ member.agent.name }}{{ ": " ~ member.agent.description if member.agent.description }}
+{% for member in [lead] recursive %}
+{{ "  " * loop.depth0 }}- {{ member }}{{ ": " ~ agents[member].description if agents[member].description }}
+{{ loop(subordinates[member]) -}}
 {% endfor %}
 
 {% if delegate_tool %}
-To give a task to a role, use the {{ delegate_tool }} tool. You can choose any other role, also one that does not report to you. Only a task starts a role; a message on the board does not. A role continues its own conversation and does not see yours, so include the necessary context and the result that you expect. The tool waits for the result. Tasks that you give to different roles in one response run at the same time. Check each result before you use it.
+To give a task to a role, use the {{ delegate_tool }} tool. You can choose any other role, also one that does not report to you{{ ", but not " ~ lead if name != lead }}. Only a task starts a role; a message on the board does not. A role continues its own conversation and does not see yours, so include the necessary context and the result that you expect. The tool waits for the result. Tasks that you give to different roles in one response run at the same time. Check each result before you use it.
 
 {% endif %}
 """ + _BOARD_GUIDE + _CALLER_INSTRUCTIONS)
@@ -127,14 +126,18 @@ def render_peer_instructions(
 def render_member_instructions(
     agent: AgentDescriptor,
     *,
-    team: Sequence[TeamMember],
+    lead: str,
+    agents: Mapping[str, AgentDescriptor],
+    subordinates: Mapping[str, Sequence[str]],
     delegate_tool: str | None,
     channels: Sequence[Channel],
 ) -> str:
     """Tell an agent its place in the team, then add the instructions of the caller."""
     values = _MemberValues(
         name=agent.name,
-        team=team,
+        lead=lead,
+        agents=agents,
+        subordinates=subordinates,
         delegate_tool=delegate_tool,
         channels=channels,
         instructions=_render_caller_instructions(agent),

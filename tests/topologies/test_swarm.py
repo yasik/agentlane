@@ -567,8 +567,11 @@ async def test_peer_keeps_its_own_instructions(client: Client) -> None:
 
     # The caller's text follows the guide that names the peer.
     prompts = [str(model.requests[peer.name][0][0]["content"]) for peer in peers]
-    assert "can read it.\n\nKeep {{ name }} as text." in prompts[0]
-    assert "can read it.\n\nCheck logs first." in prompts[1]
+    assert (
+        "can read it.\n\n<instructions>\nKeep {{ name }} as text.\n</instr"
+        in prompts[0]
+    )
+    assert "can read it.\n\n<instructions>\nCheck logs first.\n</instr" in prompts[1]
 
 
 @pytest.mark.asyncio

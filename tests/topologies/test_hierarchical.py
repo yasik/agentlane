@@ -250,9 +250,15 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
     assert lead_model.system.startswith("You are coordinator. You lead a team")
     assert statistics.system.startswith("You are statistics, one role in a team")
 
+    # Only a role can see an agent that it cannot give a task to.
+    assert "not report to you. Only" in lead_model.system
+    assert "not report to you, but not coordinator. Only" in statistics.system
+
     # Own instructions and tools reach only their agent.
-    assert "can read it.\n\nWrite one page.\n" in lead_model.system
-    assert "can read it.\n\nUse exact values.\n" in statistics.system
+    own = "can read it.\n\n<instructions>\n{}\n</instructions>\n"
+    assert own.format("Write one page.") in lead_model.system
+    assert own.format("Use exact values.") in statistics.system
+    assert "<instructions>" not in review_model.system
     assert "one page" not in statistics.system + review_model.system
     assert {"calculate", "plot"} <= set(statistics.tool_names)
     others = lead_model.tool_names + review_model.tool_names
@@ -271,10 +277,13 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
 async def test_role_without_a_model_uses_the_model_of_the_coordinator(
     client: Client,
 ) -> None:
-    lead = _Script(_delegate(("analysis", "Go.")), "Compared.", "Done.")
-    assert await _run(_hierarchy(client, lead, create_role("analysis", ""))) == "Done."
+    lead = _Script(_delegate(("statistics", "Go.")), "Checked.", "Done.")
 
-    assert lead.conversation == ["Start.", "Compared."]
+    # The role above `statistics` has no model either.
+    analysis = create_role("analysis", "").add_role("statistics", "")
+    assert await _run(_hierarchy(client, lead, analysis)) == "Done."
+
+    assert lead.conversation == ["Start.", "Checked."]
 
 
 @pytest.mark.asyncio
@@ -359,6 +368,18 @@ async def test_roles_that_need_each_other_do_not_wait_forever(client: Client) ->
     assert await _run(_hierarchy(client, lead, *roles)) == "Done."
     assert lead.conversation == ["Start.", "A done.", "B done."]
     assert "waits for your result" in str(a.requests + b.requests)
+
+
+@pytest.mark.asyncio
+async def test_agent_waits_until_all_its_tasks_end(client: Client) -> None:
+    # `a` gives two tasks to `b`. During the second one, `b` asks `a` for help.
+    a = _Script(_delegate(("b", "One."), ("b", "Two.")), "A done.")
+    b = _Script("B one.", _delegate(("a", "Help.")), "B two.")
+    lead = _Script(_delegate(("a", "Go.")), "Done.")
+    roles = [create_role("a", "", model=a), create_role("b", "", model=b)]
+
+    assert await _run(_hierarchy(client, lead, *roles)) == "Done."
+    assert "`a` waits for your result" in b.conversation[-1]
 
 
 @pytest.mark.asyncio
@@ -580,15 +601,10 @@ async def test_invalid_setup_starts_no_agent(client: Client) -> None:
     def role(name: str = "analysis", **settings: Any) -> Role:
         return create_role(name, "", **settings)
 
-    circular = role("a")
-    circular.add_roles(role("b").add_roles(circular))
     board = CommunicationShim(client, agent="analysis")
     lead = _Script()
     cases = [
         ("at least 1 role", _hierarchy(client, lead)),
-        ("the name analysis", _hierarchy(client, lead, role(), role())),
-        ("the name coordinator", _hierarchy(client, lead, role("coordinator"))),
-        ("the name a", _hierarchy(client, lead, circular)),
         ("surrounding whitespace", _hierarchy(client, lead, role(" analysis"))),
         (
             "two tools with the same name",
@@ -627,15 +643,33 @@ async def test_invalid_setup_starts_no_agent(client: Client) -> None:
 
 
 @pytest.mark.asyncio
-async def test_roles_are_fixed_after_the_first_run(client: Client) -> None:
+async def test_two_agents_cannot_have_one_name(client: Client) -> None:
+    branch = create_role("analysis", "").add_role("statistics", "")
+
+    # A new role must not have the name of any agent in the hierarchy.
+    for name in ("coordinator", "analysis", "statistics"):
+        hierarchy = _hierarchy(client, _Script(), branch)
+        with pytest.raises(ValueError, match=f"the same name: {name}"):
+            hierarchy.add_role(name, "")
+
+    # The names below an added role count too.
+    with pytest.raises(ValueError, match="the same name: statistics"):
+        create_role("statistics", "").add_roles(branch)
+
+
+@pytest.mark.asyncio
+async def test_late_role_is_refused(client: Client) -> None:
     analysis = create_role("analysis", "")
     hierarchy = _hierarchy(client, _Script("Done."), analysis)
-    await _run(hierarchy)
 
-    # The agents already know their team, so a silent change would have no effect.
-    analysis.add_role("statistics", "")
-    with pytest.raises(ValueError, match="before the first run"):
-        await _run(hierarchy)
+    # The hierarchy already has the roles of `analysis`. This also stops a circle.
+    with pytest.raises(ValueError, match="add the roles of analysis before"):
+        analysis.add_role("statistics", "")
+
+    # The agents already know their team, so a new role would have no effect.
+    await _run(hierarchy)
+    with pytest.raises(ValueError, match="add the roles of coordinator before"):
+        hierarchy.add_role("review", "")
 
 
 @pytest.mark.asyncio

@@ -1,6 +1,7 @@
 """Run a coordinator with a declared tree of persistent roles."""
 
-from collections.abc import Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Self
@@ -32,7 +33,7 @@ from agentlane.models import (
 from agentlane.runtime import CancellationToken
 
 from ._centralized import DEFAULT_COORDINATOR_AGENT_NAME
-from ._prompt import TeamMember, render_member_instructions
+from ._prompt import render_member_instructions
 from ._team import create_channels, create_team_agent
 from .communication import Channel, Client
 
@@ -56,11 +57,16 @@ class _DelegateArgs(BaseModel):
 
 
 class _Manager:
-    """Collect the roles that report to one agent."""
+    """One agent and all roles below it, as a map from each agent to its roles."""
 
-    def __init__(self) -> None:
-        self.roles: list[Role] = []
-        """Roles that report to this agent."""
+    def __init__(self, descriptor: AgentDescriptor) -> None:
+        self._name = descriptor.name
+        self._descriptors = {descriptor.name: descriptor}
+        self._subordinates: dict[str, list[str]] = {descriptor.name: []}
+
+        # Set when it is too late to add roles: another agent already took over the
+        # roles of this one, or the first run created the agents.
+        self._is_fixed = False
 
     def add_role(
         self,
@@ -88,19 +94,40 @@ class _Manager:
         )
 
     def add_roles(self, *roles: "Role") -> Self:
-        """Add roles that report to this agent, and return this agent."""
-        self.roles.extend(roles)
+        """Add roles that report to this agent, and return this agent.
+
+        Each role comes with the roles that report to it, so add those first.
+
+        Raises:
+            ValueError: If two agents have the same name, or if this agent already
+                reports to another agent or did its first run.
+        """
+        if self._is_fixed:
+            raise ValueError(
+                f"add the roles of {self._name} before you add it to another agent "
+                "or run it"
+            )
+
+        for role in roles:
+            if repeated := self._descriptors.keys() & role._descriptors.keys():
+                names = ", ".join(sorted(repeated))
+                raise ValueError(f"two agents have the same name: {names}")
+
+            # A role uses the nearest model above it. If it has none yet, no agent
+            # between it and this one has a model.
+            model = self._descriptors[self._name].model
+            for name, agent in role._descriptors.items():
+                self._descriptors[name] = replace(agent, model=agent.model or model)
+
+            self._subordinates |= role._subordinates
+            self._subordinates[self._name].append(role._name)
+            role._is_fixed = True
 
         return self
 
 
 class Role(_Manager):
     """One declared role and the roles that report to it. See `create_role`."""
-
-    def __init__(self, descriptor: AgentDescriptor) -> None:
-        super().__init__()
-        self.descriptor = descriptor
-        """Settings of the role."""
 
 
 class Hierarchy(_Manager):
@@ -117,8 +144,7 @@ class Hierarchy(_Manager):
         state_dir: Path | None,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None,
     ) -> None:
-        super().__init__()
-        self._coordinator = coordinator
+        super().__init__(coordinator)
         self._shared_tools = tuple(shared_tools)
         self._shared_shims = tuple(shared_shims)
         self._communication = communication
@@ -130,8 +156,8 @@ class Hierarchy(_Manager):
         # The first run creates the agents, and later runs continue with them.
         self._agents: dict[str, DefaultAgent] = {}
 
-        # Each pair is an agent and the role whose result it waits for.
-        self._waits: list[tuple[str, str]] = []
+        # Roles whose results each agent waits for, one entry for each task.
+        self._waits: defaultdict[str, list[str]] = defaultdict(list)
 
     async def run(self, task: str) -> RunResult:
         """Give a task to the coordinator and return its result.
@@ -151,25 +177,17 @@ class Hierarchy(_Manager):
             Result of the coordinator. `final_output` is the answer of the team.
 
         Raises:
-            ValueError: If there are no roles or no channels, if two agents have
-                the same name, if a name is not a valid message author, if two
-                of the shared tools, the tools of a role, and `delegate` have
-                the same name, if a shim is a `CommunicationShim`, or if a role
-                was added after the first run.
+            ValueError: If there are no roles or no channels, if a name is not a
+                valid message author, if two of the shared tools, the tools of a
+                role, and `delegate` have the same name, or if a shim is a
+                `CommunicationShim`.
             RuntimeError: If the run of the coordinator fails.
             agentlane.topologies.communication.Error: If the call cannot create
                 a channel.
         """
-        team = self._team()
         if not self._agents:
-            self._agents = {
-                member.agent.name: self._create_agent(member.agent, team)
-                for member in team
-            }
-
-        # The agents already know their team, so a new role would have no effect.
-        if len(team) != len(self._agents):
-            raise ValueError("add all roles before the first run")
+            self._agents = self._create_agents()
+            self._is_fixed = True
 
         # Finish the setup before the first model call.
         await create_channels(
@@ -180,38 +198,28 @@ class Hierarchy(_Manager):
         # work, so that it does not continue after this call or block the next one.
         token = CancellationToken()
         try:
-            return await self._agents[self._coordinator.name].run(
-                task, cancellation_token=token
-            )
+            return await self._agents[self._name].run(task, cancellation_token=token)
         finally:
             token.cancel()
 
-    def _team(self) -> list[TeamMember]:
-        """Return the coordinator and all roles, after a check of the tree."""
-        if not self.roles:
+    def _create_agents(self) -> dict[str, DefaultAgent]:
+        """Create the coordinator and all roles by name."""
+        if not self._subordinates[self._name]:
             raise ValueError("a hierarchy needs at least 1 role")
         if not self._channels:
             raise ValueError("a hierarchy needs at least 1 channel")
 
-        # A role that is below itself has the same name twice, so this check also
-        # ends the walk through such a tree.
-        team = {self._coordinator.name: TeamMember(self._coordinator, depth=0)}
-        for member in _members(self.roles, model=self._coordinator.model, depth=1):
-            if member.agent.name in team:
-                raise ValueError(f"two agents have the name {member.agent.name}")
+        return {
+            name: self._create_agent(agent) for name, agent in self._descriptors.items()
+        }
 
-            team[member.agent.name] = member
-
-        return list(team.values())
-
-    def _create_agent(
-        self, agent: AgentDescriptor, team: Sequence[TeamMember]
-    ) -> DefaultAgent:
+    def _create_agent(self, agent: AgentDescriptor) -> DefaultAgent:
         """Create one persistent agent with the shared and its own settings."""
 
         # The coordinator waits for the roles, so it cannot get a task from them.
-        names = [member.agent.name for member in team]
-        targets = [name for name in names[1:] if name != agent.name]
+        targets = [
+            name for name in self._descriptors if name not in (self._name, agent.name)
+        ]
 
         own_tools = resolve_tools(agent.tools) or Tools(tools=())
         tools = replace(
@@ -229,7 +237,9 @@ class Hierarchy(_Manager):
 
         instructions = render_member_instructions(
             agent,
-            team=team,
+            lead=self._name,
+            agents=self._descriptors,
+            subordinates=self._subordinates,
             delegate_tool=_DELEGATE_TOOL_NAME if targets else None,
             channels=self._channels,
         )
@@ -248,7 +258,7 @@ class Hierarchy(_Manager):
                 shims=(*self._shared_shims, *(agent.shims or ())),
             ),
             communication=self._communication,
-            known_agents=names,
+            known_agents=list(self._descriptors),
             hooks=self._hooks,
             state_path=state_path,
         )
@@ -282,8 +292,7 @@ class Hierarchy(_Manager):
                     kind="circular_wait",
                 )
 
-            wait = (caller, args.role)
-            self._waits.append(wait)
+            self._waits[caller].append(args.role)
             try:
                 result = await self._agents[args.role].run(
                     args.task, cancellation_token=cancellation_token
@@ -298,7 +307,7 @@ class Hierarchy(_Manager):
                     kind="role_failed",
                 )
             finally:
-                self._waits.remove(wait)
+                self._waits[caller].remove(args.role)
 
             return str(result.final_output or "")
 
@@ -312,13 +321,18 @@ class Hierarchy(_Manager):
 
     def _is_waiting(self, name: str, *, for_agent: str) -> bool:
         """Return whether an agent waits for another one, directly or not."""
-        reached = [name]
-        for agent in reached:
-            for waiting, target in self._waits:
-                if waiting == agent and target not in reached:
-                    reached.append(target)
+        visited: set[str] = set()
+        pending = [name]
+        while pending:
+            agent = pending.pop()
+            if agent == for_agent:
+                return True
 
-        return for_agent in reached
+            if agent not in visited:
+                visited.add(agent)
+                pending.extend(self._waits[agent])
+
+        return False
 
 
 class _LastFailures(RunnerHooks):
@@ -480,19 +494,6 @@ def create_hierarchical(
         state_dir=state_dir,
         hooks=hooks,
     )
-
-
-def _members(
-    roles: Sequence[Role], *, model: Model[ModelResponse] | None, depth: int
-) -> Iterator[TeamMember]:
-    """Yield each role before the roles that report to it."""
-    for role in roles:
-        agent = role.descriptor
-        if agent.model is None:
-            agent = replace(agent, model=model)
-
-        yield TeamMember(agent, depth=depth)
-        yield from _members(role.roles, model=agent.model, depth=depth + 1)
 
 
 def _failure(text: str, *, kind: str) -> ToolFailure:
