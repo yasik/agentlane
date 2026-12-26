@@ -473,6 +473,111 @@ def test_host_rpc_timeout_returns_timeout_outcome() -> None:
     asyncio.run(scenario())
 
 
+def test_host_keeps_worker_after_repeated_rpc_timeouts() -> None:
+    """Slow handlers do not remove their healthy worker from routing."""
+
+    async def scenario() -> None:
+        failure_threshold = 2
+        host = WorkerAgentRuntimeHost(
+            address="127.0.0.1:0",
+            rpc_timeout_seconds=0.5,
+            health_check_failure_threshold=failure_threshold,
+        )
+        await host.start()
+
+        sender_worker = WorkerAgentRuntime(host_address=host.address)
+        receiver_worker = WorkerAgentRuntime(host_address=host.address)
+        handler_release = asyncio.Event()
+
+        class SometimesSlowAgent(_ProtocolAgentMixin):
+            @on_message
+            async def handle(self, payload: str, context: MessageContext) -> object:
+                _ = context
+                if payload == "slow":
+                    await handler_release.wait()
+                return {"ok": True}
+
+        receiver_worker.register_factory("worker", lambda _engine: SometimesSlowAgent())
+
+        await sender_worker.start()
+        await receiver_worker.start()
+
+        try:
+            # Time out as many times as the failure threshold allows.
+            for index in range(failure_threshold):
+                slow = await sender_worker.send_message(
+                    "slow", recipient=AgentId.from_values("worker", f"slow-{index}")
+                )
+                assert slow.status == DeliveryStatus.TIMEOUT
+
+            # The worker still owns its agent type and answers other agents.
+            fast = await sender_worker.send_message(
+                "fast", recipient=AgentId.from_values("worker", "fast")
+            )
+            assert fast.status == DeliveryStatus.DELIVERED
+        finally:
+            handler_release.set()
+            await sender_worker.stop()
+            await receiver_worker.stop()
+            await host.stop()
+
+    asyncio.run(scenario())
+
+
+def test_host_evicts_worker_that_does_not_answer_health_checks() -> None:
+    """A probe without an answer counts as a failure instead of waiting forever."""
+
+    async def scenario() -> None:
+        host = WorkerAgentRuntimeHost(
+            address="127.0.0.1:0",
+            rpc_timeout_seconds=0.2,
+            health_check_interval_seconds=0.01,
+            health_check_failure_threshold=2,
+        )
+        await host.start()
+
+        worker_hangs = asyncio.Event()
+        release = asyncio.Event()
+
+        class HangingWorker(WorkerAgentRuntime):
+            async def health_check(
+                self, request: dict[str, object]
+            ) -> dict[str, object]:
+                if worker_hangs.is_set():
+                    await release.wait()
+                return await super().health_check(request)
+
+        sender_worker = WorkerAgentRuntime(host_address=host.address)
+        hanging_worker = HangingWorker(host_address=host.address)
+        hanging_worker.register_factory("counter", lambda _engine: CounterAgent())
+
+        await sender_worker.start()
+        await hanging_worker.start()
+        recipient = AgentId.from_values("counter", "one")
+
+        try:
+            before = await sender_worker.send_message("ping", recipient=recipient)
+            assert before.status == DeliveryStatus.DELIVERED
+
+            # Hang the worker, then wait until the host stops routing to it.
+            worker_hangs.set()
+            async with asyncio.timeout(10):
+                while True:
+                    outcome = await sender_worker.send_message(
+                        "ping", recipient=recipient
+                    )
+                    if outcome.status == DeliveryStatus.UNDELIVERABLE:
+                        break
+                    await asyncio.sleep(0.05)
+        finally:
+            release.set()
+            await sender_worker.stop()
+            await hanging_worker.stop()
+            await host.stop()
+
+    asyncio.run(scenario())
+
+
 def test_host_publish_rejects_invalid_worker_enqueue_count() -> None:
     async def scenario() -> None:
         host = WorkerAgentRuntimeHost(address="127.0.0.1:0")

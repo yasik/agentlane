@@ -393,7 +393,11 @@ class WorkerAgentRuntimeHost:
                     timeout=self._rpc_timeout_seconds,
                 )
             except (TimeoutError, grpc_aio.AioRpcError) as exc:
-                await self._mark_worker_unhealthy(target_record.worker_id)
+                # A slow handler is not a lost worker. Only a transport failure
+                # counts here; the health loop finds workers that do not answer.
+                if isinstance(exc, grpc_aio.AioRpcError):
+                    await self._mark_worker_unhealthy(target_record.worker_id)
+
                 outcome = _failed_outcome_json(
                     status=DeliveryStatus.TIMEOUT,
                     message_id=message_id,
@@ -542,8 +546,12 @@ class WorkerAgentRuntimeHost:
                 return
 
         try:
-            response = await record.client.health_check({"ping": True})
-        except grpc_aio.AioRpcError:
+            # Limit the probe, because a worker that hangs never fails the call.
+            response = await asyncio.wait_for(
+                record.client.health_check({"ping": True}),
+                timeout=self._rpc_timeout_seconds,
+            )
+        except (TimeoutError, grpc_aio.AioRpcError):
             await self._mark_worker_unhealthy(worker_id)
             return
         if response.get("ok") is not True:

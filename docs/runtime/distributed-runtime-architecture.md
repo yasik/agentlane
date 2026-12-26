@@ -116,17 +116,18 @@ The host owns liveness, not just routing. A background health loop probes every
 registered worker on an interval and tracks consecutive failures:
 
 1. each worker is polled every `health_check_interval_seconds` (default 5.0)
-2. a failed probe increments that worker's failure counter; a successful probe
-   resets it
+2. a probe that fails, or gets no answer in `rpc_timeout_seconds` (default 30.0),
+   increments that worker's failure counter; a successful probe resets it
 3. once failures reach `health_check_failure_threshold` (default 2), the worker
    is evicted
-4. an outbound RPC that exceeds `rpc_timeout_seconds` (default 30.0) also marks
-   the target worker unhealthy
+4. an outbound RPC that fails in the transport also increments the counter
+
+An RPC that exceeds `rpc_timeout_seconds` resolves as `TIMEOUT` and does not
+increment the counter. A handler can be slow while its worker is healthy.
 
 Evicting a worker drops the agent types and subscriptions it owned and fails any
-pending RPC sessions bound to it (resolved as `UNDELIVERABLE`); an RPC that
-timed out before eviction resolves as `TIMEOUT`. All three knobs are
-constructor arguments on `WorkerAgentRuntimeHost`.
+pending RPC sessions bound to it (resolved as `UNDELIVERABLE`). All three knobs
+are constructor arguments on `WorkerAgentRuntimeHost`.
 
 ## Current Boundaries
 
