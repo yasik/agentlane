@@ -171,7 +171,37 @@ unchanged; adapters receive the strictness setting with the tool definition.
 `Tool.retry_on_timeout` defaults to `True`. Set it to `False` to disable
 automatic timeout retries in `ToolExecutor`, even when
 `Tools.tool_call_max_retries` allows retries. [MCP tools](../harness/tools/mcp.md)
-use `strict=False` and `retry_on_timeout=False`.
+use `strict=False` and `retry_on_timeout=False`. A retry runs in the same
+position of a parallel batch, so tool results always keep the call order. Only
+`Tools.tool_call_timeout` causes a retry. A `TimeoutError` that the tool raises
+itself is a tool failure.
+
+### Sync and async tools
+
+An async tool runs on the event loop. Do not call blocking code from it.
+
+A sync tool runs in a worker thread, so it does not block the event loop. The
+function must be thread-safe and must not use objects that belong to the event
+loop. It can read context variables, but the caller does not see changes to
+them.
+
+A timeout or cancellation cannot stop a worker thread. The executor returns the
+timeout failure, and the thread continues until the function returns. For this
+reason, `Tool.retry_on_timeout` is always `False` for a sync tool. Accept a
+`cancellation_token` parameter and poll `is_cancelled` to stop long work when
+the token of the run is cancelled. A tool timeout does not cancel this token.
+
+### Tool exceptions
+
+If a tool or its result formatter raises, `ToolExecutor` returns a
+[`ToolFailure`](../harness/runner.md#tool-success-and-failure) with a generic
+message. Other calls in the batch continue. The model does not receive the
+exception text. Logs keep the exception. A function span records the full
+exception with `ModelTracing.ENABLED`, and only the exception type with
+`ModelTracing.ENABLED_WITHOUT_DATA`.
+
+Cancellation and errors from hooks still stop the run. If one parallel call
+stops the run, the runner cancels the other calls and waits for their cleanup.
 
 ### Wrapping And Copying Tools
 

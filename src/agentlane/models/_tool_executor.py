@@ -8,17 +8,20 @@ parallel/sequential execution and optional tracing integration.
 import asyncio
 import inspect
 import json
+import traceback
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import structlog
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ..runtime import CancellationToken
-from ..tracing import Span, function_span
+from ..tracing import Span, SpanError, function_span
+from ..util import gather_or_cancel
 from ._exceptions import ModelBehaviorError
 from ._interface import ModelTracing, Tools
-from ._tool import ToolExecutionContext
+from ._tool import Tool, ToolExecutionContext
 from ._tool_output_adapter import ChatCompletionsOutputAdapter, ToolOutputAdapter
 from ._tool_result import ToolError, ToolErrorKind, ToolFailure
 from ._types import ToolCall
@@ -72,7 +75,12 @@ class ToolExecutor:
         context: Mapping[str, ToolExecutionContext] | None = None,
         tracing: ModelTracing = ModelTracing.DISABLED,
     ) -> list[dict[str, Any]]:
-        """Execute tool calls and return formatted messages.
+        """Execute tool calls and return messages in call order.
+
+        A tool that raises or times out produces a `ToolFailure`, and the other
+        calls continue. Cancellation, callback errors, and unknown tools raise.
+        When a parallel call raises, the executor cancels the others and waits
+        for their cleanup.
 
         Args:
             tool_calls: List of tool calls from the model response.
@@ -82,7 +90,8 @@ class ToolExecutor:
             on_tool_start: Optional callback fired immediately before one tool
                 handler invocation begins.
             on_tool_end: Optional callback fired after one tool invocation
-                finishes or exhausts timeout retries.
+                finishes, raises, or exhausts timeout retries. Parallel calls
+                fire it in completion order.
             context: Optional per-tool-call framework context keyed by tool
                 call id.
             tracing: Tracing mode for the tool-call spans. The harness runner
@@ -90,136 +99,193 @@ class ToolExecutor:
 
         Returns:
             List of tool result messages formatted by the adapter.
-            ```
 
         Raises:
             ModelBehaviorError: If a tool is not registered.
         """
         available_tools = {tool.name: tool for tool in tools.executable_tools}
         token = cancellation_token or CancellationToken()
-        timeout = tools.tool_call_timeout
-        max_retries = tools.tool_call_max_retries
 
-        async def _invoke(call: ToolCall) -> dict[str, Any]:
-            """Invoke a single tool call."""
+        async def run_call(call: ToolCall) -> dict[str, Any]:
             function_name = call.function.name or ""
             tool = available_tools.get(function_name)
             if tool is None:
                 raise ModelBehaviorError(f"Tool '{function_name}' is not registered.")
 
-            raw_arguments = call.function.arguments or "{}"
+            # Return argument errors to the model so that it can correct the call.
             try:
-                parsed_arguments = json.loads(raw_arguments)
-            except json.JSONDecodeError:
-                # Return error via adapter, allowing model to self-correct.
-                return self._adapter.format_error(
-                    call.id,
-                    function_name,
-                    f"Invalid arguments for {function_name}. "
-                    f"Please call {function_name} with the required parameters.",
-                )
-
-            args_model_cls = tool.args_type()
-            try:
-                args_model = args_model_cls(**parsed_arguments)
-            except ValidationError as exc:
-                # Return validation error via adapter
-                return self._adapter.format_error(
-                    call.id,
-                    function_name,
-                    f"Invalid arguments for {function_name}: {exc}. "
-                    f"Please retry with valid parameters.",
-                )
-
-            async def _run_tool() -> Any:
-                call_context = _context_for_call(
-                    call,
-                    context=context,
-                )
-                if timeout is not None:
-                    return await asyncio.wait_for(
-                        tool.run(
-                            args_model,
-                            token,
-                            context=call_context,
-                        ),
-                        timeout=timeout,
-                    )
-                return await tool.run(
-                    args_model,
-                    token,
-                    context=call_context,
-                )
+                args = _parse_arguments(tool, call)
+            except _InvalidArgumentsError as exc:
+                return self._adapter.format_error(call.id, function_name, str(exc))
 
             with function_span(
                 name=function_name,
-                inputs=raw_arguments if tracing.include_data() else None,
+                inputs=(
+                    call.function.arguments or "{}" if tracing.include_data() else None
+                ),
                 parent=parent_span,
                 disabled=tracing.is_disabled(),
-            ) as span_function:
-                span_function.span_data.tool_call_id = call.id
+            ) as span:
+                span.span_data.tool_call_id = call.id
                 await _maybe_await(on_tool_start, call)
-                attempts = 0
-                while True:
-                    attempts += 1
-                    try:
-                        result = await _run_tool()
-                        await _maybe_await(on_tool_end, call, result)
-                        output_text = tool.return_value_as_string(result)
-                        if tracing.include_data():
-                            span_function.span_data.output = output_text
-                        break
-                    except TimeoutError:
-                        if tool.retry_on_timeout and attempts <= max_retries:
-                            LOGGER.warning(
-                                "Tool call timed out, retrying",
-                                tool=function_name,
-                                attempt=attempts,
-                                timeout=timeout,
-                            )
-                            continue
-                        # All retries exhausted
-                        LOGGER.error(
-                            "Tool call timed out after all retries",
-                            tool=function_name,
-                            attempts=attempts,
-                            timeout=timeout,
-                        )
-                        timeout_text = (
-                            f"Error: Tool '{function_name}' timed out after {timeout}s "
-                            f"({attempts} attempts)."
-                        )
-                        # Hand the tool-end callback a structured failure so the
-                        # runner derives ``ok=False`` for an exhausted timeout.
-                        # ``ToolFailure`` is a ``str`` subclass equal to
-                        # ``timeout_text``, so the model-facing text is unchanged.
-                        timeout_result = ToolFailure(
-                            text=timeout_text,
-                            error=ToolError(
-                                message=f"Tool '{function_name}' timed out after "
-                                f"{timeout}s ({attempts} attempts).",
-                                kind=ToolErrorKind.TIMEOUT.value,
-                            ),
-                        )
-                        await _maybe_await(on_tool_end, call, timeout_result)
-                        return self._adapter.format_error(
-                            call.id,
-                            function_name,
-                            timeout_text,
-                        )
 
-            return self._adapter.format_success(call.id, function_name, output_text)
+                completion = await _run_tool(
+                    tool,
+                    args,
+                    token,
+                    context=_context_for_call(call, context=context),
+                    timeout=tools.tool_call_timeout,
+                    max_retries=tools.tool_call_max_retries,
+                )
 
-        # Invoke tool calls in parallel if enabled
+                # Keep the cause of a contained exception visible in the trace.
+                if completion.exception is not None:
+                    span.set_error(
+                        _span_error(
+                            completion.exception, include_data=tracing.include_data()
+                        )
+                    )
+                if tracing.include_data():
+                    span.span_data.output = completion.text
+
+                await _maybe_await(on_tool_end, call, completion.result)
+
+            if completion.failed:
+                return self._adapter.format_error(
+                    call.id, function_name, completion.text
+                )
+
+            return self._adapter.format_success(call.id, function_name, completion.text)
+
         if tools.parallel_tool_calls and len(tool_calls) > 1:
-            return await asyncio.gather(*[_invoke(call) for call in tool_calls])
+            return await gather_or_cancel(run_call(call) for call in tool_calls)
 
-        # Invoke tool calls sequentially
-        responses: list[dict[str, Any]] = []
-        for call in tool_calls:
-            responses.append(await _invoke(call))
+        return [await run_call(call) for call in tool_calls]
 
-        return responses
+
+class _InvalidArgumentsError(Exception):
+    """Carries the model-facing text for arguments that a tool cannot accept."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolCompletion:
+    """Final state of one tool call after its last attempt."""
+
+    result: object
+    """Raw tool result, or the `ToolFailure` that the executor created."""
+
+    text: str
+    """Model-facing text."""
+
+    failed: bool = False
+    """Whether the executor stopped the call because of a timeout or exception."""
+
+    exception: Exception | None = None
+    """Contained exception, for diagnostics only. The model never receives it."""
+
+
+def _parse_arguments(tool: Tool[Any, Any], call: ToolCall) -> BaseModel:
+    """Validate the model-supplied arguments for one tool call."""
+    try:
+        arguments = json.loads(call.function.arguments or "{}")
+    except json.JSONDecodeError as exc:
+        raise _InvalidArgumentsError(
+            f"Invalid arguments for {tool.name}. "
+            f"Please call {tool.name} with the required parameters."
+        ) from exc
+
+    try:
+        args: BaseModel = tool.args_type().model_validate(arguments)
+    except ValidationError as exc:
+        raise _InvalidArgumentsError(
+            f"Invalid arguments for {tool.name}: {exc}. "
+            f"Please retry with valid parameters."
+        ) from exc
+
+    return args
+
+
+async def _run_tool(
+    tool: Tool[Any, Any],
+    args: BaseModel,
+    token: CancellationToken,
+    *,
+    context: ToolExecutionContext,
+    timeout: float | None,
+    max_retries: int,
+) -> _ToolCompletion:
+    """Run one tool, retry its timeouts, and contain its exceptions.
+
+    Every attempt runs in the task of the caller, so a retry keeps the position
+    of the call in a parallel batch. Cancellation is not contained.
+    """
+    attempts = 0
+    while True:
+        attempts += 1
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                result = await tool.run(args, token, context=context)
+
+            return _ToolCompletion(result, tool.return_value_as_string(result))
+        except Exception as exc:
+            # A tool can raise its own TimeoutError. Only the deadline of this
+            # attempt makes the call eligible for a retry.
+            if not (isinstance(exc, TimeoutError) and deadline.expired()):
+                LOGGER.error(
+                    "Tool call raised an exception",
+                    tool=tool.name,
+                    attempt=attempts,
+                    exc_info=exc,
+                )
+                return _failed_completion(
+                    f"Tool '{tool.name}' failed.", ToolErrorKind.ERROR, exc
+                )
+
+        if not tool.retry_on_timeout or attempts > max_retries:
+            LOGGER.error(
+                "Tool call timed out",
+                tool=tool.name,
+                attempts=attempts,
+                timeout=timeout,
+            )
+            return _failed_completion(
+                f"Tool '{tool.name}' timed out after {timeout}s ({attempts} attempts).",
+                ToolErrorKind.TIMEOUT,
+            )
+
+        LOGGER.warning(
+            "Tool call timed out, retrying",
+            tool=tool.name,
+            attempt=attempts,
+            timeout=timeout,
+        )
+
+
+def _failed_completion(
+    message: str,
+    kind: ToolErrorKind,
+    exception: Exception | None = None,
+) -> _ToolCompletion:
+    """Build the typed failure for a call that the executor stopped."""
+    failure = ToolFailure(
+        text=f"Error: {message}",
+        error=ToolError(message=message, kind=kind.value),
+    )
+
+    return _ToolCompletion(failure, failure.text, failed=True, exception=exception)
+
+
+def _span_error(exception: Exception, *, include_data: bool) -> SpanError:
+    """Describe a contained exception within the data policy of the trace."""
+    name = type(exception).__name__
+    if not include_data:
+        return SpanError(message=name)
+
+    return SpanError(
+        message=str(exception) or name,
+        data={"error": "".join(traceback.format_exception(exception))},
+    )
 
 
 def _context_for_call(
