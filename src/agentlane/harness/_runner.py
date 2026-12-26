@@ -39,7 +39,9 @@ class Runner:
 
         Args:
             max_attempts: Total attempts per model call (1 = no retry).
-            max_turns: Safety cap on conversation turns per run.
+            max_turns: Safety cap on model turns in one run. A handoff
+                continues the count. Earlier runs of a resumed conversation
+                do not count.
             agent_max_depth: Inclusive process-local recursive depth cap for
                 generic spawned ``agent`` tool calls. A direct child has depth
                 1.

@@ -1538,6 +1538,49 @@ def test_agent_exposes_predefined_handoffs_as_declarative_tools() -> None:
     assert tools.executable_tools == ()
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_handoff_continues_the_turn_limit_of_the_run(stream: bool) -> None:
+    async def scenario() -> None:
+        child_model = _SequenceModel([make_assistant_response(content="unused")])
+        parent_model = _SequenceModel(
+            [
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[
+                        _make_tool_call(
+                            tool_id="call_1",
+                            name="specialist",
+                            arguments='{"task":"Take over."}',
+                        )
+                    ],
+                )
+            ]
+        )
+        runner = Runner(max_turns=1)
+        agent = Agent(
+            SingleThreadedRuntimeEngine(),
+            runner,
+            bind_id=AgentId.from_values("assistant-agent", "parent-1"),
+            descriptor=AgentDescriptor(
+                name="Manager",
+                model=parent_model,
+                handoffs=(AgentDescriptor(name="Specialist", model=child_model),),
+            ),
+        )
+        state = RunState(instructions=None, history=["Help."], responses=[])
+
+        # The parent uses the only turn, so the specialist cannot start one.
+        with pytest.raises(RuntimeError, match="turn limit of 1"):
+            if stream:
+                await runner.run_stream(agent, state).result()
+            else:
+                await runner.run(agent, state)
+
+        assert child_model.calls == []
+
+    asyncio.run(scenario())
+
+
 def test_runner_transfers_handoff_to_specialist_and_returns_child_result() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()

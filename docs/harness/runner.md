@@ -403,8 +403,8 @@ because it can contain ephemeral messages.
 `turn_count` counts turns _started_, not completed: the runner increments it at
 the start of each turn, before shims prepare the turn and before the model is
 called. While turn N is being prepared or executed, `turn_count` is `N`, so the
-first turn observes `turn_count == 1`; after the run finishes it equals the
-total number of turns that ran (`RunResult.turn_count` is this final value).
+first turn observes `turn_count == 1`. A resumed run continues from the stored
+value, so `RunResult.turn_count` is the total for the conversation.
 Gate first-turn logic on `turn_count == 1` rather than reading it as a
 completed-turns count.
 
@@ -567,7 +567,9 @@ that the hook raises does not replace the run error.
 
 When a run starts more model turns than `max_turns` allows, the runner raises
 `MaxTurnsExceededError`, a `RuntimeError` subclass exported from
-`agentlane.harness`.
+`agentlane.harness`. The limit applies to one run. Turns from earlier runs of the
+same conversation do not count. An agent that receives a handoff continues the
+count of the run.
 
 ```python
 from agentlane.harness import RunnerHooks, RunState, Task

@@ -3,8 +3,8 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import Any, Literal, Protocol, cast, runtime_checkable
@@ -178,7 +178,10 @@ class RunnerTask(Protocol):
 
 @dataclass(slots=True)
 class AgentDelegationState:
-    """Process-local guard state for generic spawned agent calls.
+    """Process-local guard state for delegated agents.
+
+    It limits generic spawned agent calls and carries the turn count of a run
+    to the agent that receives a handoff.
 
     A caller that holds no slot, such as the root agent, waits for a free
     slot. Waiting callers wake in arrival order. A spawned child holds a slot,
@@ -194,6 +197,7 @@ class AgentDelegationState:
     max_threads: int
     _live_agents: int = 0
     _depth_by_agent: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
+    _handoff_turns: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
     _waiters: deque[asyncio.Future[None]] = field(
         default_factory=deque[asyncio.Future[None]]
     )
@@ -237,6 +241,20 @@ class AgentDelegationState:
             self._live_agents -= 1
 
         self._wake_next_waiter()
+
+    @contextmanager
+    def handoff_turns(self, *, child_id: AgentId, turn_count: int) -> Iterator[None]:
+        """Keep the turns of a transferred run for the agent that receives it."""
+        self._handoff_turns[child_id] = turn_count
+        try:
+            yield
+        finally:
+            # A child that fails before its loop starts does not take the count.
+            self._handoff_turns.pop(child_id, None)
+
+    def take_handoff_turns(self, agent_id: AgentId) -> int:
+        """Return the turns of the run that a handoff transferred to this agent."""
+        return self._handoff_turns.pop(agent_id, 0)
 
     async def _wait_for_release(self) -> None:
         """Wait in line until a release wakes this caller."""
@@ -370,6 +388,10 @@ class RunLoop:
         self.transient_state = DefaultRunContext()
         self.tool_call_counts: dict[str, int] = {}
         self.tool_round_trips = 0
+
+        # A handoff continues the turn limit of the run that it transfers.
+        self.run_turn_count = agent_delegation.take_handoff_turns(agent.id)
+
         self.pending_calls: dict[str, _PendingToolCall] = {}
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
@@ -446,8 +468,10 @@ class RunLoop:
                 return result
 
     async def _prepare_turn(self) -> PreparedTurn:
+        # Limit only the turns of this run, not the total for the conversation.
         self.state.turn_count += 1
-        if self.state.turn_count > self.max_turns:
+        self.run_turn_count += 1
+        if self.run_turn_count > self.max_turns:
             raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
@@ -1376,27 +1400,29 @@ class RunLoop:
         )
 
         # Deliver through the runtime, forwarding events and controls for streamed runs.
-        if self.emit is None:
-            outcome = await self.agent_delivery.send(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                descriptor=handoff_descriptor,
-                run_input=transferred_state,
-                parent_tools=self.runner_task.base_tools,
-            )
-            handoff_result = require_handoff_result(outcome)
-        else:
-            handoff_result = await self.agent_delivery.stream_handoff(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                parent_tools=self.runner_task.base_tools,
-                descriptor=handoff_descriptor,
-                transferred_state=transferred_state,
-                emit=self.emit,
-                control_stream=self.control_stream,
-            )
+        child_id = delegated_agent_id(
+            self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
+        )
+        with self.agent_delegation.handoff_turns(
+            child_id=child_id, turn_count=self.run_turn_count
+        ):
+            if self.emit is None:
+                outcome = await self.agent_delivery.send(
+                    recipient=child_id,
+                    descriptor=handoff_descriptor,
+                    run_input=transferred_state,
+                    parent_tools=self.runner_task.base_tools,
+                )
+                handoff_result = require_handoff_result(outcome)
+            else:
+                handoff_result = await self.agent_delivery.stream_handoff(
+                    recipient=child_id,
+                    parent_tools=self.runner_task.base_tools,
+                    descriptor=handoff_descriptor,
+                    transferred_state=transferred_state,
+                    emit=self.emit,
+                    control_stream=self.control_stream,
+                )
 
         # Adopt the child state so parent cleanup observes the final handoff outcome.
         if handoff_result.run_state is not None:

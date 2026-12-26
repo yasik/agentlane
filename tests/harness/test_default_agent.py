@@ -307,6 +307,29 @@ def test_default_agent_reuses_persisted_run_state_between_calls() -> None:
     asyncio.run(scenario())
 
 
+def test_turn_limit_applies_to_each_run_of_a_conversation() -> None:
+    async def scenario() -> None:
+        agent = DefaultAgent(
+            runner=Runner(max_turns=2),
+            descriptor=AgentDescriptor(
+                name="Assistant",
+                model=_SequenceModel(
+                    [make_assistant_response(f"Answer {i}.") for i in range(4)]
+                ),
+            ),
+        )
+
+        # The conversation total passes the limit, but no single run does.
+        for i in range(4):
+            result = await agent.run(f"question {i}")
+            assert result.final_output == f"Answer {i}."
+
+        assert agent.run_state is not None
+        assert agent.run_state.turn_count == 4
+
+    asyncio.run(scenario())
+
+
 def test_default_agent_supports_explicit_runtime_and_runner_injection() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()
