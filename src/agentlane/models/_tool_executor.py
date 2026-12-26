@@ -13,7 +13,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import structlog
 from pydantic import BaseModel, ValidationError
 
 from ..runtime import CancellationToken
@@ -25,8 +24,6 @@ from ._tool import Tool, ToolExecutionContext
 from ._tool_output_adapter import ChatCompletionsOutputAdapter, ToolOutputAdapter
 from ._tool_result import ToolError, ToolErrorKind, ToolFailure
 from ._types import ToolCall
-
-LOGGER = structlog.get_logger("agentlane.models.tool_executor")
 
 type ToolStartCallback = Callable[[ToolCall], Awaitable[None] | None]
 type ToolEndCallback = Callable[[ToolCall, object], Awaitable[None] | None]
@@ -232,34 +229,15 @@ async def _run_tool(
             # A tool can raise its own TimeoutError. Only the deadline of this
             # attempt makes the call eligible for a retry.
             if not (isinstance(exc, TimeoutError) and deadline.expired()):
-                LOGGER.error(
-                    "Tool call raised an exception",
-                    tool=tool.name,
-                    attempt=attempts,
-                    exc_info=exc,
-                )
                 return _failed_completion(
                     f"Tool '{tool.name}' failed.", ToolErrorKind.ERROR, exc
                 )
 
         if not tool.retry_on_timeout or attempts > max_retries:
-            LOGGER.error(
-                "Tool call timed out",
-                tool=tool.name,
-                attempts=attempts,
-                timeout=timeout,
-            )
             return _failed_completion(
                 f"Tool '{tool.name}' timed out after {timeout}s ({attempts} attempts).",
                 ToolErrorKind.TIMEOUT,
             )
-
-        LOGGER.warning(
-            "Tool call timed out, retrying",
-            tool=tool.name,
-            attempt=attempts,
-            timeout=timeout,
-        )
 
 
 def _failed_completion(

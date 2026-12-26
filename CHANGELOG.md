@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Sync tool functions and handlers now run in a worker thread, so they must be thread-safe. They no longer block the event loop, `tool_call_timeout` applies to them, and a timeout does not retry them.
-- A tool or result formatter that raises now returns a sanitized `ToolFailure` to the model instead of stopping the run. Logs keep the exception, and function spans record it within the tracing data policy.
+- Sync tool functions and handlers now run in a worker thread, so they must be thread-safe. They do not block the event loop, `tool_call_timeout` applies to them, and a timeout does not retry them.
+- A tool or result formatter that raises now returns a sanitized `ToolFailure` to the model instead of stopping the run. Function spans record the exception within the tracing data policy.
 
 ### Fixed
 

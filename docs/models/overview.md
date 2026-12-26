@@ -178,12 +178,23 @@ itself is a tool failure.
 
 ### Sync and async tools
 
-An async tool runs on the event loop. Do not call blocking code from it.
+The event loop is one thread that runs all async work in turn. Choose the
+function type from the code inside the tool:
 
-A sync tool runs in a worker thread, so it does not block the event loop. The
-function must be thread-safe and must not use objects that belong to the event
-loop. It can read context variables, but the caller does not see changes to
-them.
+| Code inside the tool | Function | Where it runs |
+| --- | --- | --- |
+| Awaited I/O, such as an async HTTP client | `async def` | On the event loop |
+| Blocking calls, such as `requests` or `time.sleep` | `def` | In a worker thread |
+
+An `async def` tool gives control back to the event loop each time it awaits
+pending work. A blocking call inside it has no `await`, so it stops all other
+async work until it returns. AgentLane cannot detect this. Use `def` for the
+tool, or wrap the blocking call in `asyncio.to_thread(...)`.
+
+A `def` tool cannot await, so it would always block the event loop. For this
+reason, AgentLane runs it in a worker thread. The function must be thread-safe
+and must not use objects that belong to the event loop. It can read context
+variables, but the caller does not see changes to them.
 
 A timeout or cancellation cannot stop a worker thread. The executor returns the
 timeout failure, and the thread continues until the function returns. For this
@@ -196,8 +207,8 @@ the token of the run is cancelled. A tool timeout does not cancel this token.
 If a tool or its result formatter raises, `ToolExecutor` returns a
 [`ToolFailure`](../harness/runner.md#tool-success-and-failure) with a generic
 message. Other calls in the batch continue. The model does not receive the
-exception text. Logs keep the exception. A function span records the full
-exception with `ModelTracing.ENABLED`, and only the exception type with
+exception text. A function span records the full exception with
+`ModelTracing.ENABLED`, and only the exception type with
 `ModelTracing.ENABLED_WITHOUT_DATA`.
 
 Cancellation and errors from hooks still stop the run. If one parallel call
