@@ -1,5 +1,6 @@
 """Native tool primitive shared by clients and the harness."""
 
+import asyncio
 import functools
 import inspect
 import json
@@ -162,6 +163,9 @@ class ToolSpec[ArgsT: BaseModel]:
     ) -> "Tool[BaseModel, Any]":
         """Create a tool directly from a normal typed Python callable.
 
+        An async function runs on the event loop. A sync function runs in a
+        worker thread, so it must be thread-safe.
+
         The function signature becomes the tool schema. Visible parameters must
         be type annotated. Parameters named `cancellation_token` and `context`
         are treated as framework-injected and are excluded from the tool
@@ -178,6 +182,7 @@ class ToolSpec[ArgsT: BaseModel]:
             strict: Provider schema enforcement; None preserves adapter defaults.
             retry_on_timeout: Allow the executor to retry an outer tool timeout.
                 Set False when a repeat can duplicate a remote side effect.
+                Always False for a sync function.
         """
         tool_name = name or _callable_name(func)
         tool_description = description or _callable_description(func, tool_name)
@@ -204,10 +209,7 @@ class ToolSpec[ArgsT: BaseModel]:
             else:
                 del context
 
-            result = func(**kwargs)
-            if inspect.isawaitable(result):
-                return await result
-            return result
+            return await _call_off_loop_if_sync(func, **kwargs)
 
         return Tool(
             name=tool_name,
@@ -217,7 +219,8 @@ class ToolSpec[ArgsT: BaseModel]:
             formatter=formatter,
             parameters_schema=parameters_schema,
             strict=strict,
-            retry_on_timeout=retry_on_timeout,
+            # The inferred handler is async, so apply the sync rule to `func`.
+            retry_on_timeout=retry_on_timeout and _is_async_callable(func),
         )
 
     @property
@@ -252,7 +255,11 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
         strict: bool | None = None,
         retry_on_timeout: bool = True,
     ) -> None:
-        """Initialize one callable tool definition."""
+        """Initialize one callable tool definition.
+
+        `retry_on_timeout` applies to async handlers only. It is always False
+        for a sync handler, which runs in a worker thread.
+        """
         super().__init__(
             name=name,
             description=description,
@@ -262,7 +269,9 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
         )
         self._handler = handler
         self._formatter = formatter
-        self.retry_on_timeout = retry_on_timeout
+        # A timeout cannot stop a worker thread. A retry of a sync handler could
+        # overlap the first attempt and duplicate its side effects.
+        self.retry_on_timeout = retry_on_timeout and _is_async_callable(handler)
 
     @property
     def handler(self) -> ToolHandler[ArgsT, ResultT]:
@@ -361,7 +370,7 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
         cancellation_token: CancellationToken,
         context: ToolExecutionContext | None = None,
     ) -> ResultT:
-        """Execute the tool handler.
+        """Execute the tool handler, using a worker thread for a sync handler.
 
         Args:
             args: Validated tool arguments.
@@ -371,14 +380,12 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
         Returns:
             ResultT: Tool execution result.
         """
-        result = self._handler(
+        return await _call_off_loop_if_sync(
+            self._handler,
             args,
             cancellation_token,
             context or ToolExecutionContext(),
         )
-        if inspect.isawaitable(result):
-            return await result
-        return result
 
     def return_value_as_string(self, value: ResultT) -> str:
         """Render a tool result into the string returned to the model."""
@@ -455,6 +462,31 @@ def as_tool(
         )
 
     return decorator
+
+
+def _is_async_callable(func: Callable[..., Any]) -> bool:
+    """Return whether calling `func` creates a coroutine without running it."""
+    return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(
+        cast(Any, func).__call__
+    )
+
+
+async def _call_off_loop_if_sync[**ParamsT, ResultT](
+    func: Callable[ParamsT, ResultT | Awaitable[ResultT]],
+    *args: ParamsT.args,
+    **kwargs: ParamsT.kwargs,
+) -> ResultT:
+    """Call `func` without blocking the event loop when it is a sync callable."""
+    if _is_async_callable(func):
+        result = func(*args, **kwargs)
+    else:
+        result = await asyncio.to_thread(func, *args, **kwargs)
+
+    # A sync wrapper can also return a coroutine. Await it on the event loop.
+    if inspect.isawaitable(result):
+        return await result
+
+    return result
 
 
 def _default_tool_formatter(value: object) -> str:

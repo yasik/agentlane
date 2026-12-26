@@ -198,10 +198,11 @@ class Tools:
     tool_call_timeout: float | None = None
     """Timeout in seconds for individual tool calls.
 
-    When set, each tool call will be wrapped in asyncio.wait_for with this timeout.
+    When set, the timeout applies to each attempt of a tool call.
     On timeout, retries up to tool_call_max_retries times when the tool permits
     timeout retries, then returns an error message to the LLM. A tool with
-    retry_on_timeout=False returns the timeout error without retrying.
+    retry_on_timeout=False, which includes every sync tool, returns the timeout
+    error without retrying.
     """
 
     tool_call_max_retries: int = 3
