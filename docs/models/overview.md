@@ -207,6 +207,13 @@ That is why `Config` stays narrow. It covers shared networking and control-plane
 concerns. Model-specific options are passed through per-call arguments instead
 of being forced into one large global settings object.
 
+When a request has an output schema, the client sends it to the provider,
+validates the response, and retries an invalid response up to
+`schema_validation_retries` times. If the model or a selected feature does not
+support structured output, set `Config(enforce_structured_output=False)`. The
+client then ignores the schema, so describe the expected structure in the
+prompt.
+
 ### OpenAI Responses adapter
 
 `agentlane_openai.ResponsesClient` delegates requests to the native OpenAI SDK.

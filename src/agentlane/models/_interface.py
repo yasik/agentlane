@@ -70,13 +70,15 @@ class Config:
     normalized into this shared config.
 
     Note on ``enforce_structured_output`` behavior:
-    1. If ``True``, the schema should not be included in the prompt. The client
-       will enforce schema-constrained output via the model API (e.g., response
-       format / structured output settings).
+    1. If ``True`` (the default), the client sends a supplied schema through the
+       model API (e.g., response format / structured output settings), validates
+       the response, and retries an invalid one. Do not repeat the schema in the
+       prompt. Requests without a schema, or with a plain-text schema, do not
+       change.
     2. ``True`` may not be compatible with certain model features (e.g., Anthropic
        extended thinking mode). In such cases, disable those features or set
        ``enforce_structured_output=False``.
-    3. If ``False``, the schema must be passed in the prompt manually (e.g., as part
+    3. If ``False``, the client ignores the schema. It must be passed in the prompt manually (e.g., as part
        of the system/user instructions) to guide the model toward the desired
        structure.
     """
@@ -117,10 +119,11 @@ class Config:
     vertex_location: str | None = None
     """Vertex AI project location."""
 
-    enforce_structured_output: bool = False
-    """Whether to enforce JSON schema on the LLM response. If this is True,
-    the response format should be explicitly set to expect structured deterministic
-    output from the LLM."""
+    enforce_structured_output: bool = True
+    """Whether to enforce the output schema of a request on the LLM response.
+
+    Requests without a schema are not affected.
+    """
 
     tracing: ModelTracing = ModelTracing.DISABLED
     """The tracing mode for the LLM client."""

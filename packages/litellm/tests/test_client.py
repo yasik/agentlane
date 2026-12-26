@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
@@ -482,6 +483,34 @@ def test_litellm_client_redacts_credentials_from_stream_log(
     assert await_kwargs["default_headers"]["Proxy-Authorization"] == (
         "Bearer canary-proxy"
     )
+
+
+@pytest.mark.parametrize("enforced", [None, False])
+def test_litellm_client_sends_the_schema_unless_enforcement_is_off(
+    monkeypatch: pytest.MonkeyPatch, enforced: bool | None
+) -> None:
+    """A supplied schema is enforced by default, and ignored on request."""
+    config = Config(api_key="test-key", model="gpt-4o")
+    if enforced is not None:
+        config = replace(config, enforce_structured_output=enforced)
+    completion_mock = AsyncMock(
+        return_value=_make_model_response('{"message": "hello"}')
+    )
+    monkeypatch.setattr(litellm, "acompletion", completion_mock)
+
+    asyncio.run(
+        Client(config).get_response(
+            messages=[{"role": "user", "content": "Return JSON."}],
+            schema=StructuredResponse,
+        )
+    )
+
+    await_kwargs = cast(dict[str, Any], cast(Any, completion_mock.await_args).kwargs)
+    if enforced is None:
+        response_format = await_kwargs["response_format"]
+        assert response_format["json_schema"]["name"] == "StructuredResponse"
+    else:
+        assert "response_format" not in await_kwargs
 
 
 def test_litellm_factory_forwards_default_model_args(

@@ -418,7 +418,6 @@ def test_responses_client_get_response_converts_and_forwards_configuration() -> 
         Config(
             api_key="test-key",
             model="gpt-4o",
-            enforce_structured_output=True,
         ),
         text={"verbosity": "low"},
     )
@@ -462,6 +461,26 @@ def test_responses_client_get_response_converts_and_forwards_configuration() -> 
     assert await_kwargs["text"]["format"]["schema"]["properties"] == {
         "message": {"title": "Message", "type": "string"}
     }
+
+
+def test_responses_client_can_ignore_the_schema() -> None:
+    """A client that turns enforcement off sends no output format."""
+    client = ResponsesClient(
+        Config(api_key="test-key", model="test", enforce_structured_output=False)
+    )
+    create_mock = AsyncMock(return_value=_make_response("free text"))
+    cast(Any, client)._openai_client.responses.create = create_mock
+
+    response = asyncio.run(
+        client.get_response(
+            messages=[{"role": "user", "content": "Return JSON."}],
+            schema=StructuredResponse,
+        )
+    )
+
+    assert response.choices[0].message.content == "free text"
+    assert create_mock.await_args is not None
+    assert "text" not in create_mock.await_args.kwargs
 
 
 @pytest.mark.parametrize("repair", ["schema", "refusal"])
