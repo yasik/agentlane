@@ -370,6 +370,7 @@ def test_plan_tool_prompt_metadata_renders_through_shim() -> None:
         )
 
         await bound.prepare_turn(turn)
+        await bound.prepare_request(turn)
 
         assert isinstance(state.instructions, str)
         assert "- write_plan: Write or update the task plan" in state.instructions

@@ -42,13 +42,14 @@ inherit the parent's system prompt or conversation history.
 Tool visibility has two inheritance paths that are easy to conflate:
 
 1. Direct descriptor tools are resolved through `AgentDescriptor.tools` and
-   `ToolConfig`. These are the tools inherited, replaced, or filtered by
-   `INHERIT_TOOLS`, `OVERRIDE_TOOLS`, and `RESTRICT_TOOLS.only(...)`.
+   `ToolConfig`.
 2. Shim-contributed tools are added later by inherited descriptor shims during
    `prepare_turn(...)`. When the parent exposes
    `base_harness_tools(cwd=..., permissions=..., approval_callback=...)`
    through `HarnessToolsShim`, spawned helpers get those same configured base
    tools and prompt guidance through this shim path.
+
+The tool policy of the helper applies to both paths.
 
 Inherited direct tools and shim-contributed tools are merged by tool name so
 duplicate definitions are exposed only once. Predefined handoffs are separate:
@@ -60,7 +61,7 @@ Tool inheritance is controlled by the same `ToolConfig` policy used by
 
 1. `INHERIT_TOOLS` inherits parent tools and merges child-local additions.
 2. `OVERRIDE_TOOLS` ignores parent tools; with no explicit tools it exposes no
-   direct tools.
+   tools.
 3. `RESTRICT_TOOLS.only(...)` filters inherited parent tools by name and then
    merges child-local additions.
 4. Bare `Tools(...)` and `None` are compatibility shorthands for override

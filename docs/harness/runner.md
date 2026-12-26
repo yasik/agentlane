@@ -509,7 +509,8 @@ The runner resolves child-visible direct tools with `ToolConfig`.
 `INHERIT_TOOLS` merges parent and child-local tools, `OVERRIDE_TOOLS` replaces
 or clears parent tools, and `RESTRICT_TOOLS.only(...)` filters inherited parent
 tools by name before adding child-local tools. Bare `Tools(...)` and `None`
-preserve legacy override behavior.
+preserve legacy override behavior. The policy also limits the tools that
+inherited shims add to a generic spawned helper.
 
 `agent_max_depth` is inclusive for generic spawned agents. A direct child has
 depth 1, so `Runner(agent_max_depth=4)` allows delegated agents through depth

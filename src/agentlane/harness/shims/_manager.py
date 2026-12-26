@@ -17,6 +17,7 @@ from ._base import (
     ShimBindingContext,
     ToolSourceBinding,
 )
+from ._limit import LimitToolsShim
 from ._types import PreparedTurn
 
 
@@ -26,9 +27,6 @@ class _InheritedShim(DelegatingShim):
     def __init__(
         self, definition: Shim, bindings: tuple[ToolSourceBinding, ...]
     ) -> None:
-        # A grandchild must use its new limits, not an older adapter's limits.
-        if isinstance(definition, _InheritedShim):
-            definition = definition.inner
         super().__init__(definition)
         self._bindings = bindings
 
@@ -202,17 +200,34 @@ class BoundShimManager:
         names: frozenset[str],
         *,
         inherit_definitions: bool,
+        allowed: frozenset[str] | None = None,
     ) -> tuple[Shim, ...]:
-        """Rebind dynamic tool sources without copying executable closures."""
+        """Rebind dynamic tool sources without copying executable closures.
+
+        Args:
+            names: Names of the parent tools that the child can see.
+            inherit_definitions: Whether the child also gets the shims that have no
+                dynamic tools.
+            allowed: Names of the tools that an inherited shim can add, or `None` for
+                all. A name can be in `allowed` but not in `names`, because the
+                parent used all its calls to that tool.
+        """
         shims: list[Shim] = []
         for definition, session in zip(self._definitions, self._sessions, strict=True):
             bindings = session.inherit_tools(names)
-            if bindings:
-                shims.append(_InheritedShim(definition, bindings))
-            elif bindings is not None:
+            if not (inherit_definitions if bindings is None else bindings):
                 continue
-            elif inherit_definitions:
-                shims.append(definition)
+
+            # A grandchild must use its new limits, not an older adapter's limits.
+            if bindings and isinstance(definition, _InheritedShim):
+                definition = definition.inner
+
+            # Limit the source too, because a wrapper around it can add other tools.
+            if allowed is not None:
+                definition = LimitToolsShim(definition, allowed)
+            shims.append(
+                _InheritedShim(definition, bindings) if bindings else definition
+            )
         return tuple(shims)
 
 

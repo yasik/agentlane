@@ -82,9 +82,10 @@ agent = create_centralized(
 
 `read`, `grep`, and `bash` are your tools, and `recorder` is your `RunnerHooks`
 instance. `RESTRICT_TOOLS.only(...)` gives helpers only the named coordinator
-tools, so it also removes the `agent` tool from the helper tool list. With the
-default policy, helpers see the `agent` tool. A helper call to it returns a
-depth-limit message and starts no agent.
+tools, and it also limits the tools that a shim adds. Here, it removes the
+`agent` tool from the helper tool list. With the default policy, helpers see the
+`agent` tool. A helper call to it returns a depth-limit message and starts no
+agent.
 
 The `hooks` argument applies to the coordinator and to each helper. Each
 callback receives the task that runs it. To tell the coordinator from a helper,

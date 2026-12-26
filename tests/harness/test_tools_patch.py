@@ -426,6 +426,7 @@ def test_patch_tool_prompt_metadata_renders_through_shim(tmp_path: Path) -> None
 
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await bound.prepare_turn(turn)
+        await bound.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["patch"]

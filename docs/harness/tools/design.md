@@ -153,7 +153,8 @@ workspace_tools = (
 ## HarnessToolsShim
 
 `HarnessToolsShim` merges tool schemas into each prepared turn and appends the
-definitions' prompt metadata to the first turn's system instructions. Pass
+definitions' prompt metadata to the first turn's system instructions. It leaves
+out the tools that a tool policy or another shim removed. Pass
 `prompt_guidelines=` for guidance that belongs to the shim configuration rather
 than to one tool definition, such as workspace-level path rules:
 

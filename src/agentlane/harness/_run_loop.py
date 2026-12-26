@@ -91,7 +91,7 @@ from ._run import (
 )
 from ._stream_base import BaseRunStream
 from ._task import Task
-from ._tooling import InheritTools, RestrictTools, ToolConfig
+from ._tooling import ToolConfig, inherited_tool_names
 from .shims import PreparedTurn, Shim
 from .shims._manager import BoundShimManager
 
@@ -1598,18 +1598,17 @@ def _child_shims(
 ) -> tuple[Shim, ...]:
     """Resolve inherited dynamic sources separately from child-local tools."""
     visible_names = frozenset(tool.name for tool in visible_tools.normalized_tools)
-    names: frozenset[str]
-    if isinstance(policy, InheritTools):
-        names = visible_names
-    elif isinstance(policy, RestrictTools):
-        names = visible_names.intersection(policy.names)
-    else:
-        names = frozenset()
+    allowed = inherited_tool_names(policy)
+    names = visible_names if allowed is None else visible_names & allowed
 
     # Use the bound manager to retain only the child-visible tool sources.
     manager = _shim_manager(agent)
     if manager is not None:
-        return manager.child_shims(names, inherit_definitions=inherit_definitions)
+        return manager.child_shims(
+            names,
+            inherit_definitions=inherit_definitions,
+            allowed=allowed,
+        )
 
     return tuple(runner_task.shims or ()) if inherit_definitions else ()
 

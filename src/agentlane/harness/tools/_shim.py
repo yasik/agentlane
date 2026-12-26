@@ -77,14 +77,14 @@ class _BoundHarnessToolsShim(BoundShim):
         *,
         shim_name: str,
         definitions: tuple[HarnessToolDefinition, ...],
-        prompt_block: str | None,
+        prompt_guidelines: tuple[str, ...],
     ) -> None:
         self._shim_name = shim_name
         self._current_run_state: RunState | None = None
         self._definitions = tuple(
             self._bind_definition(definition) for definition in definitions
         )
-        self._prompt_block = prompt_block
+        self._prompt_guidelines = prompt_guidelines
 
     async def on_run_start(
         self,
@@ -118,8 +118,7 @@ class _BoundHarnessToolsShim(BoundShim):
                 )
             )
 
-        if self._prompt_block is None:
-            return
+    async def prepare_request(self, turn: PreparedTurn) -> None:
         if turn.run_state.turn_count != 1:
             return
 
@@ -127,7 +126,22 @@ class _BoundHarnessToolsShim(BoundShim):
         if turn.run_state.shim_state.get(marker_key) is True:
             return
 
-        turn.append_system_instruction(self._prompt_block)
+        # Other shims can remove tools in `prepare_turn`. Describe only the tools
+        # that the model gets, because a call to a different one fails the run.
+        tools = turn.tools.normalized_tools if turn.tools else ()
+        visible = {tool.name for tool in tools}
+        prompt_block = render_harness_tools_prompt(
+            definitions=[
+                definition
+                for definition in self._definitions
+                if definition.tool.name in visible
+            ],
+            prompt_guidelines=self._prompt_guidelines,
+        )
+        if prompt_block is None:
+            return
+
+        turn.append_system_instruction(prompt_block)
         turn.run_state.shim_state[marker_key] = True
 
     def _require_shim_state(self) -> ShimState:
@@ -179,10 +193,7 @@ class HarnessToolsShim(Shim):
         return _BoundHarnessToolsShim(
             shim_name=self._name,
             definitions=self._definitions,
-            prompt_block=render_harness_tools_prompt(
-                definitions=self._definitions,
-                prompt_guidelines=self._prompt_guidelines,
-            ),
+            prompt_guidelines=self._prompt_guidelines,
         )
 
 

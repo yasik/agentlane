@@ -141,8 +141,7 @@ them by name before adding child-local tools. Descriptor shims are inherited as
 shim definitions and then bind for the child agent. If those inherited shims
 include `HarnessToolsShim(base_harness_tools(...))`, the helper gets the same
 configured first-party tools and prompt guidance through the normal
-prepared-turn path. Those shim-contributed tools are not direct descriptor
-tools, but they still become model-visible for the prepared turn.
+prepared-turn path. The tool policy also limits these shim-contributed tools.
 
 Predefined handoffs are another category again. The model sees a handoff schema
 like a tool, but the runner intercepts the call and transfers control instead

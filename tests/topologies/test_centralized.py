@@ -15,6 +15,8 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
+    INHERIT_TOOLS,
+    OVERRIDE_TOOLS,
     RESTRICT_TOOLS,
     DefaultAgentTool,
     JsonFileStateStore,
@@ -23,10 +25,15 @@ from agentlane.harness import (
     RunState,
     RunToolEndEvent,
     Task,
+    ToolConfig,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim
-from agentlane.harness.tools import HarnessToolsShim, agent_tool
+from agentlane.harness.tools import (
+    HarnessToolDefinition,
+    HarnessToolsShim,
+    agent_tool,
+)
 from agentlane.messaging import AgentId
 from agentlane.models import MessageDict, ModelResponse, ToolCall, Tools
 from agentlane.models.run import RunContext
@@ -382,6 +389,71 @@ async def test_worker_tools_policy_limits_helper_tools() -> None:
         DEFAULT_AGENT_TOOL_NAME,
     }
     assert [t.name for t in worker_tools.normalized_tools] == ["read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        (INHERIT_TOOLS, {"read", "write", DEFAULT_AGENT_TOOL_NAME}),
+        (RESTRICT_TOOLS.only("read"), {"read"}),
+        (OVERRIDE_TOOLS, set[str]()),
+        (OVERRIDE_TOOLS.with_tools(Tools(tools=[echo_tool("write")])), {"write"}),
+    ],
+)
+async def test_worker_tools_policy_limits_shim_tools(
+    policy: ToolConfig, expected: set[str]
+) -> None:
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[_delegate("reader")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Read it.")])
+    shim = HarnessToolsShim(
+        [
+            HarnessToolDefinition(tool=echo_tool(name), prompt_snippet="Use it")
+            for name in ("read", "write")
+        ]
+    )
+    agent = create_centralized(lead, worker, shims=[shim], worker_tools=policy)
+
+    await agent.run("Complete the task.")
+
+    # The prompt of the helper names exactly the shim tools that it can call.
+    tools = worker.call_tools[0]
+    names = {tool.name for tool in tools.normalized_tools} if tools else set[str]()
+    assert names == expected
+    system = str(worker.calls[0][0]["content"])
+    for name in ("read", "write"):
+        assert (f"- {name}: Use it" in system) == (name in expected)
+
+
+@pytest.mark.asyncio
+async def test_helper_gets_a_shim_tool_after_the_coordinator_used_its_calls() -> None:
+    read = make_tool_call(tool_id="read", name="read", arguments='{"text": "x"}')
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[read]),
+            make_assistant_response(None, tool_calls=[_delegate("reader")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Read it.")])
+    agent = create_centralized(
+        lead,
+        worker,
+        tools=Tools(tools=[], tool_call_limits={"read": 1}),
+        shims=[HarnessToolsShim([HarnessToolDefinition(tool=echo_tool("read"))])],
+        worker_tools=RESTRICT_TOOLS.only("read"),
+    )
+
+    await agent.run("Complete the task.")
+
+    tools = worker.call_tools[0]
+    assert tools is not None
+    assert [tool.name for tool in tools.normalized_tools] == ["read"]
 
 
 class _ParentRecorder(RunnerHooks):

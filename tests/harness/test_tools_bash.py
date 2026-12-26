@@ -700,6 +700,7 @@ def test_bash_tool_prompt_snippet_through_harness_tools_shim() -> None:
         )
 
         await bound.prepare_turn(turn)
+        await bound.prepare_request(turn)
         return cast(str, state.instructions)
 
     instructions = asyncio.run(scenario())
