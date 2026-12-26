@@ -3,13 +3,12 @@
 import asyncio
 import json
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-import pytest_asyncio
 from agentlane_comms import Server
 from harness.tools_test_utils import (
     EchoArgs,
@@ -98,13 +97,6 @@ class _PeerModel(Model[ModelResponse]):
             {tool.name for tool in tools.normalized_tools} if tools else set()
         )
         return await self._scripts[name](len(requests) - 1)
-
-
-@pytest_asyncio.fixture(name="client")
-async def fixture_client(tmp_path: Path) -> AsyncGenerator[Client]:
-    async with Server(tmp_path / "channels.sqlite") as server:
-        async with Client(server.url) as client:
-            yield client
 
 
 def _call(name: str, /, **arguments: object) -> ModelResponse:
@@ -211,7 +203,7 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     assert "The other agents are:\n- peer-1: Reads the logs.\n\n" in system
     assert "channels:\n- findings: Verified results.\n- general\n\n" in system
     assert "you get a <board_update> when there is something new" in system
-    assert "The other agents see only what you post" in system
+    assert "No agent leads the others or sees their final answers." in system
     assert "Publish in out/peer-2." in system
     assert {"echo", "comms_post_message"} <= model.tool_names["peer-2"]
     assert DEFAULT_AGENT_TOOL_NAME not in model.tool_names["peer-2"]

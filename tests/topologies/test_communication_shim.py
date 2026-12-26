@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -10,7 +10,6 @@ from typing import Any
 
 import httpx
 import pytest
-import pytest_asyncio
 from agentlane_comms import Server
 from harness.tools_test_utils import (
     EchoArgs,
@@ -46,13 +45,6 @@ from agentlane.topologies.communication import (
     Snapshot,
     Subscription,
 )
-
-
-@pytest_asyncio.fixture(name="client")
-async def fixture_client(tmp_path: Path) -> AsyncGenerator[Client]:
-    async with Server(tmp_path / "board.sqlite") as server:
-        async with Client(server.url) as client:
-            yield client
 
 
 def _call(tool: str, /, **arguments: object) -> ModelResponse:

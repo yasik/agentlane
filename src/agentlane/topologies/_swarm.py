@@ -1,39 +1,26 @@
 """Run equal peers on one goal with existing harness and channel primitives."""
 
 import asyncio
-import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from strenum import LowercaseStrEnum
 
 from agentlane.harness import (
-    DEFAULT_AGENT_TOOL_NAME,
     AgentDescriptor,
     ModelCallLimitError,
-    Runner,
     RunnerHooks,
     RunResult,
     RunState,
     Task,
     coerce_runner_hooks,
     copy_run_state,
-    resolve_tools,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import ExcludeToolsShim
-from agentlane.models import Tools
 
 from ._prompt import render_peer_instructions
-from .communication import (
-    DEFAULT_MAX_UPDATE_CHARS,
-    Channel,
-    Client,
-    CommunicationShim,
-)
-
-_NO_LIMIT = sys.maxsize
-"""Value for harness limits that must not end the work of a peer."""
+from ._team import create_channels, create_team_agent
+from .communication import DEFAULT_MAX_UPDATE_CHARS, Channel, Client
 
 
 class SwarmStatus(LowercaseStrEnum):
@@ -206,12 +193,8 @@ async def run_swarm(
         for peer in peers
     }
 
-    # Finish the setup before the first model call, so that every peer finds the
-    # channels that its instructions name and misses no message in them.
-    for channel in channels:
-        await communication.create_channel(
-            channel.name, description=channel.description, subscribers=list(agents)
-        )
+    # Finish the setup before the first model call.
+    await create_channels(communication, channels, subscribers=list(agents))
 
     # Wait until all peers finish, one peer fails, or the time is over.
     runs = {
@@ -354,36 +337,15 @@ def create_peer(
     if not channels:
         raise ValueError("a swarm needs at least 1 channel")
 
-    # Two of these shims save their position under one key and lose messages.
-    if any(isinstance(shim, CommunicationShim) for shim in peer.shims or ()):
-        raise ValueError("a peer must not have its own CommunicationShim")
-
     instructions = render_peer_instructions(peer, peers=peers, channels=channels)
 
-    # After the default of 10 round trips, the harness removes all tools from
-    # the model request, which would end a long run early.
-    tools = replace(
-        resolve_tools(peer.tools) or Tools(tools=()),
-        max_tool_round_trips=_NO_LIMIT,
-    )
-
-    shims = (
-        # Add updates first, so that a compaction shim of the caller counts them.
-        CommunicationShim(
-            communication,
-            agent=peer.name,
-            known_agents=names,
-            max_update_chars=max_update_chars,
-        ),
-        *(peer.shims or ()),
-        # Shims can add the helper tool, so remove it on each turn.
-        ExcludeToolsShim(names=(DEFAULT_AGENT_TOOL_NAME,), name="swarm-no-helpers"),
-    )
-
-    return DefaultAgent(
-        descriptor=replace(peer, instructions=instructions, tools=tools, shims=shims),
-        runner=Runner(max_turns=_NO_LIMIT, max_attempts=max_attempts),
+    return create_team_agent(
+        replace(peer, instructions=instructions),
+        communication=communication,
+        known_agents=names,
         hooks=hooks,
+        max_attempts=max_attempts,
+        max_update_chars=max_update_chars,
     )
 
 
