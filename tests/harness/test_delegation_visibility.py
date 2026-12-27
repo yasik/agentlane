@@ -509,6 +509,74 @@ def test_failed_child_returns_error_detail_and_partial_work() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("arguments", ['{"name":"Worker"}', "[]", "{"])
+def test_invalid_agent_tool_arguments_return_an_error(arguments: str) -> None:
+    async def scenario() -> None:
+        model = SequenceModel(
+            [
+                _call("agent", arguments),
+                _call("agent", '{"name":"Worker","task":"Find it."}'),
+                make_assistant_response(content="Found it."),
+                make_assistant_response(content="Done."),
+            ]
+        )
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=model,
+                shims=(HarnessToolsShim((agent_tool(),)),),
+            ),
+        )
+
+        result = await agent.run("go")
+
+        # The model reads the error, corrects the call, and continues.
+        assert result.final_output == "Done."
+        error = _last_tool_result(model, 1)
+        assert error.startswith("Error: Invalid arguments for delegated tool 'agent'")
+
+    asyncio.run(scenario())
+
+
+def test_parallel_children_keep_their_own_failure_detail() -> None:
+    async def scenario() -> None:
+        lead_model = SequenceModel(
+            [
+                make_assistant_response(
+                    content=None,
+                    tool_calls=[
+                        make_tool_call(
+                            tool_id=f"call_{number}",
+                            name="agent",
+                            arguments=f'{{"name": "Worker{number}", "task": "Try."}}',
+                        )
+                        for number in range(3)
+                    ],
+                ),
+                make_assistant_response(content="handled"),
+            ]
+        )
+        worker_model = _ScriptedModel([_ProviderRateLimitError("no")] * 3)
+        lead = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=lead_model,
+                tools=Tools(tools=(), parallel_tool_calls=True),
+                shims=(HarnessToolsShim((agent_tool(model=worker_model),)),),
+            )
+        )
+
+        await lead.run("go")
+
+        # Each worker reports its error, not only the one that started last.
+        results = [m["content"] for m in lead_model.calls[1] if m["role"] == "tool"]
+        assert len(results) == 3
+        for result in results:
+            assert "Error type: _ProviderRateLimitError" in str(result)
+
+    asyncio.run(scenario())
+
+
 def test_failed_child_hides_messages_the_harness_did_not_write() -> None:
     async def scenario() -> None:
         parent_model = SequenceModel(

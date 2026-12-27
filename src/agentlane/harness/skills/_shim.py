@@ -77,18 +77,6 @@ class _BoundSkillsShim(BoundShim):
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self._current_run_state = turn.run_state
 
-        # The system catalog survives compaction. Full instructions remain in
-        # tool results and can be loaded again only when the model needs them.
-        if len(self._catalog) > 0 and turn.run_state.turn_count == 1:
-            skills_prompt = render_skills_system_prompt(
-                template=self._system_prompt,
-                context=SkillsSystemPromptContext(
-                    tool_name=self._tool_name,
-                    skills=tuple(self._catalog),
-                ),
-            )
-            turn.append_system_instruction(skills_prompt)
-
         if len(self._catalog) == 0:
             return
 
@@ -99,6 +87,27 @@ class _BoundSkillsShim(BoundShim):
             shim_state=turn.run_state.shim_state,
             active_names_key=active_skill_names_key(self._shim_name),
         )
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        if len(self._catalog) == 0 or turn.run_state.turn_count != 1:
+            return
+
+        # Other shims can remove the tool in `prepare_turn`. The skills are of no use
+        # without it, because it loads their instructions.
+        tools = turn.tools.normalized_tools if turn.tools else ()
+        if all(tool.name != self._tool_name for tool in tools):
+            return
+
+        # The system catalog survives compaction. Full instructions remain in
+        # tool results and can be loaded again only when the model needs them.
+        skills_prompt = render_skills_system_prompt(
+            template=self._system_prompt,
+            context=SkillsSystemPromptContext(
+                tool_name=self._tool_name,
+                skills=tuple(self._catalog),
+            ),
+        )
+        turn.append_system_instruction(skills_prompt)
 
     async def on_request_prepared(
         self,

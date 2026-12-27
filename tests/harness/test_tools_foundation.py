@@ -4,7 +4,13 @@ from typing import cast
 
 import pytest
 
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness import AgentDescriptor
+from agentlane.harness.agents import DefaultAgent
+from agentlane.harness.shims import (
+    ExcludeToolsShim,
+    PreparedTurn,
+    ShimBindingContext,
+)
 from agentlane.harness.tools import (
     BASE_TOOL_NAMES,
     GitignoreMatcher,
@@ -20,7 +26,13 @@ from agentlane.harness.tools import (
 )
 from agentlane.models import Tools
 
-from .tools_test_utils import echo_tool, run_state, run_tool
+from .tools_test_utils import (
+    SequenceModel,
+    echo_tool,
+    make_assistant_response,
+    run_state,
+    run_tool,
+)
 
 
 def test_base_harness_tools_includes_current_tool_set() -> None:
@@ -230,6 +242,7 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
             model_args=None,
         )
         await bound.prepare_turn(first_turn)
+        await bound.prepare_request(first_turn)
 
         assert first_turn.tools is not None
         assert [tool.name for tool in first_turn.tools.normalized_tools] == [
@@ -253,10 +266,38 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
             model_args=None,
         )
         await bound.prepare_turn(second_turn)
+        await bound.prepare_request(second_turn)
 
         assert state.instructions == instructions_after_first
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_harness_tools_shim_does_not_describe_a_removed_tool() -> None:
+    model = SequenceModel([make_assistant_response("Done.")])
+    shim = HarnessToolsShim(
+        [
+            HarnessToolDefinition(
+                tool=echo_tool(name),
+                prompt_snippet="Use it",
+                prompt_guidelines=[f"Rule for {name}."],
+            )
+            for name in ("read", "write")
+        ]
+    )
+
+    # The second shim removes the tool after the first shim added it.
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="Agent", model=model, shims=[shim, ExcludeToolsShim(names=["write"])]
+        )
+    )
+    await agent.run("Go.")
+
+    system = str(model.calls[0][0]["content"])
+    assert "- read: Use it" in system and "Rule for read." in system
+    assert "write" not in system
 
 
 def test_harness_tools_shim_renders_shim_level_prompt_guidelines() -> None:
@@ -285,6 +326,7 @@ def test_harness_tools_shim_renders_shim_level_prompt_guidelines() -> None:
         )
 
         await bound.prepare_turn(turn)
+        await bound.prepare_request(turn)
 
         assert definition.prompt_guidelines == (
             "Use workspace-relative paths.",

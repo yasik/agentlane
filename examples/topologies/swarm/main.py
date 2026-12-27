@@ -22,7 +22,12 @@ from agentlane_openai import ResponsesClient
 from agentlane.harness import AgentDescriptor, ModelCallLimit
 from agentlane.models import Config, Model, ModelResponse, Tools, as_tool
 from agentlane.topologies import SwarmResult, run_swarm
-from agentlane.topologies.communication import Channel, Client, Snapshot
+from agentlane.topologies.communication import (
+    Channel,
+    Client,
+    CommunicationConfig,
+    Snapshot,
+)
 
 GOAL = """\
 Checkout errors started at 14:05. Find the change that caused them.
@@ -117,8 +122,7 @@ async def run_demo(model: Model[ModelResponse]) -> None:
             result = await run_swarm(
                 GOAL,
                 peers,
-                communication=client,
-                channels=CHANNELS,
+                communication=CommunicationConfig(client=client, channels=CHANNELS),
                 timeout=SWARM_TIMEOUT,
                 hooks=limit,
             )

@@ -15,6 +15,8 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
+    INHERIT_TOOLS,
+    OVERRIDE_TOOLS,
     RESTRICT_TOOLS,
     DefaultAgentTool,
     JsonFileStateStore,
@@ -23,11 +25,15 @@ from agentlane.harness import (
     RunState,
     RunToolEndEvent,
     Task,
+    ToolConfig,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim
-from agentlane.harness.tools import HarnessToolsShim, agent_tool
-from agentlane.messaging import AgentId
+from agentlane.harness.tools import (
+    HarnessToolDefinition,
+    HarnessToolsShim,
+    agent_tool,
+)
 from agentlane.models import MessageDict, ModelResponse, ToolCall, Tools
 from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
@@ -86,7 +92,7 @@ async def test_factory_reuses_agents_tools_shims_and_native_events() -> None:
         tools=supplied_tools,
         shims=(_SharedInstruction(),),
         instructions="Coordinator guidance.",
-        worker_instructions="Worker guidance.",
+        sub_agent_instructions="Worker guidance.",
     )
     assert type(agent) is DefaultAgent
 
@@ -162,10 +168,10 @@ async def test_extra_delegations_wait_for_a_free_worker_slot() -> None:
     agent = create_centralized(
         lead,
         worker,
-        max_population=2,
+        max_sub_agents=1,
         tools=Tools(tools=(), parallel_tool_calls=True),
         shims=(HoldWorker(),),
-        worker_instructions="Worker guidance.",
+        sub_agent_instructions="Worker guidance.",
     )
 
     run = asyncio.create_task(agent.run("Delegate independent work."))
@@ -195,6 +201,32 @@ async def test_extra_delegations_wait_for_a_free_worker_slot() -> None:
 
 
 @pytest.mark.asyncio
+async def test_helpers_run_at_the_same_time_by_default() -> None:
+    # Each helper waits here until the other one also runs.
+    both_started = asyncio.Barrier(2)
+
+    class WaitForOther(RunnerHooks):
+        async def on_agent_start(self, task: Task, state: RunState) -> None:
+            if task.parent_task_id is not None:
+                await both_started.wait()
+
+    lead = SequenceModel(
+        [
+            make_assistant_response(
+                None, tool_calls=[_delegate("one"), _delegate("two")]
+            ),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Ok.") for _ in range(2)])
+    agent = create_centralized(lead, worker, hooks=WaitForOther())
+
+    result = await asyncio.wait_for(agent.run("Start."), timeout=5)
+
+    assert result.final_output == "Done."
+
+
+@pytest.mark.asyncio
 async def test_workers_cannot_spawn_more_helpers() -> None:
     lead = SequenceModel(
         [
@@ -208,7 +240,7 @@ async def test_workers_cannot_spawn_more_helpers() -> None:
             make_assistant_response("Solved it directly."),
         ]
     )
-    agent = create_centralized(lead, worker, max_population=3)
+    agent = create_centralized(lead, worker, max_sub_agents=2)
 
     result = await agent.run("Complete the task.")
 
@@ -218,13 +250,13 @@ async def test_workers_cannot_spawn_more_helpers() -> None:
 
 
 @pytest.mark.asyncio
-async def test_population_one_excludes_direct_and_shim_delegation() -> None:
+async def test_coordinator_without_sub_agents_has_no_agent_tool() -> None:
     lead = SequenceModel([make_assistant_response("Done without helpers.")])
     worker = SequenceModel([])
     agent = create_centralized(
         lead,
         worker,
-        max_population=1,
+        max_sub_agents=0,
         tools=Tools(tools=(DefaultAgentTool(),)),
         shims=(HarnessToolsShim((agent_tool(),)),),
     )
@@ -239,43 +271,9 @@ async def test_population_one_excludes_direct_and_shim_delegation() -> None:
     )
 
 
-@pytest.mark.parametrize("population", [0, -1, True])
-def test_population_must_be_a_positive_integer(population: int) -> None:
-    with pytest.raises(ValueError, match="positive integer"):
-        create_centralized(
-            SequenceModel([]), SequenceModel([]), max_population=population
-        )
-
-
-class _FailOnceModel(SequenceModel):
-    """Fail the first request, then return queued responses."""
-
-    def __init__(self, responses: list[ModelResponse]) -> None:
-        super().__init__(responses)
-        self.failures = 0
-
-    async def get_response(
-        self,
-        messages: list[MessageDict],
-        extra_call_args: dict[str, object] | None = None,
-        schema: object | None = None,
-        tools: Tools | None = None,
-        cancellation_token: CancellationToken | None = None,
-        parent_span: Span[Any] | None = None,
-        **kwargs: object,
-    ) -> ModelResponse:
-        if self.failures == 0:
-            self.failures += 1
-            raise ConnectionError("temporary failure")
-        return await super().get_response(
-            messages,
-            extra_call_args=extra_call_args,
-            schema=schema,
-            tools=tools,
-            cancellation_token=cancellation_token,
-            parent_span=parent_span,
-            **kwargs,
-        )
+def test_number_of_sub_agents_must_not_be_negative() -> None:
+    with pytest.raises(ValueError, match="max_sub_agents"):
+        create_centralized(SequenceModel([]), SequenceModel([]), max_sub_agents=-1)
 
 
 class _LlmStartRecorder(RunnerHooks):
@@ -288,7 +286,7 @@ class _LlmStartRecorder(RunnerHooks):
 
 
 @pytest.mark.asyncio
-async def test_runner_settings_apply_to_coordinator_runs() -> None:
+async def test_turn_limit_stops_the_coordinator() -> None:
     echo_call = make_tool_call(tool_id="echo", name="echo", arguments='{"text":"x"}')
     looping = SequenceModel(
         [
@@ -299,47 +297,30 @@ async def test_runner_settings_apply_to_coordinator_runs() -> None:
     limited = create_centralized(
         looping,
         SequenceModel([]),
-        max_population=1,
+        max_sub_agents=0,
         tools=Tools(tools=(echo_tool("echo"),)),
         max_turns=1,
     )
     with pytest.raises(RuntimeError, match="turn limit of 1"):
         await limited.run("Complete the task.")
 
-    flaky = _FailOnceModel([make_assistant_response("Recovered.")])
-    retrying = create_centralized(
-        flaky,
-        SequenceModel([]),
-        max_population=1,
-        max_attempts=2,
-        is_retryable=lambda exc: isinstance(exc, ConnectionError),
-    )
-
-    result = await retrying.run("Complete the task.")
-
-    assert result.final_output == "Recovered."
-    assert flaky.failures == 1
-
 
 @pytest.mark.asyncio
 async def test_agent_options_reach_the_coordinator(tmp_path: Path) -> None:
     store_path = tmp_path / "coordinator.json"
     recorder = _LlmStartRecorder()
-    agent_id = AgentId.from_values("study-coordinator", "trial-1")
     first_lead = SequenceModel([make_assistant_response("First answer.")])
     first = create_centralized(
         first_lead,
         SequenceModel([]),
         hooks=recorder,
         state_store=JsonFileStateStore(store_path),
-        agent_id=agent_id,
     )
 
     await first.run("First task.")
 
-    assert first.agent_id == agent_id
-    assert recorder.task_names == ["study-coordinator"]
-    assert "include all context the helper needs" in json.dumps(first_lead.calls[0])
+    assert recorder.task_names == ["coordinator"]
+    assert "include all context the sub-agent needs" in json.dumps(first_lead.calls[0])
 
     # A new agent with the same store continues the stored conversation.
     second_lead = SequenceModel([make_assistant_response("Second answer.")])
@@ -347,16 +328,16 @@ async def test_agent_options_reach_the_coordinator(tmp_path: Path) -> None:
         second_lead,
         SequenceModel([]),
         state_store=JsonFileStateStore(store_path),
-        agent_id=agent_id,
     )
 
     await second.run("Second task.")
 
+    assert second.agent_id == first.agent_id
     assert "First answer." in json.dumps(second_lead.calls[0])
 
 
 @pytest.mark.asyncio
-async def test_worker_tools_policy_limits_helper_tools() -> None:
+async def test_sub_agent_tools_policy_limits_helper_tools() -> None:
     lead = SequenceModel(
         [
             make_assistant_response(None, tool_calls=[_delegate("reader")]),
@@ -368,7 +349,7 @@ async def test_worker_tools_policy_limits_helper_tools() -> None:
         lead,
         worker,
         tools=Tools(tools=(echo_tool("read"), echo_tool("write"))),
-        worker_tools=RESTRICT_TOOLS.only("read"),
+        sub_agent_tools=RESTRICT_TOOLS.only("read"),
     )
 
     await agent.run("Complete the task.")
@@ -382,6 +363,71 @@ async def test_worker_tools_policy_limits_helper_tools() -> None:
         DEFAULT_AGENT_TOOL_NAME,
     }
     assert [t.name for t in worker_tools.normalized_tools] == ["read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [
+        (INHERIT_TOOLS, {"read", "write", DEFAULT_AGENT_TOOL_NAME}),
+        (RESTRICT_TOOLS.only("read"), {"read"}),
+        (OVERRIDE_TOOLS, set[str]()),
+        (OVERRIDE_TOOLS.with_tools(Tools(tools=[echo_tool("write")])), {"write"}),
+    ],
+)
+async def test_sub_agent_tools_policy_limits_shim_tools(
+    policy: ToolConfig, expected: set[str]
+) -> None:
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[_delegate("reader")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Read it.")])
+    shim = HarnessToolsShim(
+        [
+            HarnessToolDefinition(tool=echo_tool(name), prompt_snippet="Use it")
+            for name in ("read", "write")
+        ]
+    )
+    agent = create_centralized(lead, worker, shims=[shim], sub_agent_tools=policy)
+
+    await agent.run("Complete the task.")
+
+    # The prompt of the helper names exactly the shim tools that it can call.
+    tools = worker.call_tools[0]
+    names = {tool.name for tool in tools.normalized_tools} if tools else set[str]()
+    assert names == expected
+    system = str(worker.calls[0][0]["content"])
+    for name in ("read", "write"):
+        assert (f"- {name}: Use it" in system) == (name in expected)
+
+
+@pytest.mark.asyncio
+async def test_helper_gets_a_shim_tool_after_the_coordinator_used_its_calls() -> None:
+    read = make_tool_call(tool_id="read", name="read", arguments='{"text": "x"}')
+    lead = SequenceModel(
+        [
+            make_assistant_response(None, tool_calls=[read]),
+            make_assistant_response(None, tool_calls=[_delegate("reader")]),
+            make_assistant_response("Done."),
+        ]
+    )
+    worker = SequenceModel([make_assistant_response("Read it.")])
+    agent = create_centralized(
+        lead,
+        worker,
+        tools=Tools(tools=[], tool_call_limits={"read": 1}),
+        shims=[HarnessToolsShim([HarnessToolDefinition(tool=echo_tool("read"))])],
+        sub_agent_tools=RESTRICT_TOOLS.only("read"),
+    )
+
+    await agent.run("Complete the task.")
+
+    tools = worker.call_tools[0]
+    assert tools is not None
+    assert [tool.name for tool in tools.normalized_tools] == ["read"]
 
 
 class _ParentRecorder(RunnerHooks):
@@ -404,7 +450,7 @@ async def test_hooks_observe_helpers_with_coordinator_parent() -> None:
         ]
     )
     worker = SequenceModel([make_assistant_response("Worker finding.")])
-    agent = create_centralized(lead, worker, max_population=2, hooks=recorder)
+    agent = create_centralized(lead, worker, max_sub_agents=1, hooks=recorder)
 
     await agent.run("Complete the task.")
 
@@ -492,7 +538,7 @@ async def test_cancelled_run_reports_helper_partial_work_and_frees_slots() -> No
     agent = create_centralized(
         lead,
         worker,
-        max_population=3,
+        max_sub_agents=2,
         tools=Tools(tools=[echo_tool("echo")], parallel_tool_calls=True),
         hooks=recorder,
     )
@@ -535,7 +581,7 @@ async def test_wall_clock_timeout_reports_helper_partial_work() -> None:
     agent = create_centralized(
         lead,
         worker,
-        max_population=3,
+        max_sub_agents=2,
         tools=Tools(tools=[echo_tool("echo")], parallel_tool_calls=True),
         hooks=recorder,
     )

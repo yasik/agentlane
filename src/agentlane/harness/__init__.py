@@ -62,6 +62,7 @@ from ._tooling import (
     RestrictTools,
     RestrictToolsBuilder,
     ToolConfig,
+    inherited_tool_names,
     resolve_tools,
 )
 
@@ -124,6 +125,7 @@ __all__ = [
     "ToolOutcome",
     "coerce_runner_hooks",
     "copy_run_state",
+    "inherited_tool_names",
     "resolve_tools",
     "tool_outcome",
 ]

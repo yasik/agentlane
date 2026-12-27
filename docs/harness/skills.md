@@ -70,7 +70,7 @@ That shim does five core things:
 
 1. discovers skills once when it binds to a concrete agent instance,
 2. appends one skills guidance block to the system instruction before the first
-   model turn, if any skills were discovered,
+   model turn, if any skills were discovered and the model has the skill tool,
 3. contributes one cache-stable `activate_skill(name: str)` tool,
 4. adds the full skill instructions to the model context when the model
    activates a skill,

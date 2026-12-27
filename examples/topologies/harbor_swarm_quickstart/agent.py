@@ -23,7 +23,7 @@ from openai import APITimeoutError
 from agentlane.harness import AgentDescriptor, ModelCallLimit
 from agentlane.models import Config, Tools, as_tool
 from agentlane.topologies import SwarmResult, SwarmStatus, run_swarm
-from agentlane.topologies.communication import Channel, Client
+from agentlane.topologies.communication import Channel, Client, CommunicationConfig
 
 PEERS = ("peer-1", "peer-2", "peer-3")
 """Names of the peers. Each name is also a service in `docker-compose.yaml`."""
@@ -116,8 +116,7 @@ class SwarmAgent(BaseAgent):
             result = await run_swarm(
                 instruction,
                 peers,
-                communication=client,
-                channels=CHANNELS,
+                communication=CommunicationConfig(client=client, channels=CHANNELS),
                 timeout=SWARM_TIMEOUT,
                 hooks=limit,
             )

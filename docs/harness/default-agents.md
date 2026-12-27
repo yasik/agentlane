@@ -152,8 +152,8 @@ stack:
 [`RunResult`](../../src/agentlane/harness/_run.py) with four fields:
 
 1. `final_output` is the answer extracted from the terminal run turn
-2. `responses` is the raw `ModelResponse` list accumulated across the run
-3. `turn_count` is the number of model turns completed
+2. `responses` is the raw `ModelResponse` list of the conversation, including this run
+3. `turn_count` is the number of model turns in the conversation, including this run
 4. `run_state` is the final resumable `RunState` when available
 
 ```python

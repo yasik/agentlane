@@ -111,14 +111,14 @@ class RunState:
     """Persisted shim-owned state that must survive resumed runs."""
 
     turn_count: int = 0
-    """Number of model turns started for this run (1-based during a turn).
+    """Number of model turns started in this conversation (1-based during a turn).
 
     The runner increments this at the start of each turn, before shims prepare
     the turn and before the model is called. While turn N is being prepared or
     executed, `turn_count` is `N`; the first turn therefore observes
-    `turn_count == 1`. After the run finishes, it equals the total number of
-    turns that ran. Gate first-turn logic on `turn_count == 1` rather than a
-    "completed-turns" reading.
+    `turn_count == 1`. After a run finishes, it equals the total number of
+    turns of all completed runs so far. Gate first-turn logic on
+    `turn_count == 1` rather than a "completed-turns" reading.
     """
 
     revision: int = 0
@@ -152,10 +152,10 @@ class RunResult:
     """Final output extracted from the terminal run turn."""
 
     responses: list[ModelResponse]
-    """Raw model responses accumulated across the run."""
+    """Raw model responses of all completed runs of the conversation."""
 
     turn_count: int
-    """Total number of model turns that ran for this completed run.
+    """Total number of model turns of the conversation, including this run.
 
     Equal to the final value of `RunState.turn_count` (which the runner
     increments at the start of each turn), so a single-turn run reports `1`.

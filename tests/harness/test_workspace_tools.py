@@ -33,6 +33,7 @@ def test_workspace_tools_shim_renders_workspace_relative_guidance(
         )
 
         await bound.prepare_turn(turn)
+        await bound.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["write"]

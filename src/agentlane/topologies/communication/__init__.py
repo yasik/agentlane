@@ -1,6 +1,7 @@
 """HTTP communication primitives for task-scoped agent channels."""
 
 from ._client import Client
+from ._config import CommunicationConfig
 from ._errors import Error, ErrorCode, ErrorResponse
 from ._shim import CommunicationShim
 from ._types import (
@@ -40,6 +41,7 @@ __all__ = [
     "ChannelSnapshot",
     "ChannelSummary",
     "Client",
+    "CommunicationConfig",
     "CommunicationShim",
     "CreateChannelRequest",
     "Error",

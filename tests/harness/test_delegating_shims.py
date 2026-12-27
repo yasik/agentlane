@@ -561,6 +561,39 @@ def test_source_binding_none_and_empty_keep_distinct_inheritance_semantics() -> 
     asyncio.run(scenario())
 
 
+def test_tool_limit_applies_to_a_wrapper_around_a_tool_source() -> None:
+    class AddBash(DelegatingShim):
+        async def bind(self, context: ShimBindingContext) -> BoundShim:
+            return BoundAddBash(await self.inner.bind(context))
+
+    class BoundAddBash(DelegatingBoundShim):
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            await super().prepare_turn(turn)
+            turn.add_tools((named_tool("bash"),))
+
+    async def scenario() -> None:
+        source = _EqualToolSource("dynamic", frozenset({"read", "write"}))
+        parent = await BoundShimManager.bind(
+            shims=(AddBash(source),), context=_make_binding_context()
+        )
+        names = frozenset({"read"})
+        child = await BoundShimManager.bind(
+            shims=parent.child_shims(names, inherit_definitions=True, allowed=names),
+            context=_make_binding_context(),
+        )
+        # The grandchild has no own limit, so it keeps the limit of the child.
+        grandchild = await BoundShimManager.bind(
+            shims=child.child_shims(names, inherit_definitions=True),
+            context=_make_binding_context(),
+        )
+
+        assert await _visible_source_names(parent) == {"read", "write", "bash"}
+        assert await _visible_source_names(child) == {"read"}
+        assert await _visible_source_names(grandchild) == {"read"}
+
+    asyncio.run(scenario())
+
+
 def test_grandchild_source_bindings_replace_older_caps_without_unwrapping() -> None:
     async def scenario() -> None:
         first = _EqualToolSource("same", frozenset({"alpha", "alpha_extra"}))

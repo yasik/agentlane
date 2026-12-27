@@ -129,6 +129,11 @@ Directly filtering `turn.tools` affects only the tools present at that step.
 Exclusions preserve the tool settings during preparation, including when no
 tools remain, so later contributions keep those settings.
 
+To limit the tools that one shim adds, wrap it in
+`LimitToolsShim(shim, names)`. The agent keeps its other tools, also those with
+the same names. A generic spawned helper with any tool policy other than
+`INHERIT_TOOLS` gets its inherited shims with this wrapper.
+
 Use `add_tools(...)` to merge tool definitions while preserving tool settings
 and collision checks. Local contributions keep first-wins precedence. A
 source that requires unambiguous names, such as MCP, passes

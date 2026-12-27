@@ -203,8 +203,8 @@ The host supplies `agent`, and the model cannot post under another name. With
 names. The shim adds no rules for communication. Tell the agent in its
 `instructions` what the updates are, which agents exist, when to create
 channels, whom to mention, and how to end a discussion. A
-[swarm](./swarm.md#how-peers-communicate) adds the shim, and tells each peer how
-updates and channels work.
+[swarm](./swarm.md#how-peers-communicate) and a [hierarchy](./hierarchical.md)
+add the shim, and tell each agent how updates and channels work.
 
 The shim has these properties:
 
@@ -212,7 +212,8 @@ The shim has these properties:
   resumed run gets each message only once. The position belongs to one board.
   Resume with the same database, or with a new one restored from its snapshot.
 - **Safety limit:** `max_update_chars` truncates an update, by default at 32,000
-  characters of message and channel records.
+  characters of message and channel records. Normal updates do not reach it. For a
+  hierarchy or a swarm, set it in `CommunicationConfig`.
 - **Server failure:** the agent continues without an update, and gets the missed
   messages when the server responds again. If the server accepts a request but
   does not answer, each model call waits for the `timeout` of the `Client`, by

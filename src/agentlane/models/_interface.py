@@ -217,12 +217,13 @@ class Tools:
     tool_choice="none". The remaining execution policy is retained.
     """
 
-    max_tool_round_trips: int = 10
-    """Global safety limit on LLM → tool → LLM cycles.
+    max_tool_round_trips: int | None = None
+    """Limit on LLM → tool → LLM cycles in one run. `None` means no limit.
 
-    Acts as a last resort to prevent infinite loops when
-    ``tool_call_limits`` is not configured. When reached, the harness runner
-    sends an empty tool set with tool_choice="none" on the next request.
+    When reached, the harness runner sends an empty tool set with
+    tool_choice="none" on the next request, so the model must answer without
+    more tools. `Runner(max_turns=...)` also limits a run. Set a limit with
+    tool_choice="required", because the model cannot answer before the limit.
     """
 
     def __post_init__(self) -> None:

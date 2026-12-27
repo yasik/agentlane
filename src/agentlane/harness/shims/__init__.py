@@ -10,6 +10,7 @@ from ._base import (
 )
 from ._errors import ToolNameCollisionError
 from ._exclude import ExcludeToolsShim
+from ._limit import LimitToolsShim
 from ._types import PreparedTurn
 
 __all__ = [
@@ -17,6 +18,7 @@ __all__ = [
     "DelegatingBoundShim",
     "DelegatingShim",
     "ExcludeToolsShim",
+    "LimitToolsShim",
     "Shim",
     "PreparedTurn",
     "ShimBindingContext",

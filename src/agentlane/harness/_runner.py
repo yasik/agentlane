@@ -30,7 +30,7 @@ class Runner:
         self,
         *,
         max_attempts: int = 1,
-        max_turns: int = 128,
+        max_turns: int | None = 128,
         agent_max_depth: int = 4,
         agent_max_threads: int = 16,
         is_retryable: Callable[[BaseException], bool] | None = None,
@@ -39,7 +39,9 @@ class Runner:
 
         Args:
             max_attempts: Total attempts per model call (1 = no retry).
-            max_turns: Safety cap on conversation turns per run.
+            max_turns: Safety cap on model turns per run, or `None` for no cap.
+                Each run of a conversation starts a new count. Agents that hand
+                off to each other in one run share its count.
             agent_max_depth: Inclusive process-local recursive depth cap for
                 generic spawned ``agent`` tool calls. A direct child has depth
                 1.
@@ -52,7 +54,7 @@ class Runner:
         """
         if max_attempts < 1:
             raise ValueError("Runner.max_attempts must be at least 1.")
-        if max_turns < 1:
+        if max_turns is not None and max_turns < 1:
             raise ValueError("Runner.max_turns must be at least 1.")
         if agent_max_depth < 1:
             raise ValueError("Runner.agent_max_depth must be at least 1.")

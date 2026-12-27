@@ -1,153 +1,179 @@
 # Centralized
 
-`create_centralized` assembles a coordinator and on-demand helpers using
-`AgentDescriptor`, `DefaultAgentTool`, and `Runner`. It returns a stateful
-`DefaultAgent`, so you use the agent's run, event, and result APIs directly.
+`create_centralized` creates a coordinator that starts temporary sub-agents for parts
+of a task. This guide calls them helpers. Each helper does one task and then ends. For declared roles that keep their
+conversation, use [Hierarchical](./hierarchical.md).
 
-## Create and run
+## How it works
 
-Pass your coordinator and worker model clients, plus any shared tools and shims:
+The coordinator gets your task and writes the final answer:
 
-```python
-from agentlane.topologies import create_centralized
-
-agent = create_centralized(
-    coordinator_model=lead_model,
-    worker_model=worker_model,
-    max_population=4,
-    tools=tools,
-    shims=shims,
-)
-result = await agent.run("Review the changes and report any defects.")
-print(result.final_output)
+```text
+you ─task─▶ coordinator ─┬─task─▶ helper 1 ─result─┬─▶ coordinator ─answer─▶ you
+                         └─task─▶ helper 2 ─result─┘
 ```
 
-`lead_model` and `worker_model` are your `Model` instances. The optional `tools`
-argument accepts a `Tools` configuration, and `shims` accepts a sequence of
-`Shim` instances. The factory keeps their settings and inheritance behavior.
-Use `instructions` and `worker_instructions` to supply your own role guidance.
+1. **Start:** only the coordinator gets your task.
+2. **Give work:** the coordinator calls the `agent` tool with a task. Each call starts a
+   new helper.
+3. **Get the results:** the last response of each helper comes back to the coordinator
+   as the result of the tool. Then the helper ends.
+4. **Continue:** the coordinator reads all results. It can start more helpers, work
+   with its own tools, or finish.
+5. **Finish:** the first response of the coordinator without a tool call is the final
+   answer. `run` returns it as `result.final_output`.
 
-The coordinator delegates through the standard `agent` tool and receives each
-helper's result. The factory configures that tool with `worker_model` and replaces
-any direct tool named `agent` in the supplied tool configuration.
+These facts help you write the instructions:
 
-`max_population` must be a positive integer and defaults to four. It includes
-the coordinator, so at most `max_population - 1` generic helpers can be active.
-The value sets a maximum. The coordinator decides how many helpers to start.
-If you need a fixed number of helpers, state that number in `instructions`.
-The factory does not enforce a fixed helper count.
+- **A helper sees only its task.** It does not see the conversation of the coordinator
+  or the other helpers, so the task must include the context.
+- **The model decides.** The coordinator can also do the work itself. The library does
+  not force it to start helpers or to check their results.
+- **A failed helper does not stop the run.** The coordinator gets the type of the error
+  and the partial work, and decides what to do.
 
-A finished helper releases its slot. When the coordinator asks for more helpers
-than there are free slots, the extra calls wait for a free slot and then run.
-The coordinator receives all the results before its next model call. The
-runner's depth limit prevents helpers from spawning further helpers. At
-population one, the coordinator runs without the `agent` tool, including when
-a caller shim contributes that tool.
+## Run a coordinator
 
-## Configure helpers, limits, and state
-
-The factory passes the following optional keyword arguments to the components
-that own them:
-
-| Argument                                      | Owner                    | Purpose                                                                                                                                  |
-| --------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `worker_tools`                                | `DefaultAgentTool.tools` | Tool policy for helpers. The default, `INHERIT_TOOLS`, gives helpers the coordinator's tools.                                            |
-| `max_turns`, `max_attempts`, `is_retryable`   | `Runner`                 | Turn and retry limits. The defaults match the `Runner` defaults. The limits apply to the coordinator and to each helper.                 |
-| `hooks`, `state_store`, `agent_id`, `runtime` | `DefaultAgent`           | Hooks for the coordinator and helpers, persistent coordinator conversation state, a stable agent ID, and a runtime to reuse across runs. |
-
-`max_turns` limits each run on its own. To limit the model calls of the
-coordinator and all its helpers together, pass a
-[`ModelCallLimit`](../harness/runner.md#model-call-limit) in `hooks`.
-
-The following example restricts the helper tools, raises the turn, tool, and
-retry limits, and saves the coordinator state to a JSON file:
-
-```python
-from agentlane.harness import RESTRICT_TOOLS, JsonFileStateStore
-from agentlane.models import Tools
-from agentlane.topologies import create_centralized
-
-agent = create_centralized(
-    coordinator_model=lead_model,
-    worker_model=worker_model,
-    max_population=8,
-    tools=Tools(tools=[read, grep, bash], max_tool_round_trips=400),
-    worker_tools=RESTRICT_TOOLS.only("read", "grep", "bash"),
-    max_turns=400,
-    max_attempts=3,
-    hooks=recorder,
-    state_store=JsonFileStateStore("runs/trial-1/coordinator.json"),
-)
-```
-
-`read`, `grep`, and `bash` are your tools, and `recorder` is your `RunnerHooks`
-instance. `RESTRICT_TOOLS.only(...)` gives helpers only the named coordinator
-tools, so it also removes the `agent` tool from the helper tool list. With the
-default policy, helpers see the `agent` tool. A helper call to it returns a
-depth-limit message and starts no agent.
-
-The `hooks` argument applies to the coordinator and to each helper. Each
-callback receives the task that runs it. To tell the coordinator from a helper,
-use `task.parent_task_id`: it is `None` for the coordinator and the coordinator
-ID for a helper.
-
-When a helper fails, the coordinator model receives the error type and the
-helper's partial work as the tool result, so it can retry, reassign, or stop.
-For the format, see
-[Failed helper runs](../harness/tools/agent.md#failed-helper-runs). To keep the
-full history of a helper that fails, implement `on_agent_error`. It receives
-the helper's working state at the failure.
-
-After 10 tool round trips in one run, the harness removes the tools from the next
-model request, and the agent must answer without them. A round trip is one model
-response with tool calls and the results of these calls. For longer work, set
-`max_tool_round_trips` in the `Tools` that you pass, as in the preceding example.
-A higher `max_turns` alone does not permit more tool work. Helpers that inherit
-the tools use the same limit, but each run has its own count.
-
-The factory does not set a wall-clock limit or a total model-call limit for
-the coordinator and its helpers. For a wall-clock limit, cancel the run
-with a `CancellationToken` or put the call in `asyncio.timeout(...)`.
-
-Cancellation also stops the running helpers, and their slots become free for
-the next run. The cancelled run returns no `RunResult`. For the exception that
-each run method raises, see
-[Stream cancellation and closure](../harness/runner.md#stream-cancellation-and-closure).
-To keep the partial work, implement `on_agent_error`. The harness calls it for
-each running helper and then for the coordinator, with `asyncio.CancelledError`
-and the state at the cancellation.
-
-The following example sets a wall-clock limit of 300 seconds:
+Create the coordinator and give it a task:
 
 ```python
 import asyncio
+from collections.abc import Sequence
+from typing import Any
 
-try:
-    async with asyncio.timeout(300):
-        result = await agent.run("Review the repository.")
-except TimeoutError:
-    result = None  # The hooks already have each agent's partial work.
+from agentlane.harness import ModelCallLimit
+from agentlane.models import Model, ModelResponse, Tools, ToolSpec
+from agentlane.topologies import create_centralized
+
+
+async def review(
+    coordinator_model: Model[ModelResponse],
+    sub_agent_model: Model[ModelResponse],
+    tools: Sequence[ToolSpec[Any]],
+) -> object:
+    agent = create_centralized(
+        coordinator_model,
+        sub_agent_model,
+        max_sub_agents=3,
+        tools=Tools(tools=tools, parallel_tool_calls=True),
+        hooks=ModelCallLimit(300),
+    )
+
+    async with asyncio.timeout(900):
+        result = await agent.run("Review the changes and report any defects.")
+
+    return result.final_output
 ```
 
-## Stream follow-up work
+These arguments control the helpers:
 
-The returned agent retains its conversation across runs. Use its event API to
-stream another task:
+- `max_sub_agents` is the maximum number of helpers that work at the same time. The
+  default is three. More helpers wait until one finishes. At zero, the coordinator has
+  no `agent` tool and works alone.
+- `parallel_tool_calls=True` lets the coordinator start several helpers in one model
+  response. If you pass `Tools` without it, helpers run one after the other. If you pass
+  no `tools`, it is on.
+- `instructions` and `sub_agent_instructions` replace the default guidance of the
+  coordinator and of the helpers.
+
+The coordinator decides how many helpers to start. If you need a fixed number, state it
+in `instructions`. Helpers cannot start more helpers.
+
+## Give tools to the helpers
+
+By default, helpers get the tools and the shims of the coordinator. To change the
+tools, set `sub_agent_tools` to one of these policies from `agentlane.harness`:
+
+| `sub_agent_tools`                                  | Tools of each helper                    |
+| -------------------------------------------------- | --------------------------------------- |
+| `INHERIT_TOOLS`, the default                       | All tools of the coordinator            |
+| `RESTRICT_TOOLS.only("read")`                      | Only the named tools of the coordinator |
+| `OVERRIDE_TOOLS.with_tools(Tools(tools=[search]))` | Only the tools that you pass            |
+
+The policy also limits the tools that a shim adds. With the default, a helper sees the
+`agent` tool, but a call to it returns a message and starts no agent.
+
+All agents run in your process. If helpers write files at the same time, they can
+overwrite each other's work. For the options, see
+[Give each peer a workspace](./swarm.md#give-each-peer-a-workspace).
+
+## Limit the run
+
+By default, a run has no limit. To limit the time, put `asyncio.timeout` around `run`.
+At the limit, all agents stop, and the call raises a `TimeoutError`. Set the request
+timeout of the model client to a small part of this time, because its default is 600
+seconds.
+
+These arguments set the other limits:
+
+| Argument    | Default | Behavior                                                                                                                                                 |
+| ----------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hooks`     | `None`  | Applies the same hooks to all agents. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of the coordinator and its helpers. |
+| `max_turns` | `None`  | Limits the turns of each agent in one run. A helper that reaches the limit fails, and the coordinator continues.                                         |
+
+Put a `ModelCallLimit` before other hooks. It continues to count over several `run`
+calls. It does not include compaction requests or the retries of a model client.
+
+A topology does not retry model calls. The OpenAI and LiteLLM clients retry failed HTTP
+requests, and `max_retries` in their `Config` sets the total number of attempts. A
+WebSocket connection or your own `Model` must handle its own errors.
+
+If the coordinator fails, `run` raises a `RuntimeError`, and the helpers stop. To keep
+the partial work of an agent, implement the `on_agent_error` hook. In a hook,
+`task.parent_task_id` is `None` for the coordinator. For the error text that the
+coordinator gets, see
+[Failed helper runs](../harness/tools/agent.md#failed-helper-runs).
+
+## Continue the work
+
+The function returns a [`DefaultAgent`](../harness/default-agents.md). Call `run` again
+to continue its conversation. To continue in a new process, set `state_store`:
 
 ```python
-stream = await agent.run_events("Recheck the proposed fix.")
-try:
-    async for event in stream:
-        print(event.kind)
-    result = await stream.result()
-finally:
-    await stream.aclose()
+from pathlib import Path
+
+from agentlane.harness import JsonFileStateStore
+from agentlane.harness.agents import DefaultAgent
+from agentlane.models import Model, ModelResponse
+from agentlane.topologies import create_centralized
+
+
+def open_coordinator(model: Model[ModelResponse], folder: Path) -> DefaultAgent:
+    return create_centralized(
+        model,
+        model,
+        state_store=JsonFileStateStore(folder / "coordinator.json"),
+    )
 ```
 
-The stream contains native `RunEvent` values and returns a `RunResult`. It
-also contains the agent, model-call, and tool events of each helper. A helper
-event has `is_root` set to `False`. For more information, see
-[Lineage and scope semantics](../harness/runner.md#lineage-and-scope-semantics).
+The coordinator saves its conversation after each completed `run`. Helpers are
+temporary, so their conversations are not saved. For a different storage, such as a
+database, implement a [`StateStore`](../harness/default-agents.md#persistent-state-path).
 
-Your application configures paths, permissions, environments, and any output
-storage through the normal agent and tool interfaces.
+After a timeout, an error, or a crash, the coordinator does not keep its interrupted
+task, so give that task to `run` again. A saved conversation includes the instructions
+of the agent. If you change them, use a new store.
+
+## Stream the events
+
+To follow the work of all agents, use `run_events` in place of `run`:
+
+```python
+from agentlane.harness.agents import DefaultAgent
+
+
+async def follow(agent: DefaultAgent) -> object:
+    stream = await agent.run_events("Check the proposed fix again.")
+    try:
+        async for event in stream:
+            print(event.kind)
+        result = await stream.result()
+    finally:
+        await stream.aclose()
+
+    return result.final_output
+```
+
+The stream contains the agent, model-call, and tool events of the coordinator and its
+helpers. An event of a helper has `is_root` set to `False`. For more information, see
+[Lineage and scope semantics](../harness/runner.md#lineage-and-scope-semantics).

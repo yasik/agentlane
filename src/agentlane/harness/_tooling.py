@@ -96,6 +96,16 @@ def resolve_tools(
     return tools
 
 
+def inherited_tool_names(tools: ToolConfig) -> frozenset[str] | None:
+    """Return the names of the parent tools that a policy permits, or `None` for all."""
+    if isinstance(tools, InheritTools):
+        return None
+    if isinstance(tools, RestrictTools):
+        return tools.names
+
+    return frozenset()
+
+
 def merge_tool_configs(
     primary: Tools | None,
     extra: Tools | None,

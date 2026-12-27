@@ -92,7 +92,7 @@ from ._run import (
 )
 from ._stream_base import BaseRunStream
 from ._task import Task
-from ._tooling import InheritTools, RestrictTools, ToolConfig
+from ._tooling import ToolConfig, inherited_tool_names
 from .shims import PreparedTurn, Shim
 from .shims._manager import BoundShimManager
 
@@ -179,7 +179,7 @@ class RunnerTask(Protocol):
 
 @dataclass(slots=True)
 class AgentDelegationState:
-    """Process-local guard state for generic spawned agent calls.
+    """Process-local guard state for spawned agent calls and handoffs.
 
     A caller that holds no slot, such as the root agent, waits for a free
     slot. Waiting callers wake in arrival order. A spawned child holds a slot,
@@ -198,6 +198,9 @@ class AgentDelegationState:
     _waiters: deque[asyncio.Future[None]] = field(
         default_factory=deque[asyncio.Future[None]]
     )
+    run_start_turns: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
+    """Turn count at the start of the run, for each agent that continues it
+    after a handoff."""
 
     async def reserve_child(
         self,
@@ -327,7 +330,7 @@ class RunLoop:
         tool_executor: ToolExecutor,
         hooks: RunnerHooks,
         max_attempts: int = 1,
-        max_turns: int = 128,
+        max_turns: int | None = 128,
         is_retryable: Callable[[BaseException], bool] | None = None,
         cancellation_token: CancellationToken | None = None,
         emit: Callable[[ModelStreamEvent], None] | None = None,
@@ -374,6 +377,11 @@ class RunLoop:
         self.pending_calls: dict[str, _PendingToolCall] = {}
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
+
+        # A handoff continues the run of the previous agent and its turn limit.
+        self.run_start_turn = agent_delegation.run_start_turns.get(
+            agent.id, state.turn_count
+        )
 
         # Build the harness retry policy once for models that do not own retries.
         self._retryable_run_once = retry_on_errors(
@@ -448,7 +456,10 @@ class RunLoop:
 
     async def _prepare_turn(self) -> PreparedTurn:
         self.state.turn_count += 1
-        if self.state.turn_count > self.max_turns:
+        if (
+            self.max_turns is not None
+            and self.state.turn_count - self.run_start_turn > self.max_turns
+        ):
             raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
@@ -875,11 +886,10 @@ class RunLoop:
                 "Async call has no permitted local handler.", raw_response=None
             )
 
-        # Check both budgets before reserving a call slot.
+        # Check the call budget before reserving a call slot. A turn without
+        # remaining round trips has no tools, so it cannot reach this check.
         limit = (tools.tool_call_limits or {}).get(name)
-        if (
-            limit is not None and self.tool_call_counts.get(name, 0) >= limit
-        ) or self.tool_round_trips >= tools.max_tool_round_trips:
+        if limit is not None and self.tool_call_counts.get(name, 0) >= limit:
             raise _model_behavior_error(
                 "Async call exceeds the tool budget.", raw_response=None
             )
@@ -1178,15 +1188,8 @@ class RunLoop:
         parent_span: Span[Any] | None = None,
     ) -> MessageDict:
         """Execute one tool or delegated-agent call and return its tool message."""
-        if isinstance(tool_definition, AgentTool):
+        if isinstance(tool_definition, (AgentTool, DefaultAgentTool)):
             return await self._execute_agent_tool_call(
-                tools=tools,
-                tool_call=tool_call,
-                tool_definition=tool_definition,
-            )
-
-        if isinstance(tool_definition, DefaultAgentTool):
-            return await self._execute_default_agent_tool_call(
                 tools=tools,
                 tool_call=tool_call,
                 tool_definition=tool_definition,
@@ -1234,50 +1237,40 @@ class RunLoop:
         *,
         tools: Tools,
         tool_call: ToolCall,
-        tool_definition: AgentTool,
+        tool_definition: AgentTool | DefaultAgentTool,
     ) -> MessageDict:
-        """Execute one agent-as-tool call through runtime messaging."""
-        parsed_input = _parse_delegated_tool_args(
-            tool_call=tool_call,
-            args_model=tool_definition.args_type(),
-        )
+        """Run the child agent of one tool call and return its tool message."""
 
+        # Return argument errors to the model so that it can correct the call.
+        try:
+            parsed_input = _parse_delegated_tool_args(
+                tool_call=tool_call,
+                args_model=tool_definition.args_type(),
+            )
+        except ModelBehaviorError as exc:
+            return _tool_result_message(
+                tool_call=tool_call,
+                tool_name=tool_definition.name,
+                content=f"Error: {exc}",
+            )
+
+        # Hooks see only calls with valid arguments, as for normal tools.
         await self.hooks.on_tool_call_start(self.agent, tool_call)
-        delegated_result = await self._run_delegated_sub_agent(
-            visible_tools=tools,
-            tool_name=tool_definition.name,
-            descriptor=tool_definition.descriptor,
-            run_input=[parsed_input],
-        )
 
-        await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
-
-        return _tool_result_message(
-            tool_call=tool_call,
-            tool_name=tool_definition.name,
-            content=delegated_result,
-        )
-
-    async def _execute_default_agent_tool_call(
-        self,
-        *,
-        tools: Tools,
-        tool_call: ToolCall,
-        tool_definition: DefaultAgentTool,
-    ) -> MessageDict:
-        """Execute one default spawned agent-as-tool call."""
-        parsed_input = _parse_delegated_tool_args(
-            tool_call=tool_call,
-            args_model=tool_definition.args_type(),
-        )
-
-        await self.hooks.on_tool_call_start(self.agent, tool_call)
-        delegated_result = await self._run_default_agent_tool(
-            visible_tools=tools,
-            tool_name=tool_definition.name,
-            tool_definition=tool_definition,
-            parsed_input=parsed_input,
-        )
+        if isinstance(tool_definition, AgentTool):
+            delegated_result = await self._run_delegated_sub_agent(
+                visible_tools=tools,
+                tool_name=tool_definition.name,
+                descriptor=tool_definition.descriptor,
+                run_input=[parsed_input],
+            )
+        else:
+            delegated_result = await self._run_default_agent_tool(
+                visible_tools=tools,
+                tool_name=tool_definition.name,
+                tool_definition=tool_definition,
+                parsed_input=parsed_input,
+            )
 
         await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
 
@@ -1375,28 +1368,36 @@ class RunLoop:
             handoff_descriptor.instructions
         )
 
+        # Let the next agent count its turns from the start of this run.
+        recipient = delegated_agent_id(
+            self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
+        )
+        run_start_turns = self.agent_delegation.run_start_turns
+        run_start_turns[recipient] = self.run_start_turn
+
         # Deliver through the runtime, forwarding events and controls for streamed runs.
-        if self.emit is None:
-            outcome = await self.agent_delivery.send(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                descriptor=handoff_descriptor,
-                run_input=transferred_state,
-                parent_tools=self.runner_task.base_tools,
-            )
-            handoff_result = require_handoff_result(outcome)
-        else:
-            handoff_result = await self.agent_delivery.stream_handoff(
-                recipient=delegated_agent_id(
-                    self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
-                ),
-                parent_tools=self.runner_task.base_tools,
-                descriptor=handoff_descriptor,
-                transferred_state=transferred_state,
-                emit=self.emit,
-                control_stream=self.control_stream,
-            )
+        try:
+            if self.emit is None:
+                capture = DelegatedRunCapture(recipient)
+                outcome = await self.agent_delivery.send(
+                    recipient=recipient,
+                    descriptor=handoff_descriptor,
+                    run_input=transferred_state,
+                    parent_tools=self.runner_task.base_tools,
+                    extra_hooks=capture,
+                )
+                handoff_result = require_handoff_result(outcome, capture.failure)
+            else:
+                handoff_result = await self.agent_delivery.stream_handoff(
+                    recipient=recipient,
+                    parent_tools=self.runner_task.base_tools,
+                    descriptor=handoff_descriptor,
+                    transferred_state=transferred_state,
+                    emit=self.emit,
+                    control_stream=self.control_stream,
+                )
+        finally:
+            del run_start_turns[recipient]
 
         # Adopt the child state so parent cleanup observes the final handoff outcome.
         if handoff_result.run_state is not None:
@@ -1568,7 +1569,7 @@ def _parse_delegated_tool_args[ArgsT: BaseModel](
         ) from exc
 
     try:
-        return args_model(**parsed_arguments)
+        return args_model.model_validate(parsed_arguments)
     except ValidationError as exc:
         raise ModelBehaviorError(
             f"Invalid arguments for delegated tool '{tool_call.function.name}': {exc}"
@@ -1585,18 +1586,17 @@ def _child_shims(
 ) -> tuple[Shim, ...]:
     """Resolve inherited dynamic sources separately from child-local tools."""
     visible_names = frozenset(tool.name for tool in visible_tools.normalized_tools)
-    names: frozenset[str]
-    if isinstance(policy, InheritTools):
-        names = visible_names
-    elif isinstance(policy, RestrictTools):
-        names = visible_names.intersection(policy.names)
-    else:
-        names = frozenset()
+    allowed = inherited_tool_names(policy)
+    names = visible_names if allowed is None else visible_names & allowed
 
     # Use the bound manager to retain only the child-visible tool sources.
     manager = _shim_manager(agent)
     if manager is not None:
-        return manager.child_shims(names, inherit_definitions=inherit_definitions)
+        return manager.child_shims(
+            names,
+            inherit_definitions=inherit_definitions,
+            allowed=allowed,
+        )
 
     return tuple(runner_task.shims or ()) if inherit_definitions else ()
 
@@ -1647,7 +1647,8 @@ def _limit_tools(
     if tools.tool_choice == ToolChoice.NONE.value:
         return tools
 
-    if tool_round_trips >= tools.max_tool_round_trips:
+    max_round_trips = tools.max_tool_round_trips
+    if max_round_trips is not None and tool_round_trips >= max_round_trips:
         return replace(tools, tools=(), tool_choice=ToolChoice.NONE.value)
 
     if not tools.tool_call_limits:

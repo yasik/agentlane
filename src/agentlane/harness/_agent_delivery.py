@@ -28,7 +28,7 @@ class _StreamRunnableAgent(Protocol):
 
 
 class AgentDelivery:
-    """Own child registration, input delivery, and child stream cleanup.
+    """Own child creation, input delivery, and child stream cleanup.
 
     Every child gets the delegating agent's id as its parent and the run hooks
     that the delegating run passes down.
@@ -55,19 +55,22 @@ class AgentDelivery:
         parent_tools: Tools | None,
         extra_hooks: RunnerHooks | None = None,
     ) -> DeliveryOutcome:
-        """Register the child factory and deliver input through runtime messaging.
+        """Create the child agent and deliver input through runtime messaging.
 
-        ``extra_hooks`` run after the inherited run hooks for this child only.
+        ``extra_hooks`` run for this child only. They run before the inherited run
+        hooks, because a hook that raises stops the hooks after it.
         """
-        self._runtime().register_factory(
-            recipient.type.value,
-            type(self.agent).create_factory(
-                runner=self.runner,
-                descriptor=descriptor,
-                parent_tools=parent_tools,
-                hooks=coerce_runner_hooks(self.child_hooks, extra_hooks),
-                parent_task_id=self.agent.id,
-            ),
+
+        # Bind this child to its own id. Parallel children share a runtime type,
+        # so a factory for the type would give each one the last descriptor.
+        type(self.agent).bind(
+            self._runtime(),
+            recipient,
+            runner=self.runner,
+            descriptor=descriptor,
+            parent_tools=parent_tools,
+            hooks=coerce_runner_hooks(extra_hooks, self.child_hooks),
+            parent_task_id=self.agent.id,
         )
 
         return await self.agent.send_message(

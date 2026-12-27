@@ -517,6 +517,44 @@ def test_stop_cancels_inflight_and_queued_deliveries() -> None:
     asyncio.run(scenario())
 
 
+def test_interrupted_stop_cancels_running_handlers() -> None:
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        class BlockingAgent(_ProtocolAgentMixin):
+            @on_message
+            async def handle(self, payload: str, context: MessageContext) -> object:
+                del payload, context
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+                return None
+
+        runtime.register_factory("blocking", lambda _engine: BlockingAgent())
+        sending = asyncio.create_task(
+            runtime.send_message(
+                "first", recipient=AgentId.from_values("blocking", "k")
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+
+        # Cancel the stop at its first wait, as a second cancellation of a run does.
+        stopping = asyncio.create_task(runtime.stop())
+        await asyncio.sleep(0)
+        stopping.cancel()
+        await asyncio.gather(stopping, return_exceptions=True)
+
+        await asyncio.wait_for(stopped.wait(), timeout=1.0)
+        outcome = await asyncio.wait_for(sending, timeout=1.0)
+        assert outcome.status == DeliveryStatus.CANCELED
+
+    asyncio.run(scenario())
+
+
 def test_multiple_on_message_handlers_route_by_payload_type() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()

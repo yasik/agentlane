@@ -23,7 +23,7 @@ from agentlane.harness.compaction import (
     DefaultCompactorConfig,
     is_summary_item,
 )
-from agentlane.harness.shims import PreparedTurn, Shim
+from agentlane.harness.shims import ExcludeToolsShim, PreparedTurn, Shim
 from agentlane.harness.skills import (
     FilesystemSkillLoader,
     LoadedSkill,
@@ -2064,3 +2064,33 @@ def test_active_skill_tool_policy_survives_missing_instructions(tmp_path: Path) 
         )
 
     asyncio.run(scenario())
+
+
+def test_skills_shim_does_not_describe_skills_without_its_tool() -> None:
+    skill = LoadedSkill(
+        manifest=SkillManifest(
+            name="refund-policy",
+            description="Refund rules.",
+            skill_file=Path("/skills/refund-policy/SKILL.md"),
+            root=Path("/skills/refund-policy"),
+        ),
+        instructions="Check the date.",
+        resources=(),
+    )
+    model = _SequenceModel([_assistant_response("done")])
+
+    # The second shim removes the tool after the skills shim added it.
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="Support",
+            model=model,
+            instructions="You are a support assistant.",
+            shims=(
+                SkillsShim(loader=_MemorySkillLoader(skill)),
+                ExcludeToolsShim(names=["activate_skill"]),
+            ),
+        )
+    )
+    asyncio.run(agent.run("Hello."))
+
+    assert model.calls[0][0]["content"] == "You are a support assistant."
