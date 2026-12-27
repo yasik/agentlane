@@ -1378,13 +1378,15 @@ class RunLoop:
         # Deliver through the runtime, forwarding events and controls for streamed runs.
         try:
             if self.emit is None:
+                capture = DelegatedRunCapture(recipient)
                 outcome = await self.agent_delivery.send(
                     recipient=recipient,
                     descriptor=handoff_descriptor,
                     run_input=transferred_state,
                     parent_tools=self.runner_task.base_tools,
+                    extra_hooks=capture,
                 )
-                handoff_result = require_handoff_result(outcome)
+                handoff_result = require_handoff_result(outcome, capture.failure)
             else:
                 handoff_result = await self.agent_delivery.stream_handoff(
                     recipient=recipient,

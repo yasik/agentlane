@@ -12,6 +12,7 @@ import pytest
 from agentlane_comms import Server
 from harness.tools_test_utils import (
     EchoArgs,
+    SequenceModel,
     echo_tool,
     make_assistant_response,
     make_tool_call,
@@ -133,6 +134,20 @@ def _peers(model: Model[ModelResponse], count: int = 2) -> list[AgentDescriptor]
 
 def _echo(text: str) -> ModelResponse:
     return _call("echo", text=text)
+
+
+class _HoldPeer(Shim):
+    """Keep a peer active without a model call."""
+
+    @property
+    def name(self) -> str:
+        return "hold-peer"
+
+    async def on_run_start(
+        self, state: RunState, transient_state: RunContext[Any]
+    ) -> None:
+        del state, transient_state
+        await asyncio.Event().wait()
 
 
 async def _answer_at_once(call: int) -> ModelResponse:
@@ -366,24 +381,13 @@ async def test_long_peer_run_keeps_its_tools(client: Client) -> None:
 
 @pytest.mark.asyncio
 async def test_model_call_cap_stops_the_swarm(client: Client) -> None:
-    class HoldPeer(Shim):
-        @property
-        def name(self) -> str:
-            return "hold-peer"
-
-        async def on_run_start(
-            self, state: RunState, transient_state: RunContext[Any]
-        ) -> None:
-            del state, transient_state
-            await asyncio.Event().wait()
-
     async def endless_work(call: int) -> ModelResponse:
         return _echo(f"step {call}")
 
     # Peer 1 makes no call, so peer 2 uses the full cap alone.
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": endless_work})
     peers = _peers(model)
-    peers[0].shims = (HoldPeer(),)
+    peers[0].shims = (_HoldPeer(),)
 
     limit = ModelCallLimit(3)
     result = await asyncio.wait_for(
@@ -426,6 +430,90 @@ async def test_turn_limit_stops_the_swarm(client: Client) -> None:
 
     assert result.status is SwarmStatus.LIMIT_REACHED
     assert isinstance(result.error, MaxTurnsExceededError)
+
+
+def _peers_with_handoff(target: AgentDescriptor) -> list[AgentDescriptor]:
+    """Return a peer that hands off to the target, and a peer that only waits."""
+    return [
+        AgentDescriptor(
+            name="peer-1",
+            model=SequenceModel([_call(target.name)]),
+            handoffs=(target,),
+        ),
+        AgentDescriptor(name="peer-2", model=SequenceModel([]), shims=(_HoldPeer(),)),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoffs", [1, 2])
+@pytest.mark.parametrize("limit", ["turns", "calls"])
+async def test_limit_of_a_handoff_target_stops_the_swarm(
+    client: Client, handoffs: int, limit: str
+) -> None:
+    class BrokenHook(RunnerHooks):
+        async def on_agent_error(
+            self, task: Task, state: RunState, error: BaseException
+        ) -> None:
+            del task, state, error
+            raise OSError("The log server is not available.")
+
+    target = AgentDescriptor(
+        name="worker",
+        model=SequenceModel([_echo("step")] * 10),
+        tools=Tools(tools=(echo_tool("echo"),)),
+    )
+    if handoffs == 2:
+        target = AgentDescriptor(
+            name="router", model=SequenceModel([_call("worker")]), handoffs=(target,)
+        )
+
+    result = await run_swarm(
+        "Work for a long time.",
+        _peers_with_handoff(target),
+        communication=_communication(client),
+        timeout=10,
+        max_turns=4 if limit == "turns" else None,
+        # A hook that fails must not hide the limit.
+        hooks=[ModelCallLimit(5 if limit == "calls" else 100), BrokenHook()],
+    )
+
+    # The timeout has the same status, so check that a peer ended the run.
+    assert result.status is SwarmStatus.LIMIT_REACHED
+    assert result.error is result.peers["peer-1"].error is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_turn_limit_of_a_sub_agent_is_not_the_limit_of_the_swarm(
+    client: Client, handoff: bool
+) -> None:
+    helper_model = SequenceModel([_echo("step")] * 10)
+    helper = AgentDescriptor(
+        name="helper",
+        model=helper_model,
+        tools=Tools(tools=(echo_tool("echo"),)),
+    )
+
+    # The worker has only one response, so its next model call fails.
+    worker = AgentDescriptor(
+        name="worker",
+        model=SequenceModel([_call("helper")]),
+        tools=Tools(tools=(helper.as_tool(),)),
+    )
+    peers = _peers_with_handoff(worker)
+    if not handoff:
+        peers[0] = replace(worker, name="peer-1")
+
+    result = await run_swarm(
+        "Work with a helper.",
+        peers,
+        communication=_communication(client),
+        timeout=10,
+        max_turns=3,
+    )
+
+    assert len(helper_model.calls) == 3
+    assert result.status is SwarmStatus.FAILED
 
 
 @pytest.mark.asyncio

@@ -200,13 +200,20 @@ def delegated_result_text(
     return _delegated_value_as_text(payload)
 
 
-def require_handoff_result(outcome: DeliveryOutcome) -> RunResult:
-    """Return the delivered delegated run result or raise for transfer failure."""
+def require_handoff_result(
+    outcome: DeliveryOutcome,
+    failure: DelegatedRunFailure | None,
+) -> RunResult:
+    """Return the delivered delegated run result or raise for transfer failure.
+
+    The delivery outcome keeps only the text of an error, so the raised error has
+    the original error of the child run as its cause.
+    """
     if outcome.status != DeliveryStatus.DELIVERED:
         message = outcome.error.message if outcome.error else "unknown delivery failure"
         raise RuntimeError(
             "Handoff delivery failed with " f"status={outcome.status.value}: {message}"
-        )
+        ) from (failure.error if failure else None)
 
     payload = outcome.response_payload
     if not isinstance(payload, RunResult):

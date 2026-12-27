@@ -57,7 +57,8 @@ class AgentDelivery:
     ) -> DeliveryOutcome:
         """Create the child agent and deliver input through runtime messaging.
 
-        ``extra_hooks`` run after the inherited run hooks for this child only.
+        ``extra_hooks`` run for this child only. They run before the inherited run
+        hooks, because a hook that raises stops the hooks after it.
         """
 
         # Bind this child to its own id. Parallel children share a runtime type,
@@ -68,7 +69,7 @@ class AgentDelivery:
             runner=self.runner,
             descriptor=descriptor,
             parent_tools=parent_tools,
-            hooks=coerce_runner_hooks(self.child_hooks, extra_hooks),
+            hooks=coerce_runner_hooks(extra_hooks, self.child_hooks),
             parent_task_id=self.agent.id,
         )
 

@@ -358,16 +358,23 @@ class _PeerCapture(RunnerHooks):
     async def on_agent_error(
         self, task: Task, state: RunState, error: BaseException
     ) -> None:
-        # A handoff gives the peer only the text of its target's error.
-        if isinstance(error, ModelCallLimitError):
-            self.limit_reached = True
-
+        # A sub-agent's turn limit fails only that sub-agent. A shared call limit
+        # also rejects the peer's own next call.
         if task.parent_task_id is not None:
             return
 
-        # The turn limit of a sub-agent fails only that sub-agent.
-        if isinstance(error, MaxTurnsExceededError):
-            self.limit_reached = True
+        # A failed handoff has the error of its target as the cause. An error can
+        # also be its own cause, so stop at an error that is already in the list.
+        causes: list[BaseException] = []
+        cause: BaseException | None = error
+        while cause is not None and cause not in causes:
+            causes.append(cause)
+            cause = cause.__cause__
+
+        self.limit_reached = any(
+            isinstance(cause, (MaxTurnsExceededError, ModelCallLimitError))
+            for cause in causes
+        )
 
         self.error = error
         self.state = copy_run_state(state)

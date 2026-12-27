@@ -169,6 +169,10 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
     assert len(model.calls) == 1 + 3
     assert isinstance(errors.errors[0], MaxTurnsExceededError)
 
+    # An agent that handed off must still find the error of its target.
+    if not streaming:
+        assert errors.errors[1].__cause__ is errors.errors[0]
+
 
 @pytest.mark.asyncio
 async def test_runner_without_a_turn_limit() -> None:
