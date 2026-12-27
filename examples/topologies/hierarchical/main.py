@@ -45,8 +45,8 @@ a corrected conclusion.
 """How the coordinator works."""
 
 ANALYSIS_INSTRUCTIONS = """\
-Compare the variants in total, and then for each device. If the two views do not
-agree, find the reason.
+Compare the variants in total, and then for each device. Get all totals from
+`order_rates`. If the two views do not agree, find the reason.
 
 For each difference that your conclusion needs, ask the statistics role for the
 p-value.
