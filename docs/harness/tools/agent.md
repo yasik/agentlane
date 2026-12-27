@@ -130,3 +130,6 @@ The result contains the following lines:
 To get the full exception and the helper's run state, use the
 `RunnerHooks.on_agent_error` hook. For more information, see
 [Hooks And Retries](../runner.md#hooks-and-retries).
+
+If the arguments of a call are invalid, no helper starts. The model gets the
+validation error and can correct the call.

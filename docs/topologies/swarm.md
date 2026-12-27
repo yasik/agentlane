@@ -6,7 +6,38 @@ works until it has its own final answer.
 
 Use a swarm when several agents can make progress alone and can use each
 other's findings. If one agent must divide the work and combine the results,
-use [Centralized](./centralized.md).
+see [Choose a topology](./hierarchical.md#choose-a-topology).
+
+## How it works
+
+Each peer gets the same goal and writes its own final answer:
+
+```text
+       ┌──goal──▶ peer-1 ◀──┐
+you ───┼──goal──▶ peer-2 ◀──┼──messages──▶ channels
+       └──goal──▶ peer-3 ◀──┘
+
+peer-1, peer-2, peer-3 ──one answer each──▶ SwarmResult ──▶ you
+```
+
+1. **Start:** the swarm creates the channels. Then all peers get your goal and start
+   at the same time.
+2. **Work:** each peer works with its own tools, in its own conversation.
+3. **Share:** a peer posts what the others need to a channel. The others get new
+   messages between their steps.
+4. **Finish:** the first response of a peer without a tool call is its final answer.
+   The other peers continue.
+5. **Return:** after the last peer finishes, `run_swarm` returns the answer of each
+   peer. Your code chooses between them or combines them.
+
+These facts help you write the goal:
+
+- **No peer leads.** Nobody divides the work or checks the answers, unless the goal
+  tells the peers to do it.
+- **A peer sees only the messages.** It does not see the tool calls or the final
+  answers of the other peers.
+- **A finished peer does not start again.** Messages that arrive later do not reach it.
+- **A failed peer stops the swarm.** The peers that finished keep their answers.
 
 ## Run a swarm
 
@@ -26,7 +57,11 @@ from agentlane_comms import Server
 from agentlane.harness import AgentDescriptor, ModelCallLimit
 from agentlane.models import Model, ModelResponse, Tools
 from agentlane.topologies import SwarmResult, run_swarm
-from agentlane.topologies.communication import Channel, Client
+from agentlane.topologies.communication import (
+    Channel,
+    Client,
+    CommunicationConfig,
+)
 
 
 async def investigate(
@@ -45,23 +80,16 @@ async def investigate(
         return await run_swarm(
             "Find the cause of the slow queries.",
             peers,
-            communication=client,
-            channels=channels,
+            communication=CommunicationConfig(client=client, channels=channels),
             timeout=600,
             hooks=ModelCallLimit(300),
         )
 ```
 
-`run_swarm` has two stages:
-
-1. **Setup:** it checks the arguments, builds the peers, and creates the
-   channels. If the setup fails, the call raises an error and no peer starts.
-2. **Work:** all peers receive the goal and start together. Each peer uses its
-   tools, exchanges messages with the others, and gives one final answer.
-
-A peer that finishes does not stop the others, and it does not start again.
+If the setup fails, the call raises an error and no peer starts.
 
 A swarm needs at least two peers with unique names and at least one channel.
+`CommunicationConfig` holds the client and the channels.
 Peers can have different models, tools, shims, and instructions. The swarm
 removes the generic [`agent`](../harness/tools/agent.md) tool, so that peers do
 not start helpers.
@@ -152,23 +180,23 @@ because a rule for a missing folder does not open the paths below it.
 
 ## Limit the run
 
-Peers can work for many steps, so the swarm removes the turn limit. These
-arguments control the run:
+By default, only the timeout limits a run, because peers can work for many steps.
+These arguments set the limits:
 
-| Argument           | Default | Behavior                                                                                                                                                   |
-| ------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`          | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
-| `hooks`            | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
-| `max_attempts`     | `1`     | Sets the attempts that the harness makes for each model call. The default is one attempt.                                                                  |
-| `max_update_chars` | `32000` | Truncates one update of a peer at this number of characters, and tells the peer what is missing. Normal updates do not reach it.                           |
+| Argument    | Default | Behavior                                                                                                                                                   |
+| ----------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
+| `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
+| `max_turns` | `None`  | Limits the turns of each peer. A peer that reaches the limit stops the swarm.                                                                              |
 
 Without a `ModelCallLimit`, only the timeout limits the cost of a run. Create a
 new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
 `task.task_id.type.value` is the name of the agent that runs.
 
-Some model clients also retry by themselves. For example, `ResponsesClient`
-ignores `max_attempts` and uses `max_retries` from its `Config`. A
-`ModelCallLimit` does not count these retries.
+A swarm does not retry model calls. The OpenAI and LiteLLM clients retry failed HTTP
+requests, and `max_retries` in their `Config` sets the total number of attempts. A
+`ModelCallLimit` does not count these retries. A WebSocket connection or your own
+`Model` must handle its own errors.
 
 Set the request timeout of the model client to a small part of the swarm timeout.
 The default `timeout` in `Config` is 600 seconds. A request without a response
@@ -181,7 +209,7 @@ stops its peer for that time.
 | Status          | Meaning                                                                                               |
 | --------------- | ----------------------------------------------------------------------------------------------------- |
 | `COMPLETED`     | Every peer gave its final answer.                                                                     |
-| `LIMIT_REACHED` | The timeout or a `ModelCallLimit` stopped the peers.                                                  |
+| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                    |
 | `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. |
 
 `SwarmResult.error` has the error that ended the run, or `None` if the run
@@ -219,6 +247,48 @@ def choose_answer(result: SwarmResult) -> str | None:
 If you cancel the `run_swarm` call, all peers stop and the call returns no
 result. To keep the finished answers, use the `timeout` argument instead of
 `asyncio.timeout`.
+
+## Continue the work
+
+Each `run_swarm` call starts new conversations by default. To give the peers a new goal
+in the same conversations, set `state_store_factory` and call `run_swarm` again:
+
+```python
+from collections.abc import Sequence
+from pathlib import Path
+
+from agentlane.harness import AgentDescriptor, JsonFileStateStore
+from agentlane.topologies import SwarmResult, run_swarm
+from agentlane.topologies.communication import (
+    Channel,
+    Client,
+    CommunicationConfig,
+)
+
+
+async def work_on(
+    goal: str,
+    peers: Sequence[AgentDescriptor],
+    client: Client,
+    channels: Sequence[Channel],
+    folder: Path,
+) -> SwarmResult:
+    return await run_swarm(
+        goal,
+        peers,
+        communication=CommunicationConfig(client=client, channels=channels),
+        state_store_factory=lambda name: JsonFileStateStore(folder / f"{name}.json"),
+    )
+```
+
+The swarm calls the function with the name of each peer. A peer saves its conversation
+after its final answer, and the next call continues it. Keep the database of the channel
+server together with the stores. For a different storage, such as a database, implement
+a [`StateStore`](../harness/default-agents.md#persistent-state-path).
+
+A peer that did not finish does not keep its interrupted work. A saved conversation
+includes the instructions of the peer. If you change the peers, the channels, or the
+instructions, use new stores.
 
 ## Choose where the peers run
 
@@ -262,6 +332,7 @@ application does the work that `run_swarm` does in one process:
 | Limit the model calls                       | One count for all peers | One count for each process                         |
 | React to a failed peer                      | Stops the other peers   | Your application                                   |
 | Collect the answers                         | `SwarmResult`           | Your application                                   |
+| Save the conversations                      | `state_store_factory`   | `state_store`                                      |
 
 ### Run each peer in its own process
 
@@ -313,7 +384,7 @@ Then run this function in the process of each peer, with a different name:
 from agentlane.harness import AgentDescriptor, ModelCallLimit
 from agentlane.models import Model, ModelResponse, Tools
 from agentlane.topologies import create_peer
-from agentlane.topologies.communication import Client
+from agentlane.topologies.communication import Client, CommunicationConfig
 from swarm_setup import CHANNELS, PEERS
 
 
@@ -328,15 +399,14 @@ async def run_peer(
         agent = create_peer(
             AgentDescriptor(name=name, model=model, tools=tools),
             peers=PEERS,
-            communication=client,
-            channels=CHANNELS,
+            communication=CommunicationConfig(client=client, channels=CHANNELS),
             hooks=ModelCallLimit(100),
         )
         result = await agent.run(goal)
         return result.final_output
 ```
 
-A peer from `create_peer` has no limit of its own. Pass a `ModelCallLimit`, or
+A peer from `create_peer` has no limit by default. Pass a `ModelCallLimit`, or
 put a timeout around `agent.run`. If the peer fails or reaches the limit,
 `agent.run` raises a `RuntimeError` and returns no partial work. To learn whether
 the limit stopped the peer, read `ModelCallLimit.exceeded`. To keep the partial

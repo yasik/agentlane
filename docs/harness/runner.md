@@ -603,7 +603,8 @@ The following settings limit how long an agent works:
 
 A turn is one model call and the tool calls that it requests. Each run of a
 conversation starts a new count of turns, so a persistent agent can continue for
-any number of runs. For a long task, set a higher `max_turns`.
+any number of runs. For a long task, set a higher `max_turns`, or `None` for no
+limit.
 
 With `Tools(tool_choice="required")`, the model must call a tool in each turn, so
 it cannot give a final answer. Set `max_tool_round_trips` too. At that limit, the
