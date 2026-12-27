@@ -1,7 +1,7 @@
 """Run a coordinator with a declared tree of persistent roles."""
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Self
@@ -14,6 +14,7 @@ from agentlane.harness import (
     RunnerHooks,
     RunResult,
     RunState,
+    StateStore,
     Task,
     coerce_runner_hooks,
     inherited_tool_names,
@@ -41,7 +42,7 @@ from agentlane.runtime import CancellationToken
 from ._centralized import DEFAULT_COORDINATOR_AGENT_NAME
 from ._prompt import render_member_instructions
 from ._team import create_channels, create_team_agent
-from .communication import Channel, Client
+from .communication import CommunicationConfig
 
 _DELEGATE_TOOL_NAME = "delegate"
 """Tool that gives a task to a role. Only a hierarchy has it."""
@@ -77,9 +78,10 @@ class _Manager:
     def add_role(
         self,
         name: str,
-        definition: str,
+        description: str,
         *,
         model: Model[ModelResponse] | None = None,
+        model_args: dict[str, Any] | None = None,
         instructions: str | PromptSpec[Any] | None = None,
         tools: Sequence[ToolSpec[Any]] = (),
         shims: Sequence[Shim] = (),
@@ -91,8 +93,9 @@ class _Manager:
         return self.add_roles(
             create_role(
                 name,
-                definition,
+                description,
                 model=model,
+                model_args=model_args,
                 instructions=instructions,
                 tools=tools,
                 shims=shims,
@@ -190,17 +193,17 @@ class Hierarchy(_Manager):
         *,
         shared_tools: Sequence[ToolSpec[Any]],
         shared_shims: Sequence[Shim],
-        communication: Client,
-        channels: Sequence[Channel],
-        state_dir: Path | None,
+        communication: CommunicationConfig,
+        max_turns: int | None,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None,
+        state_store_factory: Callable[[str], StateStore] | None,
     ) -> None:
         super().__init__(coordinator)
         self._shared_tools = tuple(shared_tools)
         self._shared_shims = tuple(shared_shims)
         self._communication = communication
-        self._channels = tuple(channels)
-        self._state_dir = state_dir
+        self._max_turns = max_turns
+        self._state_store_factory = state_store_factory
         self._failures = _LastFailures()
         self._hooks = coerce_runner_hooks(self._failures, hooks)
 
@@ -228,9 +231,9 @@ class Hierarchy(_Manager):
             Result of the coordinator. `final_output` is the answer of the team.
 
         Raises:
-            ValueError: If there are no roles or no channels, if a name is not a
-                valid message author, if two of the shared tools, the tools of a
-                role, and `delegate` have the same name, or if a shim is a
+            ValueError: If there are no roles, if a name is not a valid message
+                author, if two of the shared tools, the tools of a role, and
+                `delegate` have the same name, or if a shim is a
                 `CommunicationShim`.
             RuntimeError: If the run of the coordinator fails.
             agentlane.topologies.communication.Error: If the call cannot create
@@ -241,24 +244,14 @@ class Hierarchy(_Manager):
             self._is_fixed = True
 
         # Finish the setup before the first model call.
-        await create_channels(
-            self._communication, self._channels, subscribers=list(self._agents)
-        )
+        await create_channels(self._communication, subscribers=list(self._agents))
 
-        # The run of the coordinator can fail while a role still works. Stop that
-        # work, so that it does not continue after this call or block the next one.
-        token = CancellationToken()
-        try:
-            return await self._agents[self._name].run(task, cancellation_token=token)
-        finally:
-            token.cancel()
+        return await self._agents[self._name].run(task)
 
     def _create_agents(self) -> dict[str, DefaultAgent]:
         """Create the coordinator and all roles by name."""
         if not self._subordinates[self._name]:
             raise ValueError("a hierarchy needs at least 1 role")
-        if not self._channels:
-            raise ValueError("a hierarchy needs at least 1 channel")
 
         return {
             name: self._create_agent(agent) for name, agent in self._descriptors.items()
@@ -308,14 +301,11 @@ class Hierarchy(_Manager):
             agents=self._descriptors,
             subordinates=self._subordinates,
             delegate_tool=_DELEGATE_TOOL_NAME if targets else None,
-            channels=self._channels,
+            channels=self._communication.channels,
         )
-
-        # A slash in the name must not change the directory of the file.
-        state_path = None
-        if self._state_dir is not None:
-            file_name = agent.name.replace("%", "%25").replace("/", "%2F")
-            state_path = self._state_dir / f"{file_name}.json"
+        state_store = (
+            self._state_store_factory(agent.name) if self._state_store_factory else None
+        )
 
         return create_team_agent(
             replace(
@@ -326,8 +316,9 @@ class Hierarchy(_Manager):
             ),
             communication=self._communication,
             known_agents=list(self._descriptors),
+            max_turns=self._max_turns,
             hooks=self._hooks,
-            state_path=state_path,
+            state_store=state_store,
         )
 
     def _delegate_tool(
@@ -340,7 +331,9 @@ class Hierarchy(_Manager):
             cancellation_token: CancellationToken,
             context: ToolExecutionContext,
         ) -> str:
-            del context
+            # A cancelled call also cancels this wait. The token belongs to the run of
+            # the caller, and a role that shares it could cancel that run.
+            del cancellation_token, context
 
             if args.role not in targets:
                 return _failure(
@@ -361,9 +354,7 @@ class Hierarchy(_Manager):
 
             self._waits[caller].append(args.role)
             try:
-                result = await self._agents[args.role].run(
-                    args.task, cancellation_token=cancellation_token
-                )
+                result = await self._agents[args.role].run(args.task)
             except Exception as error:
                 # Other error text can contain private data, so give only the type.
                 cause = self._failures.errors.pop(args.role, error)
@@ -403,26 +394,28 @@ class Hierarchy(_Manager):
 
 
 class _LastFailures(RunnerHooks):
-    """Keep the last error of each agent by name.
+    """Keep the last error of each agent by name, without cancellations.
 
     The error of `DefaultAgent.run` has only text, not the original type.
     """
 
     def __init__(self) -> None:
-        self.errors: dict[str, BaseException] = {}
+        self.errors: dict[str, Exception] = {}
 
     async def on_agent_error(
         self, task: Task, state: RunState, error: BaseException
     ) -> None:
         del state
-        self.errors[task.task_id.type.value] = error
+        if isinstance(error, Exception):
+            self.errors[task.task_id.type.value] = error
 
 
 def create_role(
     name: str,
-    definition: str,
+    description: str,
     *,
     model: Model[ModelResponse] | None = None,
+    model_args: dict[str, Any] | None = None,
     instructions: str | PromptSpec[Any] | None = None,
     tools: Sequence[ToolSpec[Any]] = (),
     shims: Sequence[Shim] = (),
@@ -450,10 +443,12 @@ def create_role(
     Args:
         name: Name of the role, unique in the hierarchy. It is also the author of
             the channel messages of the role.
-        definition: What the role does, in one line. All agents read it to decide
+        description: What the role does, in one line. All agents read it to decide
             who gets a task.
         model: Model client of the role. When omitted, the role uses the model of
             the agent that it reports to.
+        model_args: Options for each model call of the role, such as
+            `reasoning_effort`. The role does not pass them to other roles.
         instructions: Instructions that only this role gets.
         tools: Tools that only this role gets, in addition to the shared tools.
         shims: Shims that only this role gets, after the shared shims. If a role
@@ -465,8 +460,9 @@ def create_role(
     return Role(
         AgentDescriptor(
             name=name,
-            description=definition,
+            description=description,
             model=model,
+            model_args=model_args,
             instructions=instructions,
             tools=INHERIT_TOOLS.with_tools(Tools(tools=tools)),
             shims=shims,
@@ -477,13 +473,13 @@ def create_role(
 def create_hierarchical(
     coordinator_model: Model[ModelResponse],
     *,
-    communication: Client,
-    channels: Sequence[Channel],
+    communication: CommunicationConfig,
     instructions: str | PromptSpec[Any] | None = None,
     shared_tools: Sequence[ToolSpec[Any]] = (),
     shared_shims: Sequence[Shim] = (),
-    state_dir: Path | None = None,
+    max_turns: int | None = None,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
+    state_store_factory: Callable[[str], StateStore] | None = None,
 ) -> Hierarchy:
     """Create a coordinator that gives work to a declared tree of roles.
 
@@ -494,8 +490,10 @@ def create_hierarchical(
     ```python
     hierarchy = create_hierarchical(
         lead_model,
-        communication=client,
-        channels=[Channel(name="findings", description="Results with evidence.")],
+        communication=CommunicationConfig(
+            client=client,
+            channels=[Channel(name="findings", description="Results with evidence.")],
+        ),
         shared_tools=read_only_tools,
         hooks=ModelCallLimit(300),
     ).add_roles(analysis, review)
@@ -516,37 +514,39 @@ def create_hierarchical(
     If a role fails, the agent that gave the task gets the type of the error and
     decides what to do. The role continues from its last completed task.
 
-    There is no turn limit. To limit the model calls, put a `ModelCallLimit` in
-    `hooks`. No agent gets the generic `agent` tool, so the declared roles are
+    To limit the model calls of the full team, put a `ModelCallLimit` in `hooks`.
+    No agent gets the generic `agent` tool, so the declared roles are
     the full team.
 
     Args:
         coordinator_model: Model client of the coordinator, and of each role that
             has no model and reports to no role that has one.
-        communication: Open client for the channel server. The caller owns the
-            client and the server, and keeps both open during the run.
-        channels: Channels that all agents share, at least 1. Each run creates
-            them and subscribes all agents. A channel that already exists keeps
-            its messages. Agents can create more channels.
+        communication: Channel server and shared channels of the team. Each run
+            creates the channels and subscribes all agents. A channel that already
+            exists keeps its messages.
         instructions: Instructions that only the coordinator gets.
-        shared_tools: Tools that all agents get, if the Markdown file or the
-            descriptor of a role does not limit them. The model can call several
+        shared_tools: Tools that all agents get, if the Markdown file of a
+            role does not limit them. The model can call several
             tools at the same time. For the harness base tools, put a
             `HarnessToolsShim` in `shared_shims`.
         shared_shims: Shims that all agents get, for example a `CompactionShim`
             for long conversations.
-        state_dir: Directory where each agent saves its conversation after each
-            completed task, in its own file. A new hierarchy with the same roles
-            and the same directory continues the conversations. A restored agent
-            also keeps its saved instructions, so use a new directory after you
-            change the roles, the channels, or the instructions. Keep the
-            database of the channel server together with this directory. After a
-            crash, the roles keep their completed tasks. The coordinator does not
-            keep its interrupted task, so give that task to `run` again.
+        max_turns: Maximum model turns of each agent in one run. The default is no
+            limit. A role that reaches it fails, and the agent that gave
+            the task continues. If the coordinator reaches it, `run` raises.
         hooks: Runner hooks that all agents share, so one `ModelCallLimit` counts
             the calls of the full team. Put it before other hooks. Each callback
             receives the task that runs it, and `task.task_id.type.value` is the
             name of the agent.
+        state_store_factory: Function that gets the name of an agent and returns
+            the store for its conversation. Return a different store for each
+            name. Each agent saves its conversation after each completed task,
+            and a new hierarchy with the same roles and stores continues it. A
+            restored agent also keeps its saved instructions, so use new stores
+            after you change the roles, the channels, or the instructions. Keep
+            the database of the channel server together with the stores. After a
+            crash, the roles keep their completed tasks. The coordinator does not
+            keep its interrupted task, so give that task to `run` again.
 
     Returns:
         A hierarchy without roles.
@@ -560,9 +560,9 @@ def create_hierarchical(
         shared_tools=shared_tools,
         shared_shims=shared_shims,
         communication=communication,
-        channels=channels,
-        state_dir=state_dir,
+        max_turns=max_turns,
         hooks=hooks,
+        state_store_factory=state_store_factory,
     )
 
 

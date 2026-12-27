@@ -509,6 +509,35 @@ def test_failed_child_returns_error_detail_and_partial_work() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("arguments", ['{"name":"Worker"}', "[]", "{"])
+def test_invalid_agent_tool_arguments_return_an_error(arguments: str) -> None:
+    async def scenario() -> None:
+        model = SequenceModel(
+            [
+                _call("agent", arguments),
+                _call("agent", '{"name":"Worker","task":"Find it."}'),
+                make_assistant_response(content="Found it."),
+                make_assistant_response(content="Done."),
+            ]
+        )
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="Lead",
+                model=model,
+                shims=(HarnessToolsShim((agent_tool(),)),),
+            ),
+        )
+
+        result = await agent.run("go")
+
+        # The model reads the error, corrects the call, and continues.
+        assert result.final_output == "Done."
+        error = _last_tool_result(model, 1)
+        assert error.startswith("Error: Invalid arguments for delegated tool 'agent'")
+
+    asyncio.run(scenario())
+
+
 def test_parallel_children_keep_their_own_failure_detail() -> None:
     async def scenario() -> None:
         lead_model = SequenceModel(

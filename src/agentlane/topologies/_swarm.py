@@ -1,17 +1,19 @@
 """Run equal peers on one goal with existing harness and channel primitives."""
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from strenum import LowercaseStrEnum
 
 from agentlane.harness import (
     AgentDescriptor,
+    MaxTurnsExceededError,
     ModelCallLimitError,
     RunnerHooks,
     RunResult,
     RunState,
+    StateStore,
     Task,
     coerce_runner_hooks,
     copy_run_state,
@@ -20,7 +22,7 @@ from agentlane.harness.agents import DefaultAgent
 
 from ._prompt import render_peer_instructions
 from ._team import create_channels, create_team_agent
-from .communication import DEFAULT_MAX_UPDATE_CHARS, Channel, Client
+from .communication import CommunicationConfig
 
 
 class SwarmStatus(LowercaseStrEnum):
@@ -30,7 +32,7 @@ class SwarmStatus(LowercaseStrEnum):
     """Every peer gave its final answer."""
 
     LIMIT_REACHED = "limit_reached"
-    """The timeout or a `ModelCallLimit` hook stopped the peers."""
+    """The timeout, `max_turns`, or a `ModelCallLimit` hook stopped the peers."""
 
     FAILED = "failed"
     """One peer failed, and the swarm stopped the other peers."""
@@ -80,12 +82,11 @@ async def run_swarm(
     goal: str,
     peers: Sequence[AgentDescriptor],
     *,
-    communication: Client,
-    channels: Sequence[Channel],
+    communication: CommunicationConfig,
     timeout: float = 900,
+    max_turns: int | None = None,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
-    max_attempts: int = 1,
-    max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
+    state_store_factory: Callable[[str], StateStore] | None = None,
 ) -> SwarmResult:
     """Run equal peers on one goal at the same time and return their answers.
 
@@ -112,8 +113,7 @@ async def run_swarm(
         result = await run_swarm(
             goal,
             peers,
-            communication=client,
-            channels=channels,
+            communication=CommunicationConfig(client=client, channels=channels),
             timeout=600,
             hooks=ModelCallLimit(300),
         )
@@ -128,9 +128,9 @@ async def run_swarm(
     endings return a result with the finished answers and the partial work.
     Cancellation of this call stops all peers and propagates.
 
-    Only the timeout applies by default. Peers have no turn limit, because their
-    work can take many steps. To limit the model calls, put a new
-    `ModelCallLimit` in `hooks` for each run.
+    Only the timeout applies by default, because the work of a peer can take many
+    steps. To limit the model calls of the full swarm, put a new `ModelCallLimit`
+    in `hooks` for each run.
 
     The swarm has no completion protocol: describe rules such as proposals or
     votes in the instructions, or supply tools for them. Messages stay in the
@@ -146,31 +146,31 @@ async def run_swarm(
             It is the author of the peer's channel messages and its key in the
             result. The other peers read the name and the `description`. For
             other rules, see `create_peer`.
-        communication: Open client for the channel server. The caller owns the
-            client and the server, and keeps both open during the run.
-        channels: Channels that all peers share, at least 1. The setup creates
-            them and subscribes all peers, and the instructions of each peer
-            list their names and descriptions. A channel that already exists
-            keeps its messages. Peers can create more channels during the run.
+        communication: Channel server and shared channels of the swarm. The setup
+            creates the channels and subscribes all peers. A channel that already
+            exists keeps its messages.
         timeout: Maximum time in seconds that the peers work.
+        max_turns: Maximum model turns of each agent in one run. The default is no
+            limit. A peer that reaches it stops the swarm.
         hooks: Runner hooks that all peers share, so one `ModelCallLimit` counts
             the calls of the full swarm. Put it before other hooks. Each
             callback receives the task that runs it, and
             `task.task_id.type.value` is the peer name.
-        max_attempts: Attempts that the harness makes for each model call. It has
-            no effect on a model client that handles its own retries, such as
-            `ResponsesClient`.
-        max_update_chars: Characters of messages at which one update of a peer
-            is truncated. The default is a safety limit that normal updates do
-            not reach.
+        state_store_factory: Function that gets the name of a peer and returns the
+            store for its conversation. Return a different store for each name.
+            Each peer saves its conversation after its final answer, and a later
+            swarm with the same peers and stores continues it with a new goal. A
+            restored peer also keeps its saved instructions, so use new stores
+            after you change the peers, the channels, or the instructions. Keep
+            the database of the channel server together with the stores.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
 
     Raises:
-        ValueError: If there are fewer than 2 peers or no channels, if two peers
-            have the same name, if a name is not a valid message author, or if
-            `timeout` or `max_update_chars` is not positive.
+        ValueError: If there are fewer than 2 peers, if two peers have the same
+            name, if a name is not a valid message author, or if `timeout` is not
+            positive.
         agentlane.topologies.communication.Error: If the setup cannot create a
             channel.
     """
@@ -185,16 +185,17 @@ async def run_swarm(
             peer,
             peers=peers,
             communication=communication,
-            channels=channels,
+            max_turns=max_turns,
             hooks=coerce_runner_hooks(captures[peer.name], hooks),
-            max_attempts=max_attempts,
-            max_update_chars=max_update_chars,
+            state_store=(
+                state_store_factory(peer.name) if state_store_factory else None
+            ),
         )
         for peer in peers
     }
 
     # Finish the setup before the first model call.
-    await create_channels(communication, channels, subscribers=list(agents))
+    await create_channels(communication, subscribers=list(agents))
 
     # Wait until all peers finish, one peer fails, or the time is over.
     runs = {
@@ -242,11 +243,10 @@ def create_peer(
     peer: AgentDescriptor,
     *,
     peers: Sequence[AgentDescriptor],
-    communication: Client,
-    channels: Sequence[Channel],
+    communication: CommunicationConfig,
+    max_turns: int | None = None,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
-    max_attempts: int = 1,
-    max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
+    state_store: StateStore | None = None,
 ) -> DefaultAgent:
     """Create one swarm peer that runs apart from the other peers.
 
@@ -282,8 +282,7 @@ def create_peer(
         agent = create_peer(
             AgentDescriptor(name="peer-1", model=model, tools=tools),
             peers=peers,
-            communication=client,
-            channels=channels,
+            communication=CommunicationConfig(client=client, channels=channels),
             hooks=ModelCallLimit(100),
         )
         result = await agent.run(goal)
@@ -291,7 +290,7 @@ def create_peer(
 
     The application also gives the same goal to each peer. It owns the timeout,
     the reaction to a failed peer, and the collection of the answers. The peer
-    has no turn limit, so set a timeout or a `ModelCallLimit`.
+    has no limit by default, so set a timeout or a `ModelCallLimit`.
 
     Args:
         peer: Description of the peer. Its name must be unique in the swarm and
@@ -302,29 +301,24 @@ def create_peer(
         peers: All peers of the swarm, at least 2, which includes this one. The
             function uses only the name and the `description`. The peer reads
             them in its instructions, and it can mention only these names.
-        communication: Open client for the channel server. The caller owns the
-            client and keeps it open during the run.
-        channels: Existing channels that all peers share and subscribe to, at
-            least 1. The instructions of the peer list their names and
-            descriptions.
+        communication: Channel server and shared channels of the swarm. The
+            channels must exist, with all peers as subscribers. Use the same
+            channels for each peer.
+        max_turns: Maximum model turns of the peer in one run. The default is no
+            limit. At the limit, the run of the peer fails.
         hooks: Runner hooks for this peer. A `ModelCallLimit` counts only the
             calls in this process, so it does not include peers in other
             processes.
-        max_attempts: Attempts that the harness makes for each model call. It has
-            no effect on a model client that handles its own retries, such as
-            `ResponsesClient`.
-        max_update_chars: Characters of messages at which one update of the peer
-            is truncated. The default is a safety limit that normal updates do
-            not reach.
+        state_store: Store for the conversation of the peer. The agent loads it at
+            construction and saves it after each successful run.
 
     Returns:
         A `DefaultAgent` that is ready to run.
 
     Raises:
-        ValueError: If there are fewer than 2 peers or no channels, if two peers
-            have the same name, if `peers` does not include this peer, if the
-            peer has its own `CommunicationShim`, if the name is not a valid
-            message author, or if `max_update_chars` is not positive.
+        ValueError: If there are fewer than 2 peers, if two peers have the same
+            name, if `peers` does not include this peer, if the peer has its own
+            `CommunicationShim`, or if the name is not a valid message author.
     """
     names = [other.name for other in peers]
     if len(names) < 2:
@@ -333,18 +327,18 @@ def create_peer(
         raise ValueError("peer names must be unique")
     if peer.name not in names:
         raise ValueError("peers must include the peer itself")
-    if not channels:
-        raise ValueError("a swarm needs at least 1 channel")
 
-    instructions = render_peer_instructions(peer, peers=peers, channels=channels)
+    instructions = render_peer_instructions(
+        peer, peers=peers, channels=communication.channels
+    )
 
     return create_team_agent(
         replace(peer, instructions=instructions),
         communication=communication,
         known_agents=names,
+        max_turns=max_turns,
         hooks=hooks,
-        max_attempts=max_attempts,
-        max_update_chars=max_update_chars,
+        state_store=state_store,
     )
 
 
@@ -370,6 +364,10 @@ class _PeerCapture(RunnerHooks):
 
         if task.parent_task_id is not None:
             return
+
+        # The turn limit of a sub-agent fails only that sub-agent.
+        if isinstance(error, MaxTurnsExceededError):
+            self.limit_reached = True
 
         self.error = error
         self.state = copy_run_state(state)

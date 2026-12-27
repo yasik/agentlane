@@ -695,16 +695,19 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         """Stop immediately and cancel both in-flight and queued deliveries."""
         self._is_stopping = True
 
-        # Stop the loop first so that no new delivery can start.
+        # Cancel all work before the first wait. A second cancellation of the caller
+        # can interrupt a wait, and handlers must not continue then. The loop comes
+        # first, so that no new delivery can start.
         if self._dispatch_loop is not None:
             self._dispatch_loop.cancel()
-            await asyncio.gather(self._dispatch_loop, return_exceptions=True)
-            self._dispatch_loop = None
-
-        # Request cooperative cancellation, then cancel each running handler.
         for dispatch, task in self._inflight.items():
             task.cancellation_token.cancel()
             dispatch.cancel()
+
+        # Wait until the loop ended and all handlers finished their cleanup.
+        if self._dispatch_loop is not None:
+            await asyncio.gather(self._dispatch_loop, return_exceptions=True)
+            self._dispatch_loop = None
         await asyncio.gather(*self._settling, return_exceptions=True)
 
         # Any task not yet dispatched is canceled eagerly during shutdown.

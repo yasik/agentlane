@@ -18,18 +18,22 @@ from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     RESTRICT_TOOLS,
     AgentDescriptor,
+    JsonFileStateStore,
     ModelCallLimit,
     RunnerHooks,
     RunState,
+    StateStore,
     Task,
 )
 from agentlane.harness.tools import HarnessToolDefinition, HarnessToolsShim, agent_tool
-from agentlane.models import MessageDict, Model, ModelResponse, Tool, Tools
+from agentlane.models import MessageDict, Model, ModelResponse, Tool, ToolCall, Tools
 from agentlane.runtime import CancellationToken
 from agentlane.topologies import Hierarchy, Role, create_hierarchical, create_role
 from agentlane.topologies.communication import (
+    DEFAULT_MAX_UPDATE_CHARS,
     Channel,
     Client,
+    CommunicationConfig,
     CommunicationShim,
     Error,
 )
@@ -45,6 +49,14 @@ type _Step = str | Exception | ModelResponse | Callable[[], Awaitable[ModelRespo
 """One model call: an answer, an error, a response, or a function that waits."""
 
 
+def _communication(
+    client: Client, max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS
+) -> CommunicationConfig:
+    return CommunicationConfig(
+        client=client, channels=_CHANNELS, max_update_chars=max_update_chars
+    )
+
+
 class _Script(Model[ModelResponse]):
     """Play the model calls of one agent in order."""
 
@@ -52,6 +64,7 @@ class _Script(Model[ModelResponse]):
         self._steps = list(steps)
         self.requests: list[list[MessageDict]] = []
         self.tools: Tools | None = None
+        self.model_args: dict[str, Any] | None = None
 
     async def get_response(
         self,
@@ -63,9 +76,10 @@ class _Script(Model[ModelResponse]):
         parent_span: Span[Any] | None = None,
         **kwargs: object,
     ) -> ModelResponse:
-        del extra_call_args, schema, cancellation_token, parent_span, kwargs
+        del schema, cancellation_token, parent_span, kwargs
         self.requests.append(list(messages))
         self.tools = tools
+        self.model_args = extra_call_args
 
         step = self._steps.pop(0)
         if isinstance(step, str):
@@ -153,15 +167,14 @@ def _hierarchy(
     client: Client,
     lead: Model[ModelResponse],
     *roles: Role,
-    state_dir: Path | None = None,
     hooks: RunnerHooks | None = None,
+    state_store_factory: Callable[[str], StateStore] | None = None,
 ) -> Hierarchy:
     return create_hierarchical(
         lead,
-        communication=client,
-        channels=_CHANNELS,
-        state_dir=state_dir,
+        communication=_communication(client),
         hooks=hooks,
+        state_store_factory=state_store_factory,
     ).add_roles(*roles)
 
 
@@ -209,18 +222,17 @@ async def test_roles_keep_their_conversation(client: Client) -> None:
 async def test_new_hierarchy_restores_the_conversations(
     client: Client, tmp_path: Path
 ) -> None:
-    # A name can be long, and a slash must not change the directory of its file.
-    name = "data/" + "é" * 60
-
     async def run(task: str, role_answer: str) -> tuple[_Script, _Script]:
-        lead = _Script(_delegate((name, f"Do: {task}")), f"Done: {task}")
+        lead = _Script(_delegate(("analysis", f"Do: {task}")), f"Done: {task}")
         role = _Script(role_answer)
         await _run(
             _hierarchy(
                 client,
                 lead,
-                create_role(name, "", model=role),
-                state_dir=tmp_path / "agents",
+                create_role("analysis", "", model=role),
+                state_store_factory=lambda name: JsonFileStateStore(
+                    tmp_path / f"{name}.json"
+                ),
             ),
             task,
         )
@@ -231,10 +243,6 @@ async def test_new_hierarchy_restores_the_conversations(
 
     assert role.conversation == ["Do: one", "Result 1.", "Do: two"]
     assert lead.conversation == ["one", "Result 1.", "Done: one", "two", "Result 2."]
-    assert {path.name for path in (tmp_path / "agents").iterdir()} == {
-        "coordinator.json",
-        "data%2F" + "é" * 60 + ".json",
-    }
 
 
 @pytest.mark.asyncio
@@ -258,8 +266,7 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
     review = create_role("review", "Finds gaps.", model=review_model)
     hierarchy = create_hierarchical(
         lead_model,
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
         instructions="Write one page.",
         shared_tools=[echo_tool("read")],
         shared_shims=[_tools_shim("search", name="shared")],
@@ -343,8 +350,7 @@ async def test_markdown_file_selects_the_shared_tools(
     lead = _Script(_delegate(("analysis", "Go.")), "Done.")
     hierarchy = create_hierarchical(
         lead,
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
         shared_tools=[echo_tool("read"), echo_tool("write")],
         shared_shims=[_tools_shim("find", "bash")],
     ).add_roles(
@@ -372,7 +378,7 @@ async def test_role_without_the_delegate_tool_does_not_read_about_it(
     model = _Script("Ok.")
     lead = _Script(_delegate(("analysis", "Go.")), "Done.")
     hierarchy = create_hierarchical(
-        lead, communication=client, channels=_CHANNELS
+        lead, communication=_communication(client)
     ).add_roles(
         Role.from_markdown(path, model_resolver=_Models(worker=model)),
         create_role("review", ""),
@@ -406,8 +412,7 @@ async def test_limited_role_keeps_its_own_tools(client: Client) -> None:
     )
     hierarchy = create_hierarchical(
         _Script(_delegate(("analysis", "Go.")), "Done."),
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
         shared_tools=[echo_tool("read"), echo_tool("write")],
         shared_shims=[_tools_shim("find", "bash", name="shared")],
     ).add_roles(role)
@@ -592,33 +597,49 @@ async def test_failed_task_does_not_block_the_other_direction(client: Client) ->
 async def test_failed_coordinator_stops_the_roles(client: Client) -> None:
     started, stopped = asyncio.Event(), asyncio.Event()
 
-    async def fail() -> str:
-        """Fail while the role works."""
-        await started.wait()
-        raise OSError("The disk is full.")
+    class FailWhileTheRoleWorks(RunnerHooks):
+        async def on_tool_call_end(
+            self, task: Task, tool_call: ToolCall, result: object
+        ) -> None:
+            if tool_call.function.name == "echo":
+                await started.wait()
+                raise OSError("The disk is full.")
 
     task = make_tool_call(
         tool_id="1", name="delegate", arguments='{"role": "analysis", "task": "Go."}'
     )
-    failure = make_tool_call(tool_id="2", name="fail", arguments="{}")
+    echo = make_tool_call(tool_id="2", name="echo", arguments='{"text": "x"}')
     lead = _Script(
-        make_assistant_response(None, tool_calls=[task, failure]),
+        make_assistant_response(None, tool_calls=[task, echo]),
         _delegate(("analysis", "Again.")),
         "Done.",
     )
     analysis = _Script(_hold(started, stopped), "Ok.")
     hierarchy = create_hierarchical(
         lead,
-        communication=client,
-        channels=_CHANNELS,
-        shared_tools=[Tool.from_function(fail)],
+        communication=_communication(client),
+        shared_tools=[echo_tool("echo")],
+        hooks=FailWhileTheRoleWorks(),
     ).add_role("analysis", "", model=analysis)
     with pytest.raises(RuntimeError, match="The disk is full."):
         await _run(hierarchy)
 
     # The role does not work for a run that ended, and it is free for the next.
-    await asyncio.wait_for(stopped.wait(), timeout=5)
+    assert stopped.is_set()
     assert await _run(hierarchy, "Try again.") == "Done."
+
+
+@pytest.mark.asyncio
+async def test_cancelled_role_does_not_cancel_the_team(client: Client) -> None:
+    async def cancel() -> ModelResponse:
+        raise asyncio.CancelledError
+
+    lead = _Script(_delegate(("analysis", "Go.")), "Done without it.")
+    analysis = _Script(cancel)
+    hierarchy = _hierarchy(client, lead, create_role("analysis", "", model=analysis))
+
+    assert await _run(hierarchy) == "Done without it."
+    assert "`analysis` did not complete the task" in str(lead.requests[1])
 
 
 @pytest.mark.asyncio
@@ -746,8 +767,7 @@ async def test_invalid_setup_starts_no_agent(client: Client) -> None:
             "two tools with the same name",
             create_hierarchical(
                 lead,
-                communication=client,
-                channels=_CHANNELS,
+                communication=_communication(client),
                 shared_tools=[echo_tool("x")],
             ).add_roles(role(tools=[echo_tool("x")])),
         ),
@@ -758,12 +778,6 @@ async def test_invalid_setup_starts_no_agent(client: Client) -> None:
         (
             "its own CommunicationShim",
             _hierarchy(client, lead, role(shims=[board])),
-        ),
-        (
-            "at least 1 channel",
-            create_hierarchical(lead, communication=client, channels=[]).add_roles(
-                role()
-            ),
         ),
     ]
     for message, hierarchy in cases:
@@ -802,6 +816,64 @@ async def test_late_role_is_refused(client: Client) -> None:
     await _run(hierarchy)
     with pytest.raises(ValueError, match="add the roles of coordinator before"):
         hierarchy.add_role("review", "")
+
+
+@pytest.mark.asyncio
+async def test_all_agents_limit_their_updates(client: Client) -> None:
+    await client.create_channel("findings", subscribers=["coordinator", "analysis"])
+    await client.post_message("findings", author="other", body="A long backlog.")
+    lead = _Script(_delegate(("analysis", "Go.")), "Done.")
+    analysis = _Script("Ok.")
+    hierarchy = create_hierarchical(
+        lead,
+        communication=_communication(client, max_update_chars=1),
+    ).add_role("analysis", "", model=analysis)
+
+    assert await _run(hierarchy) == "Done."
+    for agent in (lead, analysis):
+        assert "<truncated>" in str(agent.requests[0])
+        assert "A long backlog." not in str(agent.requests[0])
+
+
+@pytest.mark.asyncio
+async def test_model_args_apply_only_to_their_role(client: Client) -> None:
+    analysis, statistics, review = _Script("Ok."), _Script("Ok."), _Script("Ok.")
+    high, low = {"reasoning_effort": "high"}, {"reasoning_effort": "low"}
+    role = create_role("analysis", "", model=analysis, model_args=high).add_role(
+        "statistics", "", model=statistics, model_args=low
+    )
+    # A role without options does not get those of the role above it.
+    role.add_role("review", "", model=review)
+    lead = _Script(
+        _delegate(("analysis", "Go."), ("statistics", "Go."), ("review", "Go.")),
+        "Done.",
+    )
+    hierarchy = _hierarchy(client, lead, role)
+
+    assert await _run(hierarchy) == "Done."
+    assert analysis.model_args == high
+    assert statistics.model_args == low
+    assert not review.model_args
+    assert not lead.model_args
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_applies_to_all_agents(client: Client) -> None:
+    echo = make_tool_call(tool_id="echo", name="echo", arguments='{"text": "x"}')
+    analysis = _Script(make_assistant_response(None, tool_calls=[echo]), "Too late.")
+    lead = _Script(_delegate(("analysis", "Go.")), "Done.")
+    hierarchy = create_hierarchical(
+        lead,
+        communication=_communication(client),
+        shared_tools=[echo_tool("echo")],
+        max_turns=1,
+    ).add_role("analysis", "", model=analysis)
+
+    # The coordinator also has one turn, so its second turn fails the run.
+    with pytest.raises(RuntimeError, match="turn limit of 1"):
+        await _run(hierarchy)
+
+    assert len(analysis.requests) == 1
 
 
 @pytest.mark.asyncio

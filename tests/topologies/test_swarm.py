@@ -20,6 +20,8 @@ from harness.tools_test_utils import (
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     AgentDescriptor,
+    JsonFileStateStore,
+    MaxTurnsExceededError,
     ModelCallLimit,
     ModelCallLimitError,
     RunnerHooks,
@@ -47,8 +49,10 @@ from agentlane.topologies import (
     run_swarm,
 )
 from agentlane.topologies.communication import (
+    DEFAULT_MAX_UPDATE_CHARS,
     Channel,
     Client,
+    CommunicationConfig,
     CommunicationShim,
     Error,
 )
@@ -62,6 +66,14 @@ _CHANNELS = [
 
 type _Script = Callable[[int], Awaitable[ModelResponse]]
 """Return one peer's response for its zero-based model call."""
+
+
+def _communication(
+    client: Client, max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS
+) -> CommunicationConfig:
+    return CommunicationConfig(
+        client=client, channels=_CHANNELS, max_update_chars=max_update_chars
+    )
 
 
 class _PeerModel(Model[ModelResponse]):
@@ -172,8 +184,7 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
         run_swarm(
             "Explain the conflict.",
             peers,
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
             hooks=[limit, FinishedPeers()],
         ),
         timeout=10,
@@ -260,8 +271,7 @@ async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> No
     result = await run_swarm(
         "Compare the sources.",
         _peers(model, count=3),
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
         timeout=10,
     )
     assert result.error is None
@@ -290,7 +300,7 @@ async def test_mention_needs_the_name_of_a_peer(client: Client) -> None:
         return make_assistant_response("Done.")
 
     model = _PeerModel({"peer-1": mention_nobody, "peer-2": _answer_at_once})
-    await run_swarm("Answer.", _peers(model), communication=client, channels=_CHANNELS)
+    await run_swarm("Answer.", _peers(model), communication=_communication(client))
 
     assert "Known agents: peer-1, peer-2" in str(model.requests["peer-1"][1])
     assert await client.read_messages("general") == []
@@ -305,9 +315,7 @@ async def test_swarm_limits_the_size_of_an_update(client: Client) -> None:
     await run_swarm(
         "Answer.",
         _peers(model),
-        communication=client,
-        channels=_CHANNELS,
-        max_update_chars=1,
+        communication=_communication(client, max_update_chars=1),
     )
 
     request = str(model.requests["peer-1"][0])
@@ -333,7 +341,7 @@ async def test_shim_of_the_caller_sees_the_update(client: Client) -> None:
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
     peers = _peers(model)
     peers[0].shims = (ReadHistory(),)
-    await run_swarm("Answer.", peers, communication=client, channels=_CHANNELS)
+    await run_swarm("Answer.", peers, communication=_communication(client))
 
     # A compaction shim must count the update that the next request contains.
     assert "Sensor 4 lies." in seen[0]
@@ -348,7 +356,7 @@ async def test_long_peer_run_keeps_its_tools(client: Client) -> None:
 
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": long_work})
     result = await run_swarm(
-        "Work for a long time.", _peers(model), communication=client, channels=_CHANNELS
+        "Work for a long time.", _peers(model), communication=_communication(client)
     )
 
     # The defaults of 10 tool round trips and 128 turns must not end the work.
@@ -382,8 +390,7 @@ async def test_model_call_cap_stops_the_swarm(client: Client) -> None:
         run_swarm(
             "Use every call.",
             peers,
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
             hooks=limit,
         ),
         timeout=10,
@@ -401,6 +408,24 @@ async def test_model_call_cap_stops_the_swarm(client: Client) -> None:
     assert limited.error is result.error
     assert limited.state is not None
     assert "step 2" in str(limited.state.history)
+
+
+@pytest.mark.asyncio
+async def test_turn_limit_stops_the_swarm(client: Client) -> None:
+    async def keep_working(call: int) -> ModelResponse:
+        return _echo(f"step {call}")
+
+    model = _PeerModel({"peer-1": keep_working, "peer-2": keep_working})
+    result = await run_swarm(
+        "Work for a long time.",
+        _peers(model),
+        communication=_communication(client),
+        timeout=10,
+        max_turns=2,
+    )
+
+    assert result.status is SwarmStatus.LIMIT_REACHED
+    assert isinstance(result.error, MaxTurnsExceededError)
 
 
 @pytest.mark.asyncio
@@ -422,7 +447,7 @@ async def test_failed_peer_stops_the_others(client: Client) -> None:
     model = _PeerModel({"peer-1": fail, "peer-2": work_then_wait})
     result = await asyncio.wait_for(
         run_swarm(
-            "Work together.", _peers(model), communication=client, channels=_CHANNELS
+            "Work together.", _peers(model), communication=_communication(client)
         ),
         timeout=10,
     )
@@ -493,8 +518,7 @@ async def test_provider_failure_is_not_reported_as_the_cap(client: Client) -> No
         run_swarm(
             "Work together.",
             peers,
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
             hooks=[ModelCallLimit(2), RejectedHelper()],
         ),
         timeout=10,
@@ -520,7 +544,7 @@ async def test_failed_cleanup_keeps_the_answer(client: Client) -> None:
 
     peers = _peers(_PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once}))
     peers[0].shims = (BrokenCleanup(),)
-    result = await run_swarm("Answer.", peers, communication=client, channels=_CHANNELS)
+    result = await run_swarm("Answer.", peers, communication=_communication(client))
 
     # The peer has an answer and an error, so neither can hide the other.
     broken = result.peers["peer-1"]
@@ -531,27 +555,28 @@ async def test_failed_cleanup_keeps_the_answer(client: Client) -> None:
 
 
 @pytest.mark.asyncio
-async def test_peer_retries_a_provider_error(client: Client) -> None:
-    class Overloaded(Exception):
-        status_code = 503
+async def test_new_swarm_continues_the_conversations(
+    client: Client, tmp_path: Path
+) -> None:
+    async def run(goal: str) -> _PeerModel:
+        model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+        result = await run_swarm(
+            goal,
+            _peers(model),
+            communication=_communication(client),
+            state_store_factory=lambda name: JsonFileStateStore(
+                tmp_path / f"{name}.json"
+            ),
+        )
+        assert result.status is SwarmStatus.COMPLETED
+        return model
 
-    async def recover(call: int) -> ModelResponse:
-        if call == 0:
-            raise Overloaded
-        return make_assistant_response("Recovered.")
+    await run("First goal.")
+    model = await run("Second goal.")
 
-    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": recover})
-    result = await run_swarm(
-        "Answer.",
-        _peers(model),
-        communication=client,
-        channels=_CHANNELS,
-        max_attempts=2,
-    )
-
-    assert result.status is SwarmStatus.COMPLETED
-    assert result.peers["peer-2"].output == "Recovered."
-    assert len(model.requests["peer-2"]) == 2
+    for requests in model.requests.values():
+        users = [m["content"] for m in requests[0] if m["role"] == "user"]
+        assert users == ["First goal.", "Second goal."]
 
 
 @pytest.mark.asyncio
@@ -563,7 +588,7 @@ async def test_peer_keeps_its_own_instructions(client: Client) -> None:
     peers = _peers(model)
     peers[0].instructions = "Keep {{ name }} as text."
     peers[1].instructions = PromptSpec(template=template, values={"source": "logs"})
-    await run_swarm("Answer.", peers, communication=client, channels=_CHANNELS)
+    await run_swarm("Answer.", peers, communication=_communication(client))
 
     # The caller's text follows the guide that names the peer.
     prompts = [str(model.requests[peer.name][0][0]["content"]) for peer in peers]
@@ -587,8 +612,7 @@ async def test_timeout_keeps_answers_and_partial_work(client: Client) -> None:
         run_swarm(
             "Work together.",
             _peers(model),
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
             timeout=0.5,
         ),
         timeout=10,
@@ -624,9 +648,7 @@ async def test_caller_cancellation_stops_every_peer(client: Client) -> None:
     model = _PeerModel({name: hold(name) for name in ("peer-1", "peer-2")})
 
     run = asyncio.create_task(
-        run_swarm(
-            "Work together.", _peers(model), communication=client, channels=_CHANNELS
-        )
+        run_swarm("Work together.", _peers(model), communication=_communication(client))
     )
     await asyncio.wait_for(all_active.wait(), timeout=10)
     run.cancel()
@@ -651,7 +673,7 @@ async def test_channels_exist_before_the_first_model_call(client: Client) -> Non
         return await _answer_at_once(call)
 
     model = _PeerModel({"peer-1": look_for_channels, "peer-2": look_for_channels})
-    await run_swarm("Answer.", _peers(model), communication=client, channels=_CHANNELS)
+    await run_swarm("Answer.", _peers(model), communication=_communication(client))
 
     assert found == [_CHANNELS, _CHANNELS]
 
@@ -665,7 +687,7 @@ async def test_failed_setup_starts_no_peer(tmp_path: Path) -> None:
     async with Client(url) as client:
         with pytest.raises(Error):
             await run_swarm(
-                "Answer.", _peers(model), communication=client, channels=_CHANNELS
+                "Answer.", _peers(model), communication=_communication(client)
             )
 
     # Peers must not work alone when they cannot reach the others.
@@ -677,39 +699,36 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
     peers = _peers(_PeerModel({}))
 
     with pytest.raises(ValueError, match="at least 2 peers"):
-        await run_swarm("Answer.", peers[:1], communication=client, channels=_CHANNELS)
+        await run_swarm("Answer.", peers[:1], communication=_communication(client))
     with pytest.raises(ValueError, match="unique"):
         await run_swarm(
-            "Answer.", [peers[0], peers[0]], communication=client, channels=_CHANNELS
+            "Answer.", [peers[0], peers[0]], communication=_communication(client)
         )
     with pytest.raises(ValueError, match="at least 1 channel"):
-        await run_swarm("Answer.", peers, communication=client, channels=[])
+        CommunicationConfig(client=client, channels=[])
     with pytest.raises(ValueError, match="timeout"):
         await run_swarm(
-            "Answer.", peers, communication=client, channels=_CHANNELS, timeout=0
+            "Answer.", peers, communication=_communication(client), timeout=0
         )
     with pytest.raises(ValueError, match="at least 2 peers"):
-        create_peer(peers[0], peers=peers[:1], communication=client, channels=_CHANNELS)
+        create_peer(peers[0], peers=peers[:1], communication=_communication(client))
     with pytest.raises(ValueError, match="unique"):
         create_peer(
             peers[0],
             peers=[peers[0], peers[0]],
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
         )
     with pytest.raises(ValueError, match="its own CommunicationShim"):
         create_peer(
             replace(peers[0], shims=(CommunicationShim(client, agent="peer-1"),)),
             peers=peers,
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
         )
     with pytest.raises(ValueError, match="include the peer itself"):
         create_peer(
             AgentDescriptor(name="peer-3"),
             peers=peers,
-            communication=client,
-            channels=_CHANNELS,
+            communication=_communication(client),
         )
 
 
@@ -727,8 +746,7 @@ async def test_peer_keeps_the_limits_of_its_tools(client: Client) -> None:
     agent = create_peer(
         peer,
         peers=[peer, AgentDescriptor(name="peer-2")],
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
     )
     await agent.run("Explain the conflict.")
 
@@ -766,8 +784,7 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
                     name=name, model=model, tools=Tools(tools=(echo_tool("echo"),))
                 ),
                 peers=peers,
-                communication=client,
-                channels=_CHANNELS,
+                communication=_communication(client),
                 hooks=limit,
             )
             return model, limit, await agent.run("Explain the conflict.")
@@ -814,8 +831,7 @@ async def test_separate_peer_stops_at_its_own_limit(client: Client) -> None:
     peer = create_peer(
         peers[0],
         peers=peers,
-        communication=client,
-        channels=_CHANNELS,
+        communication=_communication(client),
         hooks=[limit, hooks],
     )
 

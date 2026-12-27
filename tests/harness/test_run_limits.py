@@ -168,3 +168,18 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
 
     assert len(model.calls) == 1 + 3
     assert isinstance(errors.errors[0], MaxTurnsExceededError)
+
+
+@pytest.mark.asyncio
+async def test_runner_without_a_turn_limit() -> None:
+    model = SequenceModel(_echo_rounds(200))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker", model=model, tools=Tools(tools=[echo_tool("echo")])
+        ),
+        runner=Runner(max_turns=None),
+    )
+
+    result = await agent.run("work")
+
+    assert result.final_output == "done"

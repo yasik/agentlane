@@ -330,7 +330,7 @@ class RunLoop:
         tool_executor: ToolExecutor,
         hooks: RunnerHooks,
         max_attempts: int = 1,
-        max_turns: int = 128,
+        max_turns: int | None = 128,
         is_retryable: Callable[[BaseException], bool] | None = None,
         cancellation_token: CancellationToken | None = None,
         emit: Callable[[ModelStreamEvent], None] | None = None,
@@ -456,7 +456,10 @@ class RunLoop:
 
     async def _prepare_turn(self) -> PreparedTurn:
         self.state.turn_count += 1
-        if self.state.turn_count - self.run_start_turn > self.max_turns:
+        if (
+            self.max_turns is not None
+            and self.state.turn_count - self.run_start_turn > self.max_turns
+        ):
             raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
@@ -1185,15 +1188,8 @@ class RunLoop:
         parent_span: Span[Any] | None = None,
     ) -> MessageDict:
         """Execute one tool or delegated-agent call and return its tool message."""
-        if isinstance(tool_definition, AgentTool):
+        if isinstance(tool_definition, (AgentTool, DefaultAgentTool)):
             return await self._execute_agent_tool_call(
-                tools=tools,
-                tool_call=tool_call,
-                tool_definition=tool_definition,
-            )
-
-        if isinstance(tool_definition, DefaultAgentTool):
-            return await self._execute_default_agent_tool_call(
                 tools=tools,
                 tool_call=tool_call,
                 tool_definition=tool_definition,
@@ -1241,50 +1237,40 @@ class RunLoop:
         *,
         tools: Tools,
         tool_call: ToolCall,
-        tool_definition: AgentTool,
+        tool_definition: AgentTool | DefaultAgentTool,
     ) -> MessageDict:
-        """Execute one agent-as-tool call through runtime messaging."""
-        parsed_input = _parse_delegated_tool_args(
-            tool_call=tool_call,
-            args_model=tool_definition.args_type(),
-        )
+        """Run the child agent of one tool call and return its tool message."""
 
+        # Return argument errors to the model so that it can correct the call.
+        try:
+            parsed_input = _parse_delegated_tool_args(
+                tool_call=tool_call,
+                args_model=tool_definition.args_type(),
+            )
+        except ModelBehaviorError as exc:
+            return _tool_result_message(
+                tool_call=tool_call,
+                tool_name=tool_definition.name,
+                content=f"Error: {exc}",
+            )
+
+        # Hooks see only calls with valid arguments, as for normal tools.
         await self.hooks.on_tool_call_start(self.agent, tool_call)
-        delegated_result = await self._run_delegated_sub_agent(
-            visible_tools=tools,
-            tool_name=tool_definition.name,
-            descriptor=tool_definition.descriptor,
-            run_input=[parsed_input],
-        )
 
-        await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
-
-        return _tool_result_message(
-            tool_call=tool_call,
-            tool_name=tool_definition.name,
-            content=delegated_result,
-        )
-
-    async def _execute_default_agent_tool_call(
-        self,
-        *,
-        tools: Tools,
-        tool_call: ToolCall,
-        tool_definition: DefaultAgentTool,
-    ) -> MessageDict:
-        """Execute one default spawned agent-as-tool call."""
-        parsed_input = _parse_delegated_tool_args(
-            tool_call=tool_call,
-            args_model=tool_definition.args_type(),
-        )
-
-        await self.hooks.on_tool_call_start(self.agent, tool_call)
-        delegated_result = await self._run_default_agent_tool(
-            visible_tools=tools,
-            tool_name=tool_definition.name,
-            tool_definition=tool_definition,
-            parsed_input=parsed_input,
-        )
+        if isinstance(tool_definition, AgentTool):
+            delegated_result = await self._run_delegated_sub_agent(
+                visible_tools=tools,
+                tool_name=tool_definition.name,
+                descriptor=tool_definition.descriptor,
+                run_input=[parsed_input],
+            )
+        else:
+            delegated_result = await self._run_default_agent_tool(
+                visible_tools=tools,
+                tool_name=tool_definition.name,
+                tool_definition=tool_definition,
+                parsed_input=parsed_input,
+            )
 
         await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
 
@@ -1581,7 +1567,7 @@ def _parse_delegated_tool_args[ArgsT: BaseModel](
         ) from exc
 
     try:
-        return args_model(**parsed_arguments)
+        return args_model.model_validate(parsed_arguments)
     except ValidationError as exc:
         raise ModelBehaviorError(
             f"Invalid arguments for delegated tool '{tool_call.function.name}': {exc}"

@@ -1,40 +1,31 @@
 """Create the agents of a team and the channels that they share."""
 
-import sys
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
 
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     AgentDescriptor,
     Runner,
     RunnerHooks,
+    StateStore,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import ExcludeToolsShim
 
-from .communication import (
-    DEFAULT_MAX_UPDATE_CHARS,
-    Channel,
-    Client,
-    CommunicationShim,
-)
-
-_NO_TURN_LIMIT = sys.maxsize
-"""Turn limit of the runner that never ends the work of an agent."""
+from .communication import CommunicationConfig, CommunicationShim
 
 
 async def create_channels(
-    communication: Client, channels: Sequence[Channel], *, subscribers: Sequence[str]
+    communication: CommunicationConfig, *, subscribers: Sequence[str]
 ) -> None:
     """Create the shared channels and subscribe all agents to them.
 
     Do this before the first model call, so that every agent finds the channels
     that its instructions name and misses no message in them.
     """
-    for channel in channels:
-        await communication.create_channel(
+    for channel in communication.channels:
+        await communication.client.create_channel(
             channel.name, description=channel.description, subscribers=subscribers
         )
 
@@ -42,17 +33,15 @@ async def create_channels(
 def create_team_agent(
     descriptor: AgentDescriptor,
     *,
-    communication: Client,
+    communication: CommunicationConfig,
     known_agents: Sequence[str],
-    hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
-    max_attempts: int = 1,
-    max_update_chars: int = DEFAULT_MAX_UPDATE_CHARS,
-    state_path: Path | None = None,
+    max_turns: int | None,
+    hooks: RunnerHooks | Sequence[RunnerHooks] | None,
+    state_store: StateStore | None,
 ) -> DefaultAgent:
     """Create one agent of a team: a peer, a coordinator, or a role.
 
-    The agent gets the channel tools. It has no turn limit and no generic `agent`
-    tool.
+    The agent gets the channel tools. It has no generic `agent` tool.
 
     Raises:
         ValueError: If the agent has its own `CommunicationShim`, if its name is
@@ -66,19 +55,21 @@ def create_team_agent(
     shims = (
         # Add updates first, so that a compaction shim of the caller counts them.
         CommunicationShim(
-            communication,
+            communication.client,
             agent=descriptor.name,
             known_agents=known_agents,
-            max_update_chars=max_update_chars,
+            max_update_chars=communication.max_update_chars,
         ),
         *(descriptor.shims or ()),
-        # Shims can add the helper tool, so remove it on each turn.
-        ExcludeToolsShim(names=(DEFAULT_AGENT_TOOL_NAME,), name="topology-no-helpers"),
+        # Shims can add the `agent` tool, so remove it on each turn.
+        ExcludeToolsShim(
+            names=(DEFAULT_AGENT_TOOL_NAME,), name="topology-no-sub-agents"
+        ),
     )
 
     return DefaultAgent(
         descriptor=replace(descriptor, shims=shims),
-        runner=Runner(max_turns=_NO_TURN_LIMIT, max_attempts=max_attempts),
+        runner=Runner(max_turns=max_turns),
         hooks=hooks,
-        state_path=state_path,
+        state_store=state_store,
     )
