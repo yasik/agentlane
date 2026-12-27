@@ -39,6 +39,7 @@ from agentlane.models import (
 from agentlane.models.run import DefaultRunContext
 from agentlane.runtime import CancellationToken
 from agentlane.tracing import GenerationSpanData, Span, agent_span, generation_span
+from agentlane.util import gather_or_cancel
 
 from ._agent_delivery import AgentDelivery
 from ._cancellation import (
@@ -1149,18 +1150,17 @@ class RunLoop:
                     raw_response=response,
                 )
 
-        # Execute a tool call batch in parallel and return aggregated result
+        # Run the batch in parallel. If one call raises, stop the others before the
+        # run fails so that no tool has side effects after the run ends.
         if tools.parallel_tool_calls and len(tool_calls) > 1:
-            return await asyncio.gather(
-                *[
-                    self._execute_one_tool_call(
-                        tools=tools,
-                        tool_call=tool_call,
-                        tool_definition=tool_definitions[tool_call.function.name or ""],
-                        parent_span=parent_span,
-                    )
-                    for tool_call in tool_calls
-                ]
+            return await gather_or_cancel(
+                self._execute_one_tool_call(
+                    tools=tools,
+                    tool_call=tool_call,
+                    tool_definition=tool_definitions[tool_call.function.name or ""],
+                    parent_span=parent_span,
+                )
+                for tool_call in tool_calls
             )
 
         tool_messages: list[MessageDict] = []

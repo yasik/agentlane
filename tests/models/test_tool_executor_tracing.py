@@ -7,6 +7,7 @@ model that triggered them.
 """
 
 import asyncio
+import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -183,3 +184,34 @@ def test_execute_without_data_records_metadata_only(
     assert spans[0].span_data.name == "echo"
     assert spans[0].span_data.input is None
     assert spans[0].span_data.output is None
+
+
+@pytest.mark.parametrize(
+    "tracing, records_detail",
+    [(ModelTracing.ENABLED, True), (ModelTracing.ENABLED_WITHOUT_DATA, False)],
+)
+def test_contained_exception_is_recorded_within_data_policy(
+    collecting_processor: _CollectingTracingProcessor,
+    tracing: ModelTracing,
+    records_detail: bool,
+) -> None:
+    """A contained exception stays visible in traces without breaking no-data mode."""
+
+    async def echo(text: str) -> str:
+        raise ValueError(f"cannot echo {text}")
+
+    async def _run() -> None:
+        with trace("tool_tracing_test"):
+            await ToolExecutor().execute(
+                tool_calls=[_echo_call()],
+                tools=Tools(tools=[echo]),
+                tracing=tracing,
+            )
+
+    asyncio.run(_run())
+
+    [span] = [
+        span for span in collecting_processor.spans if span.span_data.type == "function"
+    ]
+    assert "ValueError" in json.dumps(span.error)
+    assert ("cannot echo hello" in json.dumps(span.error)) is records_detail

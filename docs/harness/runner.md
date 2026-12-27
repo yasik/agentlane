@@ -236,7 +236,8 @@ derives the outcome with `tool_outcome(result)`, which recognizes, in order:
    model still sees its text verbatim (the default formatter renders `str`
    values unchanged) while the framework reads the structured error. The
    first-party `bash` tool returns `ToolFailure` for timed-out, cancelled, and
-   non-zero-exit outcomes.
+   non-zero-exit outcomes. The tool executor also creates a `ToolFailure` when
+   a local tool times out or [raises](../models/overview.md#tool-exceptions).
 2. A captured `BaseException` — a raised-and-captured tool error.
 3. A mapping with a truthy `error` entry — the structured-mapping convention
    third-party tools commonly return.

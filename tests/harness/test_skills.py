@@ -1989,12 +1989,14 @@ def test_skill_load_failure_does_not_block_a_later_activation() -> None:
         agent = DefaultAgent(
             descriptor=AgentDescriptor(name="Writer", model=model, shims=(shim,))
         )
-        with pytest.raises(RuntimeError, match="temporarily unavailable"):
-            await agent.run("Write a report")
-        if agent.run_state is not None:
-            assert shim.active_skill_names(agent.run_state) == ()
+        await agent.run("Write a report")
 
-        await agent.run("Try again")
+        # The failed load returns a sanitized tool result, so the model can retry
+        # in the same run.
+        assert (
+            model.calls[1][-1].get("content") == "Error: Tool 'activate_skill' failed."
+        )
+
         state = agent.run_state
         assert state is not None
         assert shim.active_skill_names(state) == ("report",)

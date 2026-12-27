@@ -171,7 +171,48 @@ unchanged; adapters receive the strictness setting with the tool definition.
 `Tool.retry_on_timeout` defaults to `True`. Set it to `False` to disable
 automatic timeout retries in `ToolExecutor`, even when
 `Tools.tool_call_max_retries` allows retries. [MCP tools](../harness/tools/mcp.md)
-use `strict=False` and `retry_on_timeout=False`.
+use `strict=False` and `retry_on_timeout=False`. A retry runs in the same
+position of a parallel batch, so tool results always keep the call order. Only
+`Tools.tool_call_timeout` causes a retry. A `TimeoutError` that the tool raises
+itself is a tool failure.
+
+### Sync and async tools
+
+The event loop is one thread that runs all async work in turn. Choose the
+function type from the code inside the tool:
+
+| Code inside the tool | Function | Where it runs |
+| --- | --- | --- |
+| Awaited I/O, such as an async HTTP client | `async def` | On the event loop |
+| Blocking calls, such as `requests` or `time.sleep` | `def` | In a worker thread |
+
+An `async def` tool gives control back to the event loop each time it awaits
+pending work. A blocking call inside it has no `await`, so it stops all other
+async work until it returns. AgentLane cannot detect this. Use `def` for the
+tool, or wrap the blocking call in `asyncio.to_thread(...)`.
+
+A `def` tool cannot await, so it would always block the event loop. For this
+reason, AgentLane runs it in a worker thread. The function must be thread-safe
+and must not use objects that belong to the event loop. It can read context
+variables, but the caller does not see changes to them.
+
+A timeout or cancellation cannot stop a worker thread. The executor returns the
+timeout failure, and the thread continues until the function returns. For this
+reason, `Tool.retry_on_timeout` is always `False` for a sync tool. Accept a
+`cancellation_token` parameter and poll `is_cancelled` to stop long work when
+the token of the run is cancelled. A tool timeout does not cancel this token.
+
+### Tool exceptions
+
+If a tool or its result formatter raises, `ToolExecutor` returns a
+[`ToolFailure`](../harness/runner.md#tool-success-and-failure) with a generic
+message. Other calls in the batch continue. The model does not receive the
+exception text. A function span records the full exception with
+`ModelTracing.ENABLED`, and only the exception type with
+`ModelTracing.ENABLED_WITHOUT_DATA`.
+
+Cancellation and errors from hooks still stop the run. If one parallel call
+stops the run, the runner cancels the other calls and waits for their cleanup.
 
 ### Wrapping And Copying Tools
 

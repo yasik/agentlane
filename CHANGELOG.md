@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Sync tool functions and handlers now run in a worker thread, so they must be thread-safe. They do not block the event loop, `tool_call_timeout` applies to them, and a timeout does not retry them.
+- A tool or result formatter that raises now returns a sanitized `ToolFailure` to the model instead of stopping the run. Function spans record the exception within the tracing data policy.
+
+### Fixed
+
+- If one parallel tool call stops a run, the runner now cancels the other calls and waits for their cleanup.
+- A `TimeoutError` that a tool raises itself no longer causes timeout retries.
+- Tool arguments that are valid JSON but not an object now return a validation error to the model.
+
 ## [0.28.0] - 2026-12-10
 
 You can now choose how workspace tools run Bash commands.
