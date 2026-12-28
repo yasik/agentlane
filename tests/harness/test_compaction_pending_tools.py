@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from agentlane.harness import AgentDescriptor, RunState
+from agentlane.harness import AgentDescriptor, AgentRunError, RunState
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
     CompactionReport,
@@ -245,7 +245,7 @@ async def test_cancellation_settles_pending_tool_after_oversized_successor() -> 
             await model.successor_ready.wait()
             assert _token_estimator(model.requests[-1]) == 102
             token.cancel()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(AgentRunError, match="canceled"):
                 await stream.result()
     finally:
         await stream.aclose()

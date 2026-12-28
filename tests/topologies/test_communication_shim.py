@@ -20,11 +20,8 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     Runner,
-    RunnerHooks,
-    RunState,
-    Task,
-    copy_run_state,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim
@@ -84,7 +81,6 @@ def _agent(
     *,
     tools: Tools | None = None,
     shims: tuple[Shim, ...] = (),
-    hooks: RunnerHooks | None = None,
     **options: Any,
 ) -> DefaultAgent:
     return DefaultAgent(
@@ -96,7 +92,6 @@ def _agent(
             shims=(CommunicationShim(client, agent="peer-2", **options), *shims),
         ),
         runner=Runner(max_turns=100),
-        hooks=hooks,
     )
 
 
@@ -268,18 +263,6 @@ async def test_truncated_update_names_what_it_does_not_show(client: Client) -> N
     ]
 
 
-class _KeepFailedState(RunnerHooks):
-    """Keep the state of a run that ends with an error."""
-
-    state: RunState | None = None
-
-    async def on_agent_error(
-        self, task: Task, state: RunState, error: BaseException
-    ) -> None:
-        del task, error
-        self.state = copy_run_state(state)
-
-
 class _RejectRequest(Shim):
     """Reject the model request, as a full context window does."""
 
@@ -300,17 +283,13 @@ async def test_resumed_agent_continues_at_its_position(client: Client) -> None:
     await client.post_message("findings", author="peer-1", body="Before")
 
     # A rejected request does not count as a delivery.
-    hooks = _KeepFailedState()
-    rejecting = _agent(
-        client, SequenceModel([]), shims=(_RejectRequest(),), hooks=hooks
-    )
-    with pytest.raises(Exception, match="does not fit"):
+    rejecting = _agent(client, SequenceModel([]), shims=(_RejectRequest(),))
+    with pytest.raises(AgentRunError, match="does not fit") as caught:
         await rejecting.run("Go.")
-    assert hooks.state is not None
-    assert not any("Before" in str(item) for item in hooks.state.history)
+    assert not any("Before" in str(item) for item in caught.value.state.history)
 
     model = SequenceModel([make_assistant_response("First")])
-    result = await _agent(client, model).run(hooks.state)
+    result = await _agent(client, model).run(caught.value.state)
     assert result.run_state is not None
     [update] = _updates(model.calls[0])
     assert "Before" in update

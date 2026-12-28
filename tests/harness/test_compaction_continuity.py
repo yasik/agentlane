@@ -10,6 +10,7 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     AgentSnapshot,
     RunHistoryItem,
     RunState,
@@ -805,8 +806,7 @@ async def test_run_cancellation_interrupts_compaction_observer(streaming: bool) 
         async with asyncio.timeout(5):
             await entered.wait()
             token.cancel()
-            expected_error = asyncio.CancelledError if streaming else RuntimeError
-            with pytest.raises(expected_error, match=None if streaming else "canceled"):
+            with pytest.raises(AgentRunError, match="canceled"):
                 await running
     finally:
         running.cancel()

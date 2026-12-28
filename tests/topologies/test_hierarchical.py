@@ -18,8 +18,10 @@ from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     RESTRICT_TOOLS,
     AgentDescriptor,
+    AgentRunError,
     JsonFileStateStore,
     ModelCallLimit,
+    RunInput,
     RunnerHooks,
     RunState,
     StateStore,
@@ -178,7 +180,7 @@ def _hierarchy(
     ).add_roles(*roles)
 
 
-async def _run(hierarchy: Hierarchy, task: str = "Start.") -> object:
+async def _run(hierarchy: Hierarchy, task: RunInput = "Start.") -> object:
     """Run one task; a run that waits forever fails the test."""
     result = await asyncio.wait_for(hierarchy.run(task), timeout=10)
 
@@ -621,12 +623,13 @@ async def test_failed_coordinator_stops_the_roles(client: Client) -> None:
         shared_tools=[echo_tool("echo")],
         hooks=FailWhileTheRoleWorks(),
     ).add_role("analysis", "", model=analysis)
-    with pytest.raises(RuntimeError, match="The disk is full."):
+    with pytest.raises(AgentRunError, match="The disk is full.") as caught:
         await _run(hierarchy)
 
     # The role does not work for a run that ended, and it is free for the next.
     assert stopped.is_set()
-    assert await _run(hierarchy, "Try again.") == "Done."
+    assert await _run(hierarchy, caught.value.state) == "Done."
+    assert "Start." in str(lead.requests[1])
 
 
 @pytest.mark.asyncio

@@ -25,7 +25,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
 )
 
-from agentlane.harness import AgentDescriptor, RunResult, RunState
+from agentlane.harness import AgentDescriptor, AgentRunError, RunResult, RunState
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
     CompactionReport,
@@ -39,7 +39,6 @@ from agentlane.harness.shims import PreparedTurn, Shim
 from agentlane.models import (
     Config,
     MessageDict,
-    ModelBehaviorError,
     RateLimiter,
     Tool,
     Tools,
@@ -466,7 +465,7 @@ async def test_handoff_routes_controls_or_rejects_pending_steering(
                     sequence_number=1,
                 )
             )
-            with pytest.raises(ModelBehaviorError, match="steering"):
+            with pytest.raises(AgentRunError, match="steering"):
                 await stream.result()
 
             assert receipt is not None and str(receipt.status) == "unknown"
@@ -899,7 +898,7 @@ async def test_interrupted_run_joins_tools_before_shim_cleanup(cancel: bool) -> 
         else:
             connection.events.put_nowait(RuntimeError("connection lost"))
 
-        with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+        with pytest.raises(AgentRunError):
             await stream.result()
 
     assert stopped.is_set() and cleanup == ["end"]
@@ -1022,7 +1021,7 @@ async def test_automatic_successor_keeps_handler_and_checks_permissions(
 
         # Keep the original handler only while the new turn still permits its tool.
         if exclude:
-            with pytest.raises(ModelBehaviorError, match="permitted local handler"):
+            with pytest.raises(AgentRunError, match="permitted local handler"):
                 await stream.result()
 
             assert executions == []

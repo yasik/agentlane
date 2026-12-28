@@ -11,7 +11,7 @@ import pytest
 from mcp import types
 from mcp.server import Server, ServerRequestContext
 
-from agentlane.harness import AgentDescriptor, RunResult
+from agentlane.harness import AgentDescriptor, AgentRunError, RunResult
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.mcp import (
     MCPServer,
@@ -54,15 +54,11 @@ async def _run(
             await stream.result()
 
 
-async def _assert_cancelled(run: asyncio.Task[RunResult], mode: _RunMode) -> None:
+async def _assert_cancelled(run: asyncio.Task[RunResult]) -> None:
     _, pending = await asyncio.wait((run,), timeout=1)
     assert not pending, "Run cancellation did not complete."
-    if mode == "run":
-        with pytest.raises(RuntimeError, match="delivery status `canceled`"):
-            await run
-    else:
-        with pytest.raises(asyncio.CancelledError):
-            await run
+    with pytest.raises(AgentRunError, match="canceled"):
+        await run
 
 
 async def _finish_run(run: asyncio.Task[RunResult]) -> None:
@@ -145,7 +141,7 @@ async def test_public_run_cancellation_stops_http_catalog_before_next_model_call
             expected_calls = 0 if stage == "startup" else 1
             assert len(model.calls) == expected_calls
             token.cancel()
-            await _assert_cancelled(run, mode)
+            await _assert_cancelled(run)
             assert not release.is_set()
             assert len(model.calls) == expected_calls
             await _assert_connection_tasks_closed()
@@ -187,7 +183,7 @@ async def test_public_run_cancellation_during_stdio_handshake_reaps_process(
             while not pid_file.exists():
                 await asyncio.sleep(0.01)
         token.cancel()
-        await _assert_cancelled(run, mode)
+        await _assert_cancelled(run)
         assert not model.calls
         await _assert_connection_tasks_closed()
         with pytest.raises(ProcessLookupError):

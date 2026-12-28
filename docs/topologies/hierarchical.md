@@ -246,8 +246,10 @@ A topology does not retry model calls. The OpenAI and LiteLLM clients retry fail
 requests, and `max_retries` in their `Config` sets the total number of attempts. A
 WebSocket connection or your own `Model` must handle its own errors.
 
-If the coordinator fails, `run` raises a `RuntimeError`, and the roles stop. To keep the
-partial work of an agent, implement the `on_agent_error` hook. In a hook,
+If the coordinator fails, `run` raises an `AgentRunError`, and the roles stop. The error
+keeps the conversation of the coordinator. To continue it, call `run` with
+`error.state`; see [Failed runs](../harness/default-agents.md#failed-runs). To keep the
+partial work of a role, implement the `on_agent_error` hook. In a hook,
 `task.task_id.type.value` is the name of the agent.
 
 For long conversations, put a
@@ -302,8 +304,8 @@ Each agent saves its conversation after each completed task. Keep the database o
 channel server together with the stores. For a different storage, such as a database,
 implement a [`StateStore`](../harness/default-agents.md#persistent-state-path).
 
-After a timeout, an error, or a crash, the roles keep their completed tasks. The
-coordinator does not keep its interrupted task, so give that task to `run` again.
+After a timeout or a crash, the roles keep their completed tasks. The coordinator does
+not keep its interrupted task, so give that task to `run` again.
 
 A saved conversation includes the instructions of the agent. If you change the
 roles, the channels, or the instructions, use new stores.

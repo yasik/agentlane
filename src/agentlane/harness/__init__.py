@@ -2,7 +2,7 @@
 
 from ._agent import Agent
 from ._constants import DEFAULT_AGENT_TOOL_NAME
-from ._errors import MaxTurnsExceededError, ModelCallLimitError
+from ._errors import AgentRunError, MaxTurnsExceededError, ModelCallLimitError
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -72,6 +72,7 @@ __all__ = [
     "DEFAULT_AGENT_TOOL_NAME",
     "Agent",
     "AgentDescriptor",
+    "AgentRunError",
     "AgentSnapshot",
     "DefaultAgentTool",
     "DefaultHandoff",

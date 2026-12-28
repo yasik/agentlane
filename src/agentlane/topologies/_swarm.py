@@ -383,7 +383,7 @@ def _peer_result(
 ) -> PeerResult:
     """Describe one ended peer; `settled` means that it ended by itself."""
 
-    # The run exception keeps only text, so prefer the original error. An error
+    # The run exception wraps the original error, so prefer that one. An error
     # of a peer that the swarm stopped is only the result of that stop.
     error: BaseException | None = None
     if settled and not run.cancelled() and run.exception() is not None:

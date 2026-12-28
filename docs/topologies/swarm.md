@@ -407,10 +407,11 @@ async def run_peer(
 ```
 
 A peer from `create_peer` has no limit by default. Pass a `ModelCallLimit`, or
-put a timeout around `agent.run`. If the peer fails or reaches the limit,
-`agent.run` raises a `RuntimeError` and returns no partial work. To learn whether
-the limit stopped the peer, read `ModelCallLimit.exceeded`. To keep the partial
-work, implement the `on_agent_error` hook.
+[limit the time of the run](../harness/default-agents.md#limit-the-time-of-a-run). If
+the peer fails or reaches a limit, `agent.run` raises an `AgentRunError`, which keeps
+the conversation of the peer. To continue the peer after a temporary error, see
+[Failed runs](../harness/default-agents.md#failed-runs). To learn whether the call limit
+stopped the peer, read `ModelCallLimit.exceeded`.
 
 ## Protect the channel server
 

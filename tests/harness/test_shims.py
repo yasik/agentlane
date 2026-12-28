@@ -450,10 +450,7 @@ def test_default_agent_failed_shim_work_does_not_commit_state() -> None:
             await agent.run("fail")
         except RuntimeError as exc:
             with_raised = True
-            assert str(exc) == (
-                "DefaultAgent run failed with delivery status "
-                "`handler_error`: shim failure"
-            )
+            assert str(exc) == "DefaultAgent run failed: shim failure"
 
         assert with_raised
         assert agent.run_state is None

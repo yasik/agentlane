@@ -6,6 +6,7 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     AgentSnapshot,
     JsonFileStateStore,
     Runner,
@@ -438,7 +439,7 @@ def test_default_agent_state_path_save_failure_keeps_previous_baseline(
 
         monkeypatch.setattr(JsonFileStateStore, "save", fail_save)
 
-        with pytest.raises(OSError, match="simulated save failure"):
+        with pytest.raises(AgentRunError, match="simulated save failure"):
             await agent.run("second question")
 
         assert agent.run_state == baseline
@@ -479,7 +480,7 @@ def test_default_agent_state_path_rejects_stale_process_state(
         )
         await first.run("first continuation")
 
-        with pytest.raises(ValueError, match=r"expected 1, found 2"):
+        with pytest.raises(AgentRunError, match=r"expected 1, found 2"):
             await stale.run("stale continuation")
 
         assert stale.run_state is not None

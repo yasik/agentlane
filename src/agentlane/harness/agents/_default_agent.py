@@ -6,7 +6,8 @@ branch execution on top of the runtime-facing harness ``Agent``.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
@@ -23,11 +24,19 @@ from agentlane.runtime import (
 
 from .._agent import Agent as RuntimeAgent
 from .._cancellation import cancel_task_callback
+from .._errors import AgentRunError
 from .._events import RunEventStream
 from .._hooks import RunnerHooks
 from .._json_file_state_store import JsonFileStateStore
-from .._lifecycle import AgentDescriptor
-from .._run import RunInput, RunResult, RunState, copy_run_state, durable_run_state
+from .._lifecycle import AgentDescriptor, next_run_state
+from .._run import (
+    RunFailure,
+    RunInput,
+    RunResult,
+    RunState,
+    copy_run_state,
+    durable_run_state,
+)
 from .._runner import Runner
 from .._snapshot import AgentSnapshot
 from .._state_store import StateStore
@@ -290,6 +299,10 @@ class DefaultAgent(AgentBase):
 
         Returns:
             RunResult: Final result from the low-level harness run.
+
+        Raises:
+            AgentRunError: If the run fails, if `cancellation_token` cancels it, or
+                if the agent cannot save the conversation.
         """
         async with self._run_lock:
             effective_runner = self._resolved_runner()
@@ -339,6 +352,9 @@ class DefaultAgent(AgentBase):
 
         Returns:
             RunResult: Final result for the forked branch run.
+
+        Raises:
+            AgentRunError: If the run fails or `cancellation_token` cancels it.
         """
         async with self._run_lock:
             # Wait for any active primary run to commit its latest baseline,
@@ -471,6 +487,26 @@ class DefaultAgent(AgentBase):
             recipient=agent_id,
             cancellation_token=cancellation_token,
         )
+
+        # The outcome has only the text of an error. The agent has the error itself.
+        if outcome.status != DeliveryStatus.DELIVERED:
+            failure = runtime_agent.run_failure
+            if failure is None:
+                # The runtime did not start the run, or it did not return the result.
+                state = runtime_agent.run_state
+                if state is None or (
+                    initial_state is not None
+                    and state.revision == initial_state.revision
+                ):
+                    state = next_run_state(
+                        initial_state,
+                        input,
+                        initial_instructions=self._descriptor.instructions,
+                    )
+                failure = RunFailure(error=_delivery_error(outcome), state=state)
+
+            raise _agent_run_error(failure) from failure.error
+
         result = _require_run_result(outcome)
         if result.run_state is not None:
             return result
@@ -597,22 +633,24 @@ class DefaultAgent(AgentBase):
             run_state=initial_state,
             hooks=self._hooks,
         )
-        low_level_stream = await runtime_agent.enqueue_input_stream(
-            input,
-            cancellation_token=cancellation_token,
-        )
+        with _raise_agent_run_error(runtime_agent):
+            low_level_stream = await runtime_agent.enqueue_input_stream(
+                input,
+                cancellation_token=cancellation_token,
+            )
 
         # Forward controls and closure to the active runtime stream.
         stream.bind_steering(low_level_stream.steer)
         stream.add_cleanup(close_stream_callback(low_level_stream))
 
-        try:
-            async for event in low_level_stream:
-                stream.emit(event)
+        with _raise_agent_run_error(low_level_stream):
+            try:
+                async for event in low_level_stream:
+                    stream.emit(event)
 
-            result = await low_level_stream.result()
-        finally:
-            await low_level_stream.aclose()
+                result = await low_level_stream.result()
+            finally:
+                await low_level_stream.aclose()
 
         # Keep a handoff's final state; otherwise use the local runtime state.
         if result.run_state is not None:
@@ -632,17 +670,25 @@ class DefaultAgent(AgentBase):
             self._run_state = committed_state
             return
 
-        snapshot = AgentSnapshot.capture(
-            agent_id=self._agent_id,
-            run_state=committed_state,
-        )
         expected_revision = (
             self._run_state.revision if self._run_state is not None else None
         )
-        self._state_store.save(
-            snapshot,
-            expected_revision=expected_revision,
-        )
+        try:
+            snapshot = AgentSnapshot.capture(
+                agent_id=self._agent_id,
+                run_state=committed_state,
+            )
+            self._state_store.save(
+                snapshot,
+                expected_revision=expected_revision,
+            )
+        except Exception as exc:
+            # The run is complete, so the caller must not lose its conversation.
+            raise AgentRunError(
+                f"DefaultAgent could not save the conversation: {exc}",
+                state=committed_state,
+            ) from exc
+
         self._run_state = committed_state
 
     def _prepare_primary_run(
@@ -682,23 +728,25 @@ class DefaultAgent(AgentBase):
             run_state=initial_state,
             hooks=self._hooks,
         )
-        low_level_stream = await runtime_agent.enqueue_input_events(
-            input,
-            approval_events=approval_events,
-            cancellation_token=cancellation_token,
-        )
+        with _raise_agent_run_error(runtime_agent):
+            low_level_stream = await runtime_agent.enqueue_input_events(
+                input,
+                approval_events=approval_events,
+                cancellation_token=cancellation_token,
+            )
 
         # Forward controls and closure to the active runtime stream.
         stream.bind_steering(low_level_stream.steer)
         stream.add_cleanup(close_stream_callback(low_level_stream))
 
-        try:
-            async for event in low_level_stream:
-                stream.emit(event)
+        with _raise_agent_run_error(low_level_stream):
+            try:
+                async for event in low_level_stream:
+                    stream.emit(event)
 
-            result = await low_level_stream.result()
-        finally:
-            await low_level_stream.aclose()
+                result = await low_level_stream.result()
+            finally:
+                await low_level_stream.aclose()
 
         # Keep a handoff's final state; otherwise use the local runtime state.
         if result.run_state is not None:
@@ -766,18 +814,43 @@ def _fork_agent_id(agent_id: AgentId) -> AgentId:
     )
 
 
-def _require_run_result(outcome: DeliveryOutcome) -> RunResult:
-    """Return the delivered run result or raise a useful runtime error."""
-    if outcome.status != DeliveryStatus.DELIVERED:
-        if outcome.error is None:
-            detail = "missing runtime error details"
-        else:
-            detail = outcome.error.message
-        raise RuntimeError(
-            "DefaultAgent run failed with delivery status "
-            f"`{outcome.status.value}`: {detail}"
-        )
+def _delivery_error(outcome: DeliveryOutcome) -> BaseException:
+    """Return the error of an input that did not reach the agent."""
+    if outcome.status == DeliveryStatus.CANCELED:
+        return asyncio.CancelledError()
 
+    return RuntimeError(
+        outcome.error.message if outcome.error else outcome.status.value
+    )
+
+
+def _agent_run_error(failure: RunFailure) -> AgentRunError:
+    """Describe the failure of one run."""
+    detail = str(failure.error) or type(failure.error).__name__
+    if isinstance(failure.error, asyncio.CancelledError):
+        detail = "the run was canceled"
+
+    return AgentRunError(f"DefaultAgent run failed: {detail}", state=failure.state)
+
+
+@contextmanager
+def _raise_agent_run_error(
+    source: RuntimeAgent | RunStream | RunEventStream,
+) -> Generator[None]:
+    """Raise the failure of one streamed run as an `AgentRunError`."""
+    try:
+        yield
+    except (Exception, asyncio.CancelledError):
+        # Without a failure of the run, the caller closed the stream.
+        failure = source.run_failure
+        if failure is None:
+            raise
+
+        raise _agent_run_error(failure) from failure.error
+
+
+def _require_run_result(outcome: DeliveryOutcome) -> RunResult:
+    """Return the run result of a delivered input."""
     if not isinstance(outcome.response_payload, RunResult):
         raise TypeError(
             "Expected the harness runtime delivery to return a `RunResult` "

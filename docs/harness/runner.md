@@ -299,11 +299,12 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 
 ## Stream Cancellation And Closure
 
-For `DefaultAgent`, a cancelled `run(...)` reports a `RuntimeError` with
-delivery status `canceled`. The `run_stream(...)` and `run_events(...)`
-interfaces report cancellation with `asyncio.CancelledError`. Cancelled runs
-do not commit partial `RunState`. The `on_agent_error` hook receives the
-working state instead; see [Hooks And Retries](#hooks-and-retries). Token
+When a token cancels a `DefaultAgent` run, `run(...)` and both streams raise an
+`AgentRunError` with `asyncio.CancelledError` as its `__cause__`. When you close a
+stream or cancel the task that waits for `run(...)`, you get
+`asyncio.CancelledError` itself. Cancelled runs do not commit partial `RunState`.
+The `AgentRunError` and the `on_agent_error` hook have the working state instead;
+see [Failed runs](./default-agents.md#failed-runs). Token
 cancellation stops an awaited model call in streamed and terminal runs, also
 when the `Model` client does not read its token. A blocking call in a worker
 thread is the exception; see
@@ -568,7 +569,8 @@ When a run raises, including a cancelled run, the harness calls
 `state` is the run's working state at the failure: the messages and responses
 that the run produced before the error. Each tool call that did not finish has an
 error as its result, so a later run can continue the state. The harness discards the
-state after the hooks return, so copy what you keep. A failed delegated run
+state after the hooks return, so copy what you keep. To continue a failed `DefaultAgent` run, you do not need a
+hook; see [Failed runs](./default-agents.md#failed-runs). A failed delegated run
 reaches this hook with the child task, so you can keep a failed helper's
 history. An error that the hook raises does not replace the run error.
 
@@ -614,9 +616,7 @@ With `Tools(tool_choice="required")`, the model must call a tool in each turn, s
 it cannot give a final answer. Set `max_tool_round_trips` too. At that limit, the
 model gets no more tools and answers.
 
-`DefaultAgent.run(...)` raises a `RuntimeError` that keeps only the message of
-these errors. To get the error type, use the `on_agent_error` hook or a streamed
-run.
+A `DefaultAgent` raises an `AgentRunError`, and its `__cause__` is one of these errors.
 
 ### Model-call limit
 
@@ -634,14 +634,14 @@ fails, and `on_agent_error` receives the error. The default retry policy does
 not retry it. If you supply `is_retryable`, return `False` for this error.
 
 ```python
-from agentlane.harness import ModelCallLimit
+from agentlane.harness import AgentRunError, ModelCallLimit
 
 limit = ModelCallLimit(300)
 agent = DefaultAgent(..., hooks=[limit, tracing_hooks])
 
 try:
     result = await agent.run(task)
-except RuntimeError:
+except AgentRunError:
     if not limit.exceeded:
         raise
     ...  # The run used its model-call budget.
@@ -649,8 +649,7 @@ except RuntimeError:
 print(limit.calls)  # Calls that started; never more than max_calls.
 ```
 
-`DefaultAgent.run` raises a `RuntimeError` that keeps only the error message,
-so use `limit.exceeded` to learn whether the limit stopped the run. Put the
+Use `limit.exceeded` to learn whether the limit stopped the run. Put the
 limit before other hooks, so that they do not see the rejected call. The count
 lives in one process: with a distributed runtime, each worker has its own
 count.

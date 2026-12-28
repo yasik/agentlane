@@ -466,6 +466,77 @@ input, the run returns that answer and does not call the model.
 the provided state and still does not write the branch result back into the
 agent's stored primary state.
 
+## Failed Runs
+
+When a run fails, `run(...)`, `fork(...)`, and the streams of `run_stream(...)` and
+`run_events(...)` raise `AgentRunError`, a `RuntimeError` subclass. The agent does not
+save the conversation of the failed run, so its `run_state` and its stored file do not
+change. The error keeps both parts of the failure:
+
+- **`__cause__`**: the original error, for example `MaxTurnsExceededError`.
+- **`state`**: the `RunState` at the failure, with the input and all finished work.
+
+Pass the state to `run(...)` to continue the work from the failure:
+
+```python
+from agentlane.harness import AgentRunError
+
+try:
+    result = await agent.run("Review semiconductor exposure.")
+except AgentRunError as error:
+    if not is_temporary(error):
+        raise
+
+    result = await agent.run(error.state)
+```
+
+`is_temporary` is your own function. Use it to look at the original error, because a
+permanent error, such as a conversation that is too long, fails again.
+
+The state depends on where the run failed:
+
+- **While the harness prepared a model request:** the state does not have the changes of
+  that turn. The next run prepares the turn again.
+- **During tool calls:** the state has the results of the calls that finished. Each other
+  call has a note as its result, which tells the model that the tool may have run. The
+  model decides if it calls the tool again. If a second call can cause damage, for example
+  a second payment, the tool itself must prevent it.
+- **After a handoff:** the state has the work of the agent that got control. The next run
+  continues with the instructions of that agent, as after a successful handoff.
+- **After the final answer:** the state has the answer. This occurs when the cleanup of
+  the run fails, when the runtime cannot return the result, or when the agent cannot save
+  the conversation in its state store. `run(error.state)` returns the same answer and
+  does not call the model.
+
+`run(error.state)` replaces the conversation that the agent saved after the failure. If a
+`fork(...)` failed, continue it with `fork(error.state)`.
+
+### Limit the time of a run
+
+To keep the conversation when a run takes too long, cancel the run with a
+`CancellationToken`. The run then raises an `AgentRunError`:
+
+```python
+import asyncio
+
+from agentlane.runtime import CancellationToken
+
+token = CancellationToken()
+timer = asyncio.get_running_loop().call_later(600, token.cancel)
+try:
+    result = await agent.run(task, cancellation_token=token)
+finally:
+    timer.cancel()
+```
+
+The token stops model calls immediately. A tool gets the token and must stop its own work,
+so the run waits for a tool that ignores it. See
+[Cooperative cancellation](./runner.md#cooperative-cancellation-for-blocking-io).
+
+`asyncio.timeout` cancels the task around `run(...)` instead. It raises a `TimeoutError`
+without the conversation. It is the correct choice when you do not continue the run. The
+run ends its tools and helpers before you get the `TimeoutError`.
+
 ## Reset
 
 `DefaultAgent.reset()` clears the agent's saved `RunState`.

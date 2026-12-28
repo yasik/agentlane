@@ -4,6 +4,7 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     MaxTurnsExceededError,
     Runner,
     RunnerHooks,
@@ -23,7 +24,7 @@ from .tools_test_utils import (
 
 
 class _Errors(RunnerHooks):
-    """Keep the original errors, because `DefaultAgent.run` raises only text."""
+    """Keep the original error of each failed run."""
 
     def __init__(self) -> None:
         self.errors: list[BaseException] = []
@@ -160,11 +161,11 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
     # An earlier run must not reduce the limit of the next one.
     if streaming:
         await (await agent.run_stream("hello")).result()
-        with pytest.raises(MaxTurnsExceededError):
+        with pytest.raises(AgentRunError, match="turn limit of 3"):
             await (await agent.run_stream("work")).result()
     else:
         await agent.run("hello")
-        with pytest.raises(RuntimeError, match="turn limit of 3"):
+        with pytest.raises(AgentRunError, match="turn limit of 3"):
             await agent.run("work")
 
     assert len(model.calls) == 1 + 3

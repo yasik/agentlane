@@ -12,6 +12,7 @@ from anyio.abc import TaskGroup
 from agentlane.harness import (
     Agent,
     AgentDescriptor,
+    AgentRunError,
     RunInput,
     Runner,
     RunnerHooks,
@@ -235,13 +236,11 @@ async def _run(
             await stream.result()
 
 
-async def _assert_cancelled(task: asyncio.Task[RunResult], mode: _RunMode) -> None:
-    if mode == "run":
-        with pytest.raises(RuntimeError, match="delivery status `canceled`"):
-            await asyncio.wait_for(task, 1)
-    else:
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 1)
+async def _assert_cancelled(task: asyncio.Task[RunResult]) -> None:
+    with pytest.raises(AgentRunError, match="canceled") as caught:
+        await asyncio.wait_for(task, 1)
+
+    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
 
 
 async def _assert_no_task_leaks(before: set[asyncio.Task[Any]]) -> None:
@@ -282,7 +281,7 @@ async def test_shared_runtime_reuses_worker_after_shim_token_cancellation(
             try:
                 await asyncio.wait_for(shim.entered.wait(), 1)
                 token.cancel()
-                await _assert_cancelled(task, "run")
+                await _assert_cancelled(task)
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -322,7 +321,7 @@ async def test_runtime_stop_during_shim_cleanup_resolves_cancelled_delivery() ->
     try:
         await asyncio.wait_for(slow.entered.wait(), 1)
         await asyncio.wait_for(runtime.stop(), 1)
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -362,7 +361,7 @@ async def test_cleanup_cancellation_survives_other_failures_and_runs_later_clean
         ),
         hooks=_EndHooks(calls, error=cancellation if origin == "hook" else None),
     )
-    await _assert_cancelled(asyncio.create_task(_run(agent, mode)), mode)
+    await _assert_cancelled(asyncio.create_task(_run(agent, mode)))
 
     assert calls[-4:] == ["first:end", "second:end", "last:end", "hook:end"]
     assert agent.run_state is None
@@ -434,7 +433,7 @@ async def test_token_cancellation_interrupts_shim_work_and_waits_for_cleanup(
     try:
         await asyncio.wait_for(blocked.entered.wait(), 1)
         token.cancel()
-        await _assert_cancelled(task, mode)
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -464,7 +463,7 @@ async def test_precancelled_token_skips_shim_startup(mode: _RunMode) -> None:
             name="fixture", model=model, shims=(_LifecycleShim("first", calls),)
         )
     )
-    await _assert_cancelled(asyncio.create_task(_run(agent, mode, token)), mode)
+    await _assert_cancelled(asyncio.create_task(_run(agent, mode, token)))
 
     assert not calls
     assert not model.calls
@@ -497,7 +496,7 @@ async def test_terminal_run_input_shapes_forward_cancellation(input_kind: str) -
     try:
         await asyncio.wait_for(blocked.entered.wait(), 1)
         token.cancel()
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -609,7 +608,7 @@ async def test_shim_lifecycle_keeps_task_and_context(
         if cancel:
             await asyncio.wait_for(shim.entered.wait(), 1)
             token.cancel()
-            await _assert_cancelled(task, mode)
+            await _assert_cancelled(task)
         else:
             result = await asyncio.wait_for(task, 1)
             assert result.final_output == "done"
@@ -685,7 +684,7 @@ async def test_owner_cancellation_during_observer_join_is_not_suppressed() -> No
         owner = shim.tasks[0]
         assert owner is not None
         owner.cancel()
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
