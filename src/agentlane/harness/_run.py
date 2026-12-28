@@ -4,7 +4,7 @@ This module defines the canonical data shapes that flow between the agent
 lifecycle and the runner.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, TypedDict, cast, overload
@@ -177,6 +177,14 @@ class RunResult:
         rendering errors propagate unchanged, even in fields a host does not show.
         """
         return cast(RunResultRecord, serialize_value(self))
+
+
+type NextInput = Callable[[RunResult], Awaitable[RunInput | None]]
+"""Wait for the next input of an idle agent. Return `None` to stop the agent.
+
+The function gets the result of the run that ended. It must return only when it has
+input, because each input starts a run.
+"""
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,13 +12,18 @@ the same core execution paths:
 Stateful agents also need one shared lifecycle control:
 
 4. clear the persisted primary conversation line with ``reset()``.
+
+An agent can also stay alive between runs with ``run_until_stopped(...)``, which
+uses only ``run(...)``.
 """
 
 import abc
+import asyncio
+from collections.abc import Awaitable
 
 from agentlane.runtime import CancellationToken
 
-from .._run import RunInput, RunResult
+from .._run import NextInput, RunInput, RunResult
 from .._stream import RunStream
 
 
@@ -57,6 +62,61 @@ class AgentBase(abc.ABC):
             RunResult: The final result for the primary conversation line.
         """
         raise NotImplementedError
+
+    async def run_until_stopped(
+        self,
+        input: RunInput,
+        *,
+        next_input: NextInput,
+        cancellation_token: CancellationToken | None = None,
+    ) -> RunResult:
+        """Run the agent, and then run it again for each input that arrives.
+
+        After each run the agent is idle: it waits in `next_input` and makes no
+        model call. The conversation of the run is already saved, so `fork` works
+        during the wait.
+
+        ```python
+        inbox: asyncio.Queue[str | None] = asyncio.Queue()
+
+
+        async def next_input(result: RunResult) -> str | None:
+            print(result.final_output)
+            return await inbox.get()
+
+
+        result = await agent.run_until_stopped(task, next_input=next_input)
+        ```
+
+        To stop the agent from outside, cancel `cancellation_token`. A run that is
+        open fails as in `run`, and its error keeps the conversation. An idle agent
+        has no open run, so this call returns the result of the last run.
+
+        Args:
+            input: Input of the first run, as for `run`.
+            next_input: Function that waits for the input of the next run. It gets
+                the result of the run that ended. It returns `None` to stop the
+                agent. It must not block the event loop during its wait.
+            cancellation_token: Optional token that stops the agent. It cancels
+                an open run, and it ends the wait of an idle agent.
+
+        Returns:
+            RunResult: Result of the last run.
+
+        Raises:
+            Exception: If a run fails or `next_input` raises. The error is not
+                changed, and the agent keeps the conversation of its last
+                completed run.
+        """
+        result = await self.run(input, cancellation_token=cancellation_token)
+
+        # The agent is idle during each wait, because no run is open.
+        while True:
+            new_input = await _input_or_stop(next_input(result), cancellation_token)
+            if new_input is None:
+                return result
+
+            result = await self.run(new_input, cancellation_token=cancellation_token)
 
     @abc.abstractmethod
     async def fork(
@@ -98,3 +158,29 @@ class AgentBase(abc.ABC):
             RunStream: Live model event stream plus final ``RunResult`` handle.
         """
         raise NotImplementedError
+
+
+async def _input_or_stop(
+    next_input: Awaitable[RunInput | None],
+    cancellation_token: CancellationToken | None,
+) -> RunInput | None:
+    """Wait for the next input. Return `None` if the token ends the wait."""
+    if cancellation_token is None:
+        return await next_input
+
+    # A cancellation of the caller also cancels the wait, but it is not a stop. The
+    # caller can have older cancellation requests, so count only the new ones.
+    caller = asyncio.current_task()
+    older_requests = caller.cancelling() if caller else 0
+
+    # The token must cancel only the wait, so the wait gets its own task.
+    wait = asyncio.ensure_future(next_input)
+    cancellation_token.link_future(wait)
+    try:
+        return await wait
+    except asyncio.CancelledError:
+        is_caller_cancelled = caller and caller.cancelling() > older_requests
+        if is_caller_cancelled or not cancellation_token.is_cancelled:
+            raise
+
+        return None

@@ -32,6 +32,7 @@ from ._model_call_limit import ModelCallLimit
 from ._run import (
     ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX,
     LiveRunStateView,
+    NextInput,
     RunFailure,
     RunHistoryItem,
     RunInput,
@@ -84,6 +85,7 @@ __all__ = [
     "MaxTurnsExceededError",
     "ModelCallLimit",
     "ModelCallLimitError",
+    "NextInput",
     "OVERRIDE_TOOLS",
     "OverrideTools",
     "PlanUpdateResult",

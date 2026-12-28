@@ -53,6 +53,9 @@ types. It defines four shared execution controls:
 3. `fork(...)`
 4. `reset()`
 
+`AgentBase` also has `run_until_stopped(...)`, which uses only `run(...)`. See
+[Wait for the next input](#wait-for-the-next-input).
+
 `DefaultAgent` also exposes `run_events(...)` for high-level lifecycle
 streaming without requiring every future `AgentBase` implementation to support
 that broader event surface immediately.
@@ -536,6 +539,69 @@ so the run waits for a tool that ignores it. See
 `asyncio.timeout` cancels the task around `run(...)` instead. It raises a `TimeoutError`
 without the conversation. It is the correct choice when you do not continue the run. The
 run ends its tools and helpers before you get the `TimeoutError`.
+
+## Wait For The Next Input
+
+`run(...)` ends with the answer of the agent. To keep the agent alive after its answer,
+use `run_until_stopped(...)`. It runs the agent, waits for the next input, and runs the
+agent again:
+
+```python
+import asyncio
+
+from agentlane.harness import RunResult
+
+inbox: asyncio.Queue[str | None] = asyncio.Queue()
+
+
+async def next_input(result: RunResult) -> str | None:
+    print(result.final_output)
+    return await inbox.get()
+
+
+result = await agent.run_until_stopped(
+    "Review semiconductor exposure.",
+    next_input=next_input,
+)
+```
+
+`next_input` is your own function. It gets the result of the run that ended, and it
+returns the input of the next run. The input can come from a queue, a user, or a
+schedule. The agent does not know its source.
+
+While the agent waits in `next_input`, it is idle:
+
+- **No model calls:** only a run calls the model, and no run is open during the wait.
+- **A saved conversation:** the agent saves the conversation before each wait. Its
+  `run_state`, its state store, and `fork(...)` work as they do after `run(...)`.
+- **No time limit:** the wait ends when `next_input` returns. You own the time limit.
+- **No lock:** other code can use the agent during the wait. A `run(...)` or `reset()` from
+  other code changes the conversation that the next run continues.
+
+Obey these rules in `next_input`:
+
+- Return `None` to stop the agent. `run_until_stopped(...)` then returns the result of
+  the last run.
+- Return only when you have input, because each input starts a run.
+- Do not block the event loop. Await the source, and put a blocking call in
+  `asyncio.to_thread`. A stop ends the wait, but it cannot end a call in a thread. Give
+  that call a time limit, or close its source when the agent stops.
+
+To stop the agent from outside, pass a `CancellationToken` as `cancellation_token` and
+cancel it:
+
+- **During a run:** the run fails as in `run(...)`, and the `AgentRunError` keeps the
+  conversation with the work of that run.
+- **While the agent is idle:** no run is open, so `run_until_stopped(...)` returns the
+  result of the last run, as it does after `None`.
+
+If you cancel the task that awaits `run_until_stopped(...)`, you get
+`asyncio.CancelledError`. An idle agent loses no work, because its conversation is
+already saved. An open run loses its work, as a cancelled `run(...)` does.
+
+If a run fails, `run_until_stopped(...)` raises the `AgentRunError` of that run and does
+not wait again. To continue, call `run_until_stopped(error.state, next_input=next_input)`.
+An error that `next_input` raises reaches you unchanged.
 
 ## Reset
 

@@ -1,0 +1,245 @@
+"""An agent stays alive between its runs and waits for its next input."""
+
+import asyncio
+from contextlib import suppress
+from typing import Any
+
+import pytest
+
+from agentlane.harness import AgentDescriptor, AgentRunError, RunResult
+from agentlane.harness.agents import DefaultAgent
+from agentlane.models import MessageDict, ModelResponse
+from agentlane.runtime import CancellationToken
+
+from .tools_test_utils import SequenceModel, make_assistant_response
+
+
+def _model(*responses: str | BaseException) -> SequenceModel:
+    return SequenceModel([_response(response) for response in responses])
+
+
+def _response(response: str | BaseException) -> ModelResponse | BaseException:
+    return make_assistant_response(response) if isinstance(response, str) else response
+
+
+def _agent(model: SequenceModel) -> DefaultAgent:
+    return DefaultAgent(
+        descriptor=AgentDescriptor(name="worker", model=model, instructions="Work.")
+    )
+
+
+def _calls(model: SequenceModel) -> list[list[object]]:
+    """Return the message contents of each model call, without the instructions."""
+    return [[message["content"] for message in call[1:]] for call in model.calls]
+
+
+class _Inbox:
+    """Give queued inputs to an idle agent, and show when the agent waits."""
+
+    def __init__(self, *inputs: str | None) -> None:
+        self.inputs: asyncio.Queue[str | None] = asyncio.Queue()
+        for item in inputs:
+            self.inputs.put_nowait(item)
+
+        self.is_idle = asyncio.Event()
+        self.results: list[object] = []
+
+    async def next_input(self, result: RunResult) -> str | None:
+        self.results.append(result.final_output)
+        self.is_idle.set()
+
+        return await self.inputs.get()
+
+
+@pytest.mark.asyncio
+async def test_agent_runs_again_for_each_input_until_it_gets_none() -> None:
+    model = _model("one", "two", "three")
+    inbox = _Inbox("second", "third", None)
+
+    result = await _agent(model).run_until_stopped("first", next_input=inbox.next_input)
+
+    assert result.final_output == "three"
+    assert inbox.results == ["one", "two", "three"]
+
+    # Each run continues the conversation of the run before it.
+    assert _calls(model) == [
+        ["first"],
+        ["first", "one", "second"],
+        ["first", "one", "second", "two", "third"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_idle_agent_calls_no_model_and_keeps_its_conversation() -> None:
+    model = _model("one", "branch", "two")
+    agent = _agent(model)
+    inbox = _Inbox()
+    running = asyncio.create_task(
+        agent.run_until_stopped("first", next_input=inbox.next_input)
+    )
+    await asyncio.wait_for(inbox.is_idle.wait(), 1)
+
+    # The wait is not a run, so the conversation is saved and other calls can use it.
+    assert len(model.calls) == 1
+    assert agent.run_state is not None
+    assert agent.run_state.turn_count == 1
+    assert (await agent.fork("side")).final_output == "branch"
+    assert not running.done()
+
+    for item in ("second", None):
+        inbox.inputs.put_nowait(item)
+    result = await asyncio.wait_for(running, 1)
+
+    assert result.final_output == "two"
+    assert _calls(model)[-1] == ["first", "one", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_older_cancellation", [False, True])
+async def test_token_stops_an_idle_agent_with_its_last_result(
+    has_older_cancellation: bool,
+) -> None:
+    model = _model("one")
+    token = CancellationToken()
+    inbox = _Inbox()
+
+    async def call() -> RunResult:
+        # A caller can catch a cancellation, as a console does for an interrupt.
+        if has_older_cancellation:
+            with suppress(asyncio.CancelledError):
+                await asyncio.sleep(10)
+
+        return await _agent(model).run_until_stopped(
+            "first", next_input=inbox.next_input, cancellation_token=token
+        )
+
+    running = asyncio.create_task(call())
+    if has_older_cancellation:
+        await asyncio.sleep(0)
+        running.cancel()
+    await asyncio.wait_for(inbox.is_idle.wait(), 1)
+
+    token.cancel()
+    result = await asyncio.wait_for(running, 1)
+
+    assert result.final_output == "one"
+    assert len(model.calls) == 1
+
+
+class _StopInCall(SequenceModel):
+    """Cancel the token during one model call, as a caller does while the agent works."""
+
+    def __init__(self, token: CancellationToken, stopped_call: int) -> None:
+        super().__init__([make_assistant_response("one")])
+        self._token = token
+        self._stopped_call = stopped_call
+
+    async def get_response(
+        self, messages: list[MessageDict], *args: Any, **kwargs: Any
+    ) -> ModelResponse:
+        if len(self.calls) + 1 == self._stopped_call:
+            self._token.cancel()
+            await asyncio.sleep(10)
+
+        return await super().get_response(messages, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped_run", [1, 2])
+async def test_token_stops_an_open_run_with_an_error_that_keeps_its_input(
+    stopped_run: int,
+) -> None:
+    token = CancellationToken()
+    agent = _agent(_StopInCall(token, stopped_run))
+
+    with pytest.raises(AgentRunError) as caught:
+        await asyncio.wait_for(
+            agent.run_until_stopped(
+                "first",
+                next_input=_Inbox("second").next_input,
+                cancellation_token=token,
+            ),
+            1,
+        )
+
+    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+
+    # The state has the input of the stopped run after all earlier work.
+    history = caught.value.state.history
+    assert len(history) == (1 if stopped_run == 1 else 3)
+    assert history[-1] == ("first" if stopped_run == 1 else "second")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("has_token", "is_also_stopped"), [(False, False), (True, False), (True, True)]
+)
+async def test_cancelled_idle_agent_keeps_its_conversation(
+    has_token: bool, is_also_stopped: bool
+) -> None:
+    model = _model("one", "two")
+    agent = _agent(model)
+    inbox = _Inbox()
+    token = CancellationToken() if has_token else None
+    running = asyncio.create_task(
+        agent.run_until_stopped(
+            "first", next_input=inbox.next_input, cancellation_token=token
+        )
+    )
+    await asyncio.wait_for(inbox.is_idle.wait(), 1)
+
+    # A cancellation of the caller is not a normal stop, also with a token.
+    if token is not None and is_also_stopped:
+        token.cancel()
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    result = await agent.run("second")
+    assert result.final_output == "two"
+    assert _calls(model)[-1] == ["first", "one", "second"]
+
+
+@pytest.mark.asyncio
+async def test_failed_run_ends_the_wait_and_its_state_continues() -> None:
+    failure = ValueError("offline")
+    model = _model("one", failure, "two")
+    agent = _agent(model)
+    inbox = _Inbox("second", None)
+
+    with pytest.raises(AgentRunError) as caught:
+        await agent.run_until_stopped("first", next_input=inbox.next_input)
+
+    # The agent does not wait again after a failure. It keeps its last completed run.
+    assert caught.value.__cause__ is failure
+    assert inbox.results == ["one"]
+    assert agent.run_state is not None
+    assert agent.run_state.turn_count == 1
+
+    result = await agent.run_until_stopped(
+        caught.value.state, next_input=inbox.next_input
+    )
+    assert result.final_output == "two"
+    assert _calls(model)[-1] == ["first", "one", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token", [None, CancellationToken()])
+async def test_error_of_next_input_reaches_the_caller_unchanged(
+    token: CancellationToken | None,
+) -> None:
+    agent = _agent(_model("one"))
+    failure = LookupError("no source")
+
+    async def next_input(result: RunResult) -> str | None:
+        del result
+        raise failure
+
+    with pytest.raises(LookupError) as caught:
+        await agent.run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        )
+
+    assert caught.value is failure
+    assert agent.run_state is not None
+    assert agent.run_state.turn_count == 1
