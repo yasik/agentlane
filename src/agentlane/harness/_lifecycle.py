@@ -587,7 +587,8 @@ class AgentLifecycle:
 
                 # Build working state (outside lock). Clear the last run first, so
                 # that a failure here cannot report its state.
-                self._run_failure = working_state = None
+                self._run_failure = None
+                working_state = None
                 working_state = self._next_state(active_input.run_input)
 
                 if (

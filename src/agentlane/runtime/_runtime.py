@@ -66,7 +66,8 @@ class RuntimeEngine(Engine, abc.ABC):
 
     The base class owns the public contract (`send_message`, `publish_message`,
     registration, subscriptions) and delegates execution details to subclasses via
-    runtime hooks (`_start_runtime`, `_submit`, `_stop_runtime`).
+    runtime hooks (`_start_runtime`, `_stop_runtime`, `_stop_when_idle_runtime`,
+    `_submit`, `_cancel_delivery`).
 
     Concrete runtimes differ in *where/how* tasks execute, while all share:
 

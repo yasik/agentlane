@@ -465,6 +465,12 @@ class RunLoop:
             return self._result(answer.content)
 
         while True:
+            # Only the stream's root loop emits state snapshots.
+            if self.run_events is not None:
+                self.run_events.state_snapshot(
+                    RunStateSnapshotBoundary.TURN_PREPARED, self.state
+                )
+
             # Time the model call and keep its span as the parent for later tools.
             model_span = generation_span(
                 parent=span, disabled=model.tracing.is_disabled()
@@ -535,12 +541,6 @@ class RunLoop:
             )
             for emitter in self.event_emitters:
                 emitter.register_delegation_tool_names(self.agent, delegation_names)
-
-        # Only the stream's root loop emits state snapshots.
-        if self.run_events is not None:
-            self.run_events.state_snapshot(
-                RunStateSnapshotBoundary.TURN_PREPARED, self.state
-            )
 
         return turn
 
@@ -652,6 +652,12 @@ class RunLoop:
             )
 
         message = response.choices[0].message
+        if message.role != MessageRole.ASSISTANT.value:
+            raise _model_behavior_error(
+                "Runner expected the first model choice to be an assistant message.",
+                raw_response=response,
+            )
+
         tool_calls: list[ToolCall] = []
         for call in message.tool_calls or []:
             if not isinstance(call, ToolCall):
@@ -756,13 +762,6 @@ class RunLoop:
                 self._save_tool_messages(messages)
 
             case _NextStep.FINISH, _:
-                # Only a final assistant message can become the run result.
-                if message.role != MessageRole.ASSISTANT.value:
-                    raise _model_behavior_error(
-                        "Runner expected the first model choice to be an assistant message.",
-                        raw_response=response,
-                    )
-
                 return self._result(message.content)
 
         return None
@@ -934,10 +933,15 @@ class RunLoop:
         call gets one. A later run can then continue the conversation.
         """
 
+        # Answer the calls of the saved responses first. A model also rejects a
+        # response that follows a call without a result.
+        history = self.state.history
+        history.extend(map(self._result_for, _unanswered_tool_calls(history)))
+
         # A stream can break after it started async tools and before its response.
         # Save their calls, so that the next run does not start the same work again.
         if self.unsaved_calls:
-            self.state.history.append(
+            history.append(
                 {
                     "role": MessageRole.ASSISTANT.value,
                     "tool_calls": [
@@ -946,20 +950,18 @@ class RunLoop:
                     ],
                 }
             )
-
-        calls = [*_unanswered_tool_calls(self.state.history), *self.unsaved_calls]
-        for call in calls:
-            self.state.history.append(
-                self.unsaved_results.get(call.id)
-                or _tool_result_message(
-                    tool_call=call,
-                    tool_name=call.function.name or "",
-                    content=MISSING_TOOL_CALL_RESULT,
-                )
-            )
+            history.extend(map(self._result_for, self.unsaved_calls))
 
         # The model got this steering input, so the next run must also have it.
-        self.state.history.extend(self.unsaved_input)
+        history.extend(self.unsaved_input)
+
+    def _result_for(self, call: ToolCall) -> MessageDict:
+        """Return the kept result of one call, or a note that it did not finish."""
+        return self.unsaved_results.get(call.id) or _tool_result_message(
+            tool_call=call,
+            tool_name=call.function.name or "",
+            content=MISSING_TOOL_CALL_RESULT,
+        )
 
     def _dispatch_async_call(
         self,
@@ -1748,8 +1750,8 @@ def _unanswered_tool_calls(history: Sequence[RunHistoryItem]) -> list[ToolCall]:
         if isinstance(item, ModelResponse) and item.choices:
             calls = cast(list[ToolCall], item.choices[0].message.tool_calls or [])
             unanswered.update((call.id, call) for call in calls)
-        elif isinstance(item, dict):
-            unanswered.pop(str(item.get("tool_call_id")), None)
+        elif isinstance(item, dict) and "tool_call_id" in item:
+            unanswered.pop(str(item["tool_call_id"]), None)
 
     return list(unanswered.values())
 
@@ -1761,7 +1763,7 @@ def _final_answer(state: RunState) -> Message | None:
         return None
 
     message = response.choices[0].message
-    if message.tool_calls:
+    if message.role != MessageRole.ASSISTANT.value or message.tool_calls:
         return None
 
     # A state from a store has the response as a plain message, so compare the content.

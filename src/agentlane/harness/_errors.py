@@ -32,8 +32,9 @@ class AgentRunError(RuntimeError):
         not finish has a note as its result."""
 
     def __reduce__(self) -> tuple[Any, ...]:
-        # Without this, an error cannot leave a worker process.
-        return partial(type(self), state=self.state), self.args
+        # Without this, an error cannot leave a worker process. The attributes keep
+        # what the constructor does not set, such as the notes.
+        return partial(type(self), state=self.state), self.args, self.__dict__
 
 
 class MaxTurnsExceededError(RuntimeError):

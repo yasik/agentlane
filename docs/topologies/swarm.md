@@ -220,7 +220,7 @@ completed. `SwarmResult.peers` contains one `PeerResult` for each peer name:
 - `error`: the error of this peer, or `None`. A peer that the swarm stopped has
   no error.
 - `state`: the conversation of the peer, which includes its partial work. The
-  value is `None` if the peer stopped before its run started.
+  value is `None` if the swarm stopped the peer before its run started.
 
 The swarm does not compare or combine the answers. If each answer is a short
 value, such as a number or a name, this function returns the most frequent one:

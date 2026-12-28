@@ -8,6 +8,7 @@ from strenum import LowercaseStrEnum
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     MaxTurnsExceededError,
     ModelCallLimitError,
     RunnerHooks,
@@ -57,7 +58,7 @@ class PeerResult:
     state: RunState | None
     """Conversation of the peer, or its partial work when it did not finish.
 
-    The value is `None` only when the peer ended before its run started.
+    The value is `None` only when the swarm stopped the peer before its run started.
     """
 
 
@@ -351,7 +352,6 @@ class _PeerCapture(RunnerHooks):
 
     def __init__(self) -> None:
         self.output: object | None = None
-        self.error: BaseException | None = None
         self.state: RunState | None = None
         self.limit_reached = False
 
@@ -366,7 +366,6 @@ class _PeerCapture(RunnerHooks):
         self.limit_reached = isinstance(
             error, (MaxTurnsExceededError, ModelCallLimitError)
         )
-        self.error = error
         self.state = copy_run_state(state)
 
     async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
@@ -383,10 +382,16 @@ def _peer_result(
 ) -> PeerResult:
     """Describe one ended peer; `settled` means that it ended by itself."""
 
-    # The run exception wraps the original error, so prefer that one. An error
-    # of a peer that the swarm stopped is only the result of that stop.
-    error: BaseException | None = None
-    if settled and not run.cancelled() and run.exception() is not None:
-        error = capture.error or run.exception()
+    # An error of a peer that the swarm stopped is only the result of that stop.
+    failure = run.exception() if settled and not run.cancelled() else None
 
-    return PeerResult(output=capture.output, error=error, state=capture.state)
+    # The run error has the original error and the conversation. No hook gets a
+    # failure before the run starts or after the answer.
+    if isinstance(failure, AgentRunError):
+        return PeerResult(
+            output=capture.output,
+            error=failure.__cause__ or failure,
+            state=failure.state,
+        )
+
+    return PeerResult(output=capture.output, error=failure, state=capture.state)

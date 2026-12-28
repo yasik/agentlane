@@ -317,16 +317,18 @@ exposes `aclose()` (inherited from the shared
 [`BaseRunStream`](../../src/agentlane/harness/_stream_base.py)). The
 cancellation contract is:
 
-1. **`aclose()` stops the underlying run.** When you pass a
-   `cancellation_token` to `run_events(...)`, the runner wires
-   `token.cancel` as the stream's `on_close` hook. Calling `await
-stream.aclose()` therefore cancels that token, which propagates through the
-   async run chain and stops the in-flight provider request. `aclose()` also
-   runs the stream's cleanup callbacks (cancelling the internal run task and any
-   approval-forwarding task) and ends the iterator. Without a
-   `cancellation_token`, `aclose()` still ends the iterator and runs cleanups,
-   but there is no token to cancel, so a blocking provider call already in
-   flight is not interrupted by closure alone.
+1. **`aclose()` stops the underlying run.** A stream of `DefaultAgent` or
+   `Agent` has its own cancellation token. `aclose()` cancels that token, which
+   stops the provider request in progress. This occurs with and without a
+   `cancellation_token` from you. `aclose()` does not cancel your token, so
+   other work that uses your token continues. A stream from a direct
+   `Runner.run_stream(...)` or `Runner.run_events(...)` call uses your token
+   itself: `aclose()` cancels it. Without a token, such a stream has no token to
+   cancel. In each case, `aclose()` also runs the cleanup callbacks of the
+   stream (it cancels the internal run task and any approval-forwarding task)
+   and ends the iterator. The cancellation of the run task stops an awaited
+   provider call. A blocking call in a worker thread continues; see
+   [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
 
 2. **Cancelling the consuming task does not close the stream.** If you iterate
    the stream from a task and cancel that task, the `CancelledError` unwinds
@@ -337,11 +339,16 @@ stream.aclose()` therefore cancels that token, which propagates through the
    cancelling the same `cancellation_token` you handed to `run_events(...)`.
 
 3. **`result()` must be retrieved after `aclose()`.** `aclose()` fails the
-   stream's result future with `asyncio.CancelledError`. Await `result()` (and
-   swallow `CancelledError`) after closing so asyncio does not log a
-   "Future exception was never retrieved" warning. The shared
+   stream's result future with `asyncio.CancelledError`. If the run failed
+   before the closure, the future has the error of that failure instead. For a
+   `DefaultAgent`, that error is an `AgentRunError`. For an `Agent` or a direct
+   `Runner` call, it is the original error. Await `result()` and suppress these
+   errors after closing, so that asyncio does not log a "Future exception was
+   never retrieved" warning. The iteration raises the error of the failure when
+   it gets to it, so a loop that reads the full stream does not lose it. The
+   shared
    `close_stream_callback` / `_close_stream` helpers in `_stream_base.py` follow
-   exactly this close-then-drain pattern.
+   this close-then-drain pattern.
 
 The recommended host pattern is to own the `cancellation_token`, pass it into
 `run_events(...)`, consume the stream in a `try`/`finally`, and call
@@ -356,7 +363,7 @@ try:
         handle(event)
 finally:
     await stream.aclose()
-    with contextlib.suppress(asyncio.CancelledError):
+    with contextlib.suppress(asyncio.CancelledError, AgentRunError):
         await stream.result()
 ```
 

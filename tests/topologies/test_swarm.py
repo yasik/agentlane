@@ -21,6 +21,7 @@ from harness.tools_test_utils import (
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     AgentDescriptor,
+    AgentSnapshot,
     JsonFileStateStore,
     MaxTurnsExceededError,
     ModelCallLimit,
@@ -30,7 +31,7 @@ from agentlane.harness import (
     RunState,
     Task,
 )
-from agentlane.harness.shims import PreparedTurn, Shim
+from agentlane.harness.shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.models import (
     MessageDict,
@@ -153,6 +154,12 @@ class _HoldPeer(Shim):
 async def _answer_at_once(call: int) -> ModelResponse:
     assert call == 0
     return make_assistant_response("Early answer.")
+
+
+async def _hold(call: int) -> ModelResponse:
+    del call
+    await asyncio.Event().wait()
+    raise AssertionError("The swarm must cancel this call.")
 
 
 @pytest.mark.asyncio
@@ -637,9 +644,58 @@ async def test_failed_cleanup_keeps_the_answer(client: Client) -> None:
     # The peer has an answer and an error, so neither can hide the other.
     broken = result.peers["peer-1"]
     assert result.status is SwarmStatus.FAILED
-    assert result.error is broken.error is not None
+    assert result.error is broken.error
+    assert isinstance(broken.error, ExceptionGroup)
     assert broken.output == "Early answer."
     assert broken.state is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_type"),
+    [("before the run", LookupError), ("after the answer", OSError)],
+)
+async def test_failure_outside_the_run_has_the_original_error(
+    client: Client, tmp_path: Path, failure: str, error_type: type[Exception]
+) -> None:
+    """No hook gets these failures, so only the run error has them."""
+
+    class NoServer(Shim):
+        @property
+        def name(self) -> str:
+            return "no-server"
+
+        async def bind(self, context: ShimBindingContext) -> BoundShim:
+            del context
+            raise LookupError("The server is not available.")
+
+    class FullStore(JsonFileStateStore):
+        def save(
+            self, snapshot: AgentSnapshot, *, expected_revision: int | None
+        ) -> None:
+            del snapshot, expected_revision
+            raise OSError("The disk is full.")
+
+    peers = _peers(_PeerModel({"peer-1": _answer_at_once, "peer-2": _hold}))
+    if failure == "before the run":
+        peers[0].shims = (NoServer(),)
+
+    result = await asyncio.wait_for(
+        run_swarm(
+            "Answer.",
+            peers,
+            communication=_communication(client),
+            state_store_factory=lambda name: FullStore(tmp_path / f"{name}.json"),
+        ),
+        timeout=10,
+    )
+
+    failed = result.peers["peer-1"]
+    assert result.status is SwarmStatus.FAILED
+    assert result.error is failed.error
+    assert isinstance(failed.error, error_type)
+    assert failed.state is not None
+    assert failed.state.history[0] == "Answer."
 
 
 @pytest.mark.asyncio

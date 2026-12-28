@@ -1,8 +1,8 @@
 """A failed agent run keeps its error and all finished work."""
 
 import asyncio
-import copy
 import gc
+import pickle
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
@@ -21,6 +21,8 @@ from agentlane.harness import (
     RunnerHooks,
     RunResult,
     RunState,
+    RunStateSnapshotBoundary,
+    RunStateSnapshotEvent,
     StateStore,
     Task,
 )
@@ -339,6 +341,95 @@ async def test_broken_stream_keeps_its_async_tool_calls() -> None:
 
 
 @pytest.mark.asyncio
+async def test_broken_stream_answers_an_older_call_before_its_own_calls() -> None:
+    """A model rejects a response that follows a call without a result."""
+
+    def tool_call(tool_id: str) -> ToolCall:
+        return make_tool_call(
+            tool_id=tool_id, name="echo", arguments=f'{{"text":"{tool_id}"}}'
+        )
+
+    def async_call(tool_id: str) -> ModelStreamEvent:
+        return ModelStreamEvent(
+            kind=ModelStreamEventKind.PROVIDER, async_tool_call=tool_call(tool_id)
+        )
+
+    class BrokenSecondStream(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            if len(self.calls) == 1:
+                self.calls.append(messages)
+                yield async_call("new")
+                await new_finished.wait()
+                raise ConnectionError("stream lost")
+
+            # The first response ends while its slow call still runs.
+            if not self.calls:
+                yield async_call("fast")
+                yield async_call("slow")
+            async for event in super().stream_response(messages, *args, **kwargs):
+                yield event
+
+    class BlockSlowCall(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: ToolCall) -> None:
+            del task
+            if tool_call.id == "slow":
+                await asyncio.Event().wait()
+
+        async def on_tool_call_end(
+            self, task: Task, tool_call: ToolCall, result: object
+        ) -> None:
+            del task, result
+            if tool_call.id == "new":
+                asyncio.get_running_loop().call_later(0.01, new_finished.set)
+
+    new_finished = asyncio.Event()
+    first = make_assistant_response(
+        None, tool_calls=[tool_call("fast"), tool_call("slow")]
+    )
+    model = BrokenSecondStream([first, make_assistant_response("done")])
+    agent = _agent(model, hooks=BlockSlowCall())
+
+    async with asyncio.timeout(5):
+        with pytest.raises(AgentRunError, match="stream lost") as caught:
+            await _run(agent, "work", "stream")
+
+    await _run(agent, caught.value.state, "stream")
+
+    request = model.calls[2][2:]
+    assert [message["role"] for message in request] == [
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "tool",
+    ]
+    assert [message.get("tool_call_id") for message in request[1:]] == [
+        "fast",
+        "slow",
+        None,
+        "new",
+    ]
+    assert _MISSING in str(request[2]["content"])
+
+
+@pytest.mark.asyncio
+async def test_message_without_a_call_id_answers_no_tool_call() -> None:
+    """A provider can use each text as a call ID, also the text `None`."""
+    call = make_tool_call(tool_id="None", name="echo", arguments='{"text":"x"}')
+    unanswered = make_assistant_response(None, tool_calls=[call])
+    agent = _agent(_model("run", ConnectionError("provider down")))
+
+    with pytest.raises(AgentRunError) as caught:
+        await agent.run([unanswered, {"role": "user", "content": "go"}])
+
+    result = caught.value.state.history[-1]
+    assert isinstance(result, dict) and result["tool_call_id"] == "None"
+    assert _MISSING in str(result["content"])
+
+
+@pytest.mark.asyncio
 async def test_saved_async_tool_calls_are_not_saved_again() -> None:
     class AsyncToolModel(StreamingSequenceModel):
         async def stream_response(
@@ -643,6 +734,68 @@ async def test_failure_after_the_answer_keeps_the_answer(mode: _Mode) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("saved_runs", [0, 1])
+async def test_next_run_saves_an_answer_that_the_file_store_did_not_save(
+    tmp_path: Path, saved_runs: int
+) -> None:
+    """The file store checks the revision, also after a save that failed."""
+
+    class FullStore(JsonFileStateStore):
+        is_full = False
+
+        def save(
+            self, snapshot: AgentSnapshot, *, expected_revision: int | None
+        ) -> None:
+            if self.is_full:
+                raise OSError("disk full")
+
+            super().save(snapshot, expected_revision=expected_revision)
+
+    store = FullStore(tmp_path / "worker.json")
+    answers = [
+        make_assistant_response(f"answer {run}") for run in range(saved_runs + 1)
+    ]
+    model = _model("run", *answers)
+    agent = _agent(model, state_store=store)
+    for _ in range(saved_runs):
+        await agent.run("work")
+
+    store.is_full = True
+    with pytest.raises(AgentRunError, match="disk full") as caught:
+        await agent.run("work")
+
+    store.is_full = False
+    result = await agent.run(caught.value.state)
+
+    assert result.final_output == f"answer {saved_runs}"
+    assert len(model.calls) == saved_runs + 1
+    snapshot = store.load()
+    assert snapshot is not None
+    assert snapshot.to_run_state().turn_count == saved_runs + 1
+
+
+@pytest.mark.asyncio
+async def test_saved_answer_is_not_a_prepared_turn() -> None:
+    """A run that only returns the saved answer sends no request to the model."""
+    answer = make_assistant_response("done")
+    state = RunState(
+        instructions="Work.", history=["work", answer], responses=[answer], turn_count=1
+    )
+
+    stream = await _agent(_model("events")).run_events(state)
+    snapshots = [
+        (event.boundary, event.snapshot.turn_count)
+        async for event in stream
+        if isinstance(event, RunStateSnapshotEvent)
+    ]
+
+    assert snapshots == [
+        (RunStateSnapshotBoundary.RUN_START, 1),
+        (RunStateSnapshotBoundary.RUN_END, 1),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_failure_of_a_helper_is_not_the_failure_of_the_agent() -> None:
     failure = ConnectionError("agent failed")
     helper = AgentDescriptor(name="helper", model=_model("run", ValueError("no")))
@@ -691,6 +844,47 @@ async def test_unsupported_tool_call_is_a_model_error() -> None:
         await agent.run("work")
 
     assert isinstance(caught.value.__cause__, ModelBehaviorError)
+    assert caught.value.state.history == ["work"]
+
+
+@pytest.mark.asyncio
+@_ALL_MODES
+async def test_rejected_response_is_not_an_answer_for_the_next_run(
+    mode: _Mode,
+) -> None:
+    """A client can return a message that is not from the assistant."""
+    rejected = make_assistant_response("Not an answer")
+    rejected.choices[0].message.role = "user"  # type: ignore[assignment]
+    model = _model(mode, rejected, make_assistant_response("done"))
+    agent = _agent(model)
+
+    with pytest.raises(AgentRunError, match="assistant message") as caught:
+        await _run(agent, "work", mode)
+    assert isinstance(caught.value.__cause__, ModelBehaviorError)
+    assert caught.value.state.history == ["work"]
+
+    result = await _run(agent, caught.value.state, mode)
+    assert result.final_output == "done"
+    assert len(model.calls) == 2
+
+    # A conversation that ends with such a message has no answer of the model.
+    state = RunState(
+        instructions="Work.", history=["work", rejected], responses=[rejected]
+    )
+    model = _model(mode, make_assistant_response("done"))
+    result = await _run(_agent(model), state, mode)
+    assert result.final_output == "done"
+
+
+@pytest.mark.asyncio
+async def test_rejected_response_starts_no_tool() -> None:
+    """The tools of a message that is not from the assistant do not run."""
+    rejected = _call("echo")
+    rejected.choices[0].message.role = "user"  # type: ignore[assignment]
+    agent = _agent(_model("run", rejected))
+
+    with pytest.raises(AgentRunError, match="assistant message") as caught:
+        await _run(agent, "work", "run")
     assert caught.value.state.history == ["work"]
 
 
@@ -929,11 +1123,12 @@ async def test_run_error_can_leave_a_process() -> None:
     with pytest.raises(AgentRunError) as caught:
         await agent.run("work")
 
-    # `copy` and `pickle` build the new error in the same way.
-    error = copy.copy(caught.value)
+    caught.value.add_note("Retry after 5 seconds.")
+    error = pickle.loads(pickle.dumps(caught.value))  # noqa: S301
     assert isinstance(error, AgentRunError)
     assert str(error) == str(caught.value)
     assert error.state.history == ["work"]
+    assert error.__notes__ == ["Retry after 5 seconds."]
 
 
 @pytest.mark.asyncio
