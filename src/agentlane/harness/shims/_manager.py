@@ -102,9 +102,9 @@ class BoundShimManager:
             await session.on_input_messages(state, messages)
 
     async def prepare_turn(
-        self, turn: PreparedTurn, *, prepare_request: bool = True
+        self, turn: PreparedTurn, *, is_successor: bool = False
     ) -> None:
-        """Let bound shims mutate the prepared turn in order."""
+        """Let bound shims change the prepared turn and add input, in order."""
 
         # Keep independent copies until all transforms and validators succeed. This
         # rollback does not cover shim state, because tools of an earlier turn can
@@ -119,17 +119,30 @@ class BoundShimManager:
             turn.apply_tool_exclusions()
 
             # An automatic successor is already running. Update tool permissions
-            # above, but do not prepare or report another request for it.
-            if prepare_request:
-                # Every owner has contributed state before compaction selects it.
-                for session in self._sessions:
-                    await session.prepare_request(turn)
-            else:
+            # above, but do not add input or report another request for it.
+            if is_successor:
                 self._original_turn = None
+                return
+
+            # Add all input before a shim prepares the request. After this method,
+            # the run loop checks if the model has work.
+            for session in self._sessions:
+                await session.prepare_input(turn)
         except BaseException as error:
             self.roll_back(turn.run_state)
-            if prepare_request:
+            if not is_successor:
                 await self._notify_request_prepared(turn, [], error)
+            raise
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        """Let bound shims prepare the history of one model request, in order."""
+        try:
+            # Every owner has contributed state and input before compaction selects it.
+            for session in self._sessions:
+                await session.prepare_request(turn)
+        except BaseException as error:
+            self.roll_back(turn.run_state)
+            await self._notify_request_prepared(turn, [], error)
             raise
 
     async def transform_messages(

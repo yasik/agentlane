@@ -44,9 +44,8 @@ class CommunicationShim(Shim):
     server does not respond, the agent continues without an update after the
     `timeout` of the client, and gets the missed messages later.
 
-    Put this shim before a `CompactionShim`, so that compaction counts the
-    update. Helpers that the agent starts do not get this shim, because they
-    are not agents on the board.
+    Helpers that the agent starts do not get this shim, because they are not
+    agents on the board.
 
     Args:
         client: Open client for the channel server. The caller owns it and keeps
@@ -111,9 +110,9 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         self._position_key = position_key
         self._pending_position: Position | None = None
 
-    async def prepare_request(self, turn: PreparedTurn) -> None:
+    async def prepare_input(self, turn: PreparedTurn) -> None:
         """Add what is new to the end of the conversation."""
-        await super().prepare_request(turn)
+        await super().prepare_input(turn)
         self._pending_position = None
 
         # The run state holds only JSON values.

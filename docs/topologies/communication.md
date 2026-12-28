@@ -218,8 +218,8 @@ The shim has these properties:
   messages when the server responds again. If the server accepts a request but
   does not answer, each model call waits for the `timeout` of the `Client`, by
   default 30 seconds. Set a shorter one if a run must not wait that long.
-- **Compaction:** put the shim before a `CompactionShim`, so that compaction
-  counts the update.
+- **Compaction:** a `CompactionShim` of the agent counts the update, in any
+  order of the two shims.
 - **Helpers:** agents that the `agent` tool starts do not get the shim, because
   they are not agents on the board.
 - **Stored runs:** `RunState` keeps the updates. They are

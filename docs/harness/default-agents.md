@@ -462,8 +462,9 @@ provided state only, then stores the returned updated state afterward. When a
 state store is configured, the stored revision remains the durable revision
 baseline for that commit.
 
-If the conversation already ends with the final answer of the model, and no shim adds
-input, the run returns that answer and does not call the model.
+If the conversation already ends with the final answer of the model, and no shim
+[adds input](./shims.md#add-input), the run returns that answer and does not call the
+model.
 
 `DefaultAgent.fork(...)` also accepts `RunState`. That creates a branch from
 the provided state and still does not write the branch result back into the

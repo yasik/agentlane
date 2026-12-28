@@ -119,7 +119,8 @@ Use them like this:
 1. change `tools` or `model_args` in `prepare_turn(...)`,
 2. append to the persisted system instruction only when the run needs a
    bootstrap-time behavior change,
-3. append visible conversation items to `RunState.history` for ongoing changes,
+3. append visible conversation items to `RunState.history` in
+   `prepare_input(...)` for ongoing changes,
 4. replace the whole history only for persistent rewrite behavior such as
    conversation compaction,
 5. write resumable shim-owned state to `RunState.shim_state`.
@@ -265,6 +266,9 @@ on_run_start(...)
 prepare_turn(...)
         |
         v
+prepare_input(...)
+        |
+        v
 prepare_request(...)
         |
         v
@@ -288,9 +292,10 @@ on_run_end(...)
 
 For an automatic successor that the provider has already started, the harness
 still runs `prepare_turn(...)` and applies tool permissions, exclusions, and
-limits. It skips `prepare_request(...)`, `transform_messages(...)`,
-`validate_request(...)`, and `on_request_prepared(...)` for that successor.
-Those request callbacks resume before the next explicit model request.
+limits. It skips `prepare_input(...)`, `prepare_request(...)`,
+`transform_messages(...)`, `validate_request(...)`, and
+`on_request_prepared(...)` for that successor. Those request callbacks resume
+before the next explicit model request.
 
 The successor retains the exact transformed input of the accepted request,
 including transient context. Completed model responses and delivered steering
@@ -301,14 +306,70 @@ The normal mutation points are:
 
 1. `on_run_start(...)` for per-run setup that mutates the working state before
    the first turn. It receives the working `RunState` and `transient_state`.
-2. `prepare_turn(...)` for instruction updates, tool changes, and history
-   appends before the next model call,
-3. `prepare_request(...)` for history preparation after every shim has supplied
-   instructions, tools, and state in `prepare_turn(...)`,
-4. `on_model_response(...)` for updating shim-owned state from the completed
+2. `prepare_turn(...)` for instruction updates and tool changes before the
+   next model call,
+3. `prepare_input(...)` for input that the shim adds to the conversation, for
+   example messages from an inbox,
+4. `prepare_request(...)` for history preparation after every shim has supplied
+   instructions, tools, state, and input,
+5. `on_model_response(...)` for updating shim-owned state from the completed
    response,
-5. `transform_messages(...)` only when you need one-call message surgery after
+6. `transform_messages(...)` only when you need one-call message surgery after
    the runner has already built the canonical request.
+
+### Add input
+
+All `prepare_input(...)` callbacks finish before the first
+`prepare_request(...)` callback begins. A shim that prepares the request, such
+as `CompactionShim`, thus counts the input of each shim, in any descriptor
+order:
+
+```python
+from agentlane.harness.shims import PreparedTurn, Shim
+from agentlane.models import MessageDict
+
+
+class InboxShim(Shim):
+    """Add the messages that wait in an inbox to the conversation."""
+
+    def __init__(self, inbox: list[str]) -> None:
+        self._inbox = inbox
+        self._added = 0
+
+    @property
+    def name(self) -> str:
+        return "inbox"
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        self._added = len(self._inbox)
+        for message in self._inbox:
+            turn.append_history_item(message)
+
+    async def on_request_prepared(
+        self,
+        turn: PreparedTurn,
+        messages: list[MessageDict],
+        error: BaseException | None,
+    ) -> None:
+        # A rejected request does not keep its input. Remove the messages from
+        # the inbox only after the harness accepts the request.
+        if error is None:
+            del self._inbox[: self._added]
+
+    def inherit_tools(self, names: frozenset[str]) -> tuple[()]:
+        # A helper of the agent must not take the messages of the agent.
+        return ()
+```
+
+If the preparation of a request fails or is cancelled, the harness restores
+the history. The messages stay in the inbox, and the next run adds them again.
+
+A run can start with a conversation that already ends with the final answer of
+the model. If no shim adds input in `on_run_start(...)` or
+`prepare_input(...)`, the run returns that answer. The harness then makes no
+model call and does not call `prepare_request(...)`, so a `CompactionShim` does
+not call its summarizer. Input that a shim adds in `prepare_request(...)` is too
+late to continue such a conversation.
 
 To supply current state for compaction, append a `PreservedContext` value to
 `turn.preserved_context` in `prepare_turn(...)`. Use a unique `origin` for your

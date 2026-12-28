@@ -304,6 +304,26 @@ async def test_resumed_agent_continues_at_its_position(client: Client) -> None:
     assert "Before" not in second
 
 
+@pytest.mark.asyncio
+async def test_finished_agent_calls_the_model_only_for_news(client: Client) -> None:
+    await client.create_channel("findings", subscribers=["peer-2"])
+    model = SequenceModel(
+        [make_assistant_response("First"), make_assistant_response("Second")]
+    )
+    agent = _agent(client, model)
+    await agent.run("Go.")
+
+    # Nothing is new, so the agent has no work and keeps its answer.
+    result = await agent.run([])
+    assert result.final_output == "First"
+    assert len(model.calls) == 1
+
+    await client.post_message("findings", author="peer-1", body="News")
+    result = await agent.run([])
+    assert result.final_output == "Second"
+    assert "News" in _updates(model.calls[1])[-1]
+
+
 class _FailFirstUpdate(httpx.AsyncHTTPTransport):
     """Lose the connection for the first request for an update."""
 

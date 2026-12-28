@@ -53,7 +53,6 @@ def create_team_agent(
         raise ValueError(f"{descriptor.name} must not have its own CommunicationShim")
 
     shims = (
-        # Add updates first, so that a compaction shim of the caller counts them.
         CommunicationShim(
             communication.client,
             agent=descriptor.name,

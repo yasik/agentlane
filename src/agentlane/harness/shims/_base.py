@@ -71,8 +71,17 @@ class BoundShim:
         """Mutate the prepared turn before one model request is built."""
         _ = turn
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        """Add input to the conversation before one model request.
+
+        Called after all shims prepare the turn. If no shim adds input to a
+        conversation that ends with the final answer of the model, the run returns
+        that answer, and the harness does not call `prepare_request`.
+        """
+        del turn
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        """Prepare history after all shims contribute instructions, tools, and state."""
+        """Prepare history after all shims contribute instructions, tools, and input."""
         del turn
 
     async def transform_messages(
@@ -192,6 +201,9 @@ class DelegatingBoundShim(BoundShim):
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         await self._inner.prepare_turn(turn)
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        await self._inner.prepare_input(turn)
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
         await self._inner.prepare_request(turn)
 
@@ -258,6 +270,9 @@ class _ForwardingBoundShim(BoundShim):
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         await self._shim.prepare_turn(turn)
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        await self._shim.prepare_input(turn)
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
         await self._shim.prepare_request(turn)
@@ -350,8 +365,17 @@ class Shim(abc.ABC):
         """Mutate the prepared turn before one model request is built."""
         _ = turn
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        """Add input to the conversation before one model request.
+
+        Called after all shims prepare the turn. If no shim adds input to a
+        conversation that ends with the final answer of the model, the run returns
+        that answer, and the harness does not call `prepare_request`.
+        """
+        del turn
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        """Prepare history after all ordinary turn preparation is complete."""
+        """Prepare history after all turn preparation and input is complete."""
         del turn
 
     async def transform_messages(
@@ -467,6 +491,9 @@ class DelegatingShim(Shim):
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         await self._inner.prepare_turn(turn)
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        await self._inner.prepare_input(turn)
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
         await self._inner.prepare_request(turn)

@@ -19,6 +19,7 @@ from agentlane.harness.compaction import (
     is_summary_item,
     render_request_messages,
 )
+from agentlane.harness.shims import PreparedTurn, Shim
 from agentlane.models import (
     MessageDict,
     ModelStreamEvent,
@@ -142,7 +143,24 @@ def _assert_tool_history(messages: Sequence[MessageDict], *, delivered: bool) ->
         assert opener < result
 
 
-def _agent(model: _PendingToolModel, reports: list[CompactionReport]) -> DefaultAgent:
+class _CountInput(Shim):
+    """Count the requests to which the shims can add input."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    @property
+    def name(self) -> str:
+        return "count-input"
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        del turn
+        self.count += 1
+
+
+def _agent(
+    model: _PendingToolModel, reports: list[CompactionReport], *shims: Shim
+) -> DefaultAgent:
     compaction = CompactionShim(
         CompactionShimConfig(context_window=100, trigger_tokens=100, on_failure="skip"),
         DefaultCompactor(
@@ -159,7 +177,7 @@ def _agent(model: _PendingToolModel, reports: list[CompactionReport]) -> Default
             name="pending-tool",
             model=model,
             tools=Tools([model.lookup]),
-            shims=(compaction,),
+            shims=(compaction, *shims),
         )
     )
 
@@ -171,7 +189,8 @@ async def test_compaction_preserves_pending_tool_until_result_delivery(
 ) -> None:
     model = _PendingToolModel(evidence_tokens=25 if oversized_tool_span else 15)
     reports: list[CompactionReport] = []
-    agent = _agent(model, reports)
+    input_count = _CountInput()
+    agent = _agent(model, reports, input_count)
     request: MessageDict = {
         "role": "user",
         "content": [{"type": "text", "text": "Keep this exact request. [t=2]"}],
@@ -222,6 +241,10 @@ async def test_compaction_preserves_pending_tool_until_result_delivery(
             assert _token_estimator(messages) <= 100
         if number > 1:
             _assert_tool_history(messages, delivered=number == 6)
+
+    # The provider already has the input of a successor, so shims add input only
+    # to the two requests that the harness submits.
+    assert input_count.count == 2
 
     assert any(is_summary_item(message) for message in model.requests[-1])
 

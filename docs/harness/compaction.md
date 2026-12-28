@@ -507,10 +507,11 @@ turn.replace_history(result.history)
 caller can safely mutate local result objects after the prepared turn is
 updated.
 
-All `prepare_turn(...)` callbacks finish before `prepare_request(...)` begins.
-Owners publish current state through `turn.preserved_context` during turn
-preparation. `CompactionShim.prepare_request(...)` then selects and summarizes
-against those contributions. `HarnessToolsShim` and `SkillsShim` add their
+All `prepare_turn(...)` and `prepare_input(...)` callbacks finish before
+`prepare_request(...)` begins. Owners publish current state through
+`turn.preserved_context` during turn preparation, and add input to the history
+in `prepare_input(...)`. `CompactionShim.prepare_request(...)` then selects and
+summarizes against those contributions. `HarnessToolsShim` and `SkillsShim` add their
 guidance to the system instruction in `prepare_request(...)`, because it depends
 on the final tools. Put `CompactionShim` after them, so that the first compaction
 check counts this text. Final request validation runs after every

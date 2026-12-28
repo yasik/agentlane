@@ -530,12 +530,16 @@ async def test_failure_of_a_fork_has_the_state_of_the_fork() -> None:
     assert "branch" not in agent.run_state.history
 
 
-class _FirstTurnShim(Shim):
-    """Add instructions in the first turn, and fail once after that."""
+type _Callback = Literal["prepare_input", "prepare_request", "validate_request"]
 
-    def __init__(self, *, during_validation: bool) -> None:
-        self.during_validation = during_validation
+
+class _FirstTurnShim(Shim):
+    """Add input and instructions in the first turn, and fail once in a callback."""
+
+    def __init__(self, *, fails_in: _Callback) -> None:
+        self.fails_in = fails_in
         self.failed = False
+        self.reported: list[BaseException | None] = []
 
     @property
     def name(self) -> str:
@@ -545,8 +549,8 @@ class _FirstTurnShim(Shim):
         del context
         return _BoundFirstTurnShim(self)
 
-    def fail_once(self) -> None:
-        if not self.failed:
+    def fail_once(self, callback: _Callback) -> None:
+        if callback == self.fails_in and not self.failed:
             self.failed = True
             raise ConnectionError("no connection")
 
@@ -556,39 +560,49 @@ class _BoundFirstTurnShim(DelegatingBoundShim):
         super().__init__(BoundShim())
         self._shim = shim
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        if turn.run_state.turn_count == 1:
+            turn.append_history_item("note")
+        self._shim.fail_once("prepare_input")
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
         if turn.run_state.turn_count == 1:
             turn.append_system_instruction("Use the tools.")
-            turn.append_history_item("note")
-        if not self._shim.during_validation:
-            self._shim.fail_once()
+        self._shim.fail_once("prepare_request")
 
     async def validate_request(
         self, turn: PreparedTurn, messages: list[MessageDict]
     ) -> None:
         del turn, messages
-        self._shim.fail_once()
+        self._shim.fail_once("validate_request")
+
+    async def on_request_prepared(
+        self,
+        turn: PreparedTurn,
+        messages: list[MessageDict],
+        error: BaseException | None,
+    ) -> None:
+        del turn, messages
+        self._shim.reported.append(error)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during_validation", [False, True])
-async def test_failed_preparation_does_not_count_as_a_turn(
-    during_validation: bool,
-) -> None:
+@pytest.mark.parametrize(
+    "fails_in", ["prepare_input", "prepare_request", "validate_request"]
+)
+async def test_failed_preparation_does_not_count_as_a_turn(fails_in: _Callback) -> None:
     """A continued run prepares the same turn again, with nothing twice."""
     model = _model(
         "run", ConnectionError("provider down"), make_assistant_response("done")
     )
-    agent = _agent(
-        model,
-        HarnessToolsShim([plan_tool()]),
-        _FirstTurnShim(during_validation=during_validation),
-    )
+    shim = _FirstTurnShim(fails_in=fails_in)
+    agent = _agent(model, HarnessToolsShim([plan_tool()]), shim)
 
-    # The shim fails, and nothing of the turn remains.
+    # The shim fails, and nothing of the turn remains. Each shim gets the error.
     with pytest.raises(AgentRunError) as caught:
         await agent.run("task")
     state = caught.value.state
+    assert shim.reported == [caught.value.__cause__]
     assert (state.instructions, state.history, state.turn_count) == (
         "Work.",
         ["task"],
@@ -774,15 +788,18 @@ async def test_next_run_saves_an_answer_that_the_file_store_did_not_save(
     assert snapshot.to_run_state().turn_count == saved_runs + 1
 
 
-@pytest.mark.asyncio
-async def test_saved_answer_is_not_a_prepared_turn() -> None:
-    """A run that only returns the saved answer sends no request to the model."""
+def _finished_state() -> RunState:
     answer = make_assistant_response("done")
-    state = RunState(
+
+    return RunState(
         instructions="Work.", history=["work", answer], responses=[answer], turn_count=1
     )
 
-    stream = await _agent(_model("events")).run_events(state)
+
+@pytest.mark.asyncio
+async def test_saved_answer_is_not_a_prepared_turn() -> None:
+    """A run that only returns the saved answer sends no request to the model."""
+    stream = await _agent(_model("events")).run_events(_finished_state())
     snapshots = [
         (event.boundary, event.snapshot.turn_count)
         async for event in stream
@@ -792,6 +809,72 @@ async def test_saved_answer_is_not_a_prepared_turn() -> None:
     assert snapshots == [
         (RunStateSnapshotBoundary.RUN_START, 1),
         (RunStateSnapshotBoundary.RUN_END, 1),
+    ]
+
+
+class _Inbox(Shim):
+    """Add the messages that wait for the agent to its conversation."""
+
+    def __init__(self, *waiting: str) -> None:
+        self.waiting = list(waiting)
+
+    @property
+    def name(self) -> str:
+        return "inbox"
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        turn.append_history_items([*self.waiting])
+        self.waiting.clear()
+
+
+class _RequestLog(Shim):
+    """Record each history that a shim such as a compaction shim prepares."""
+
+    def __init__(self) -> None:
+        self.histories: list[list[object]] = []
+
+    @property
+    def name(self) -> str:
+        return "request-log"
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        self.histories.append([*turn.run_state.history])
+
+
+@pytest.mark.asyncio
+@_ALL_MODES
+async def test_saved_answer_prepares_no_request(mode: _Mode) -> None:
+    """Request preparation can call a model, for example to compact the history."""
+    requests = _RequestLog()
+    model = _model(mode)
+
+    result = await _run(_agent(model, requests, _Inbox()), _finished_state(), mode)
+
+    assert result.final_output == "done"
+    assert result.turn_count == 1
+    assert requests.histories == []
+    assert model.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_inbox_first", [False, True])
+async def test_input_of_a_shim_continues_a_finished_conversation(
+    is_inbox_first: bool,
+) -> None:
+    """Each shim prepares the request after the input of all shims."""
+    state = _finished_state()
+    inbox, requests = _Inbox("more work"), _RequestLog()
+    shims = (inbox, requests) if is_inbox_first else (requests, inbox)
+    model = _model("run", make_assistant_response("more done"))
+
+    result = await _agent(model, *shims).run(state)
+
+    assert result.final_output == "more done"
+    assert result.turn_count == 2
+    assert requests.histories == [[*state.history, "more work"]]
+    assert _contents(model.calls[0])[-2:] == [
+        ("assistant", "done"),
+        ("user", "more work"),
     ]
 
 
@@ -1038,7 +1121,7 @@ async def test_failed_preparation_keeps_the_state_of_a_finished_tool() -> None:
     agent = _agent(
         model,
         HarnessToolsShim([plan_tool()]),
-        FailSecondTurn(during_validation=False),
+        FailSecondTurn(fails_in="prepare_request"),
         hooks=WaitForPlan(),
     )
 
@@ -1081,10 +1164,12 @@ async def test_failed_turn_keeps_the_delivered_steering_input() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize(
+    "cancelled_in", ["on_run_start", "prepare_input", "prepare_request"]
+)
 @_ALL_MODES
 async def test_cancellation_before_a_request_does_not_count_the_turn(
-    mode: _Mode, prepared: bool
+    mode: _Mode, cancelled_in: str
 ) -> None:
     """The next run must still add the instructions of a first turn."""
 
@@ -1097,16 +1182,17 @@ async def test_cancellation_before_a_request_does_not_count_the_turn(
             self, state: RunState, transient_state: RunContext[Any]
         ) -> None:
             del state, transient_state
-            if not prepared:
+            if cancelled_in == "on_run_start":
                 token.cancel()
 
-    class CancelAfterPreparation(_FirstTurnShim):
-        def fail_once(self) -> None:
-            token.cancel()
+    class CancelInPreparation(_FirstTurnShim):
+        def fail_once(self, callback: _Callback) -> None:
+            if callback == cancelled_in:
+                token.cancel()
 
     token = CancellationToken()
     model = _model(mode, make_assistant_response("done"))
-    shim = CancelAfterPreparation(during_validation=False)
+    shim = CancelInPreparation(fails_in="prepare_request")
     agent = _agent(model, CancelAtStart(), shim)
 
     with pytest.raises(AgentRunError) as caught:
@@ -1115,6 +1201,65 @@ async def test_cancellation_before_a_request_does_not_count_the_turn(
 
     await _run(agent, caught.value.state, mode)
     assert model.calls[0][0]["content"] == "Work.\n\nUse the tools."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_in", ["prepare_input", "prepare_request"])
+async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) -> None:
+    """A slow callback, such as a summarizer call, must not delay the cancellation."""
+
+    class BlockedShim(Shim):
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.reported: list[BaseException | None] = []
+
+        @property
+        def name(self) -> str:
+            return "blocked"
+
+        async def prepare_input(self, turn: PreparedTurn) -> None:
+            turn.append_history_item("note")
+            await self.block("prepare_input")
+
+        async def prepare_request(self, turn: PreparedTurn) -> None:
+            del turn
+            await self.block("prepare_request")
+
+        async def on_request_prepared(
+            self,
+            turn: PreparedTurn,
+            messages: list[MessageDict],
+            error: BaseException | None,
+        ) -> None:
+            del turn, messages
+            self.reported.append(error)
+
+        async def block(self, callback: str) -> None:
+            if callback == blocked_in:
+                self.entered.set()
+                await asyncio.Event().wait()
+
+    token = CancellationToken()
+    model = _model("run", make_assistant_response("must not run"))
+    shim = BlockedShim()
+    agent = _agent(model, shim)
+
+    # Cancel only after the callback waits, so that the token must interrupt it.
+    running = asyncio.create_task(agent.run("task", cancellation_token=token))
+    try:
+        await asyncio.wait_for(shim.entered.wait(), 1)
+        token.cancel()
+        with pytest.raises(AgentRunError) as caught:
+            await asyncio.wait_for(running, 1)
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+    # Nothing of the turn remains, and the shim gets the cancellation.
+    state = caught.value.state
+    assert (state.history, state.turn_count) == (["task"], 0)
+    assert [type(error) for error in shim.reported] == [asyncio.CancelledError]
+    assert not model.calls
 
 
 @pytest.mark.asyncio
@@ -1152,7 +1297,7 @@ async def test_cancelled_preparation_does_not_restore_ephemeral_messages() -> No
 
     token = CancellationToken()
     model = _model("run", _call("echo"))
-    agent = _agent(model, EphemeralShim(during_validation=False))
+    agent = _agent(model, EphemeralShim(fails_in="prepare_request"))
 
     with pytest.raises(AgentRunError) as caught:
         await agent.run("work", cancellation_token=token)

@@ -215,6 +215,7 @@ async def test_required_request_and_tail_leave_nothing_to_summarize() -> None:
     for _ in range(2):
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await manager.prepare_turn(turn)
+        await manager.prepare_request(turn)
         messages = await manager.transform_messages(
             turn, render_request_messages(state.instructions, state.history)
         )
@@ -375,6 +376,7 @@ async def test_final_validation_rolls_back_compaction_and_transformed_history(
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
     await manager.on_run_start(state, turn.transient_state)
     await manager.prepare_turn(turn)
+    await manager.prepare_request(turn)
     assert any(is_summary_item(item) for item in state.history)
 
     with pytest.raises(ContextOverflowError, match="Original history was preserved"):
@@ -484,6 +486,7 @@ async def test_repeated_compactions_in_one_invocation_keep_captured_request() ->
         )
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await manager.prepare_turn(turn)
+        await manager.prepare_request(turn)
         messages = await manager.transform_messages(
             turn, render_request_messages(state.instructions, state.history)
         )
@@ -521,6 +524,7 @@ async def test_preparation_and_transform_errors_restore_original_history(
 
     with pytest.raises(RuntimeError, match="failed"):
         await manager.prepare_turn(turn)
+        await manager.prepare_request(turn)
         await manager.transform_messages(
             turn, render_request_messages(state.instructions, state.history)
         )
@@ -634,6 +638,7 @@ async def test_plan_decision_precedes_summary_in_both_shim_orders(
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
     await manager.on_run_start(state, turn.transient_state)
     await manager.prepare_turn(turn)
+    await manager.prepare_request(turn)
     prepared_history = deepcopy(state.history)
     messages = await manager.transform_messages(
         turn,
@@ -729,6 +734,7 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
     for attempt in range(2):
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await manager.prepare_turn(turn)
+        await manager.prepare_request(turn)
         await manager.transform_messages(
             turn, render_request_messages(state.instructions, state.history)
         )
@@ -851,5 +857,6 @@ async def test_selector_cancellation_rolls_back_owner_preparation() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await manager.prepare_turn(turn)
+        await manager.prepare_request(turn)
     assert state.history == original
     assert model.calls == []

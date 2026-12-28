@@ -454,7 +454,8 @@ class RunLoop:
 
         # A run can fail after its answer, for example in its cleanup. If no shim added
         # input, the next run returns that answer: the model has no more work, and many
-        # models reject a conversation that ends with their own answer.
+        # models reject a conversation that ends with their own answer. The check is
+        # before the request preparation, which can call a model to compact the history.
         answer = _final_answer(self.state)
         if answer is not None:
             if self.shims is not None:
@@ -465,6 +466,8 @@ class RunLoop:
             return self._result(answer.content)
 
         while True:
+            await self._prepare_request(turn)
+
             # Only the stream's root loop emits state snapshots.
             if self.run_events is not None:
                 self.run_events.state_snapshot(
@@ -505,16 +508,23 @@ class RunLoop:
             transient_state=self.transient_state,
         )
 
-        # Let shims adjust the turn before applying tool restrictions.
+        # Let shims adjust the turn and add input to the conversation.
         if self.shims is not None:
             async with cancellation_scope(self.cancellation_token):
                 await self.shims.prepare_turn(
-                    turn, prepare_request=self.inherited_turn is None
+                    turn, is_successor=self.inherited_turn is not None
                 )
 
-        # An automatic successor keeps the previous turn's tool handlers.
+        return turn
+
+    async def _prepare_request(self, turn: PreparedTurn) -> None:
+        # An automatic successor keeps the previous turn's tool handlers, and the
+        # provider already has its request.
         if self.inherited_turn is not None:
             turn.tools = self._inherited_tools(self.inherited_turn.tools, turn.tools)
+        elif self.shims is not None:
+            async with cancellation_scope(self.cancellation_token):
+                await self.shims.prepare_request(turn)
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
@@ -541,8 +551,6 @@ class RunLoop:
             )
             for emitter in self.event_emitters:
                 emitter.register_delegation_tool_names(self.agent, delegation_names)
-
-        return turn
 
     def _inherited_tools(
         self, inherited: Tools | None, current: Tools | None

@@ -135,6 +135,10 @@ class _RecordingBoundShim(BoundShim):
         del turn
         self.calls.append("prepare_turn")
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        del turn
+        self.calls.append("prepare_input")
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
         del turn
         self.calls.append("prepare_request")
@@ -189,6 +193,7 @@ def test_delegating_bound_shim_forwards_unoverridden_callbacks() -> None:
         await delegate.on_run_start(turn.run_state, transient)
         await delegate.on_input_messages(turn.run_state, [])
         await delegate.prepare_turn(turn)
+        await delegate.prepare_input(turn)
         await delegate.prepare_request(turn)
         result = await delegate.transform_messages(turn, [])
         await delegate.on_model_response(turn, response)
@@ -199,6 +204,7 @@ def test_delegating_bound_shim_forwards_unoverridden_callbacks() -> None:
             "on_run_start",
             "on_input_messages",
             "prepare_turn",
+            "prepare_input",
             "prepare_request",
             "transform_messages",
             "on_model_response",
@@ -261,6 +267,10 @@ class _RecordingShim(Shim):
         del turn
         self.calls.append("prepare_turn")
 
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        del turn
+        self.calls.append("prepare_input")
+
     async def prepare_request(self, turn: PreparedTurn) -> None:
         del turn
         self.calls.append("prepare_request")
@@ -295,11 +305,13 @@ def test_delegating_shim_forwards_name_and_callbacks() -> None:
 
         turn = _make_prepared_turn()
         await delegate.prepare_turn(turn)
+        await delegate.prepare_input(turn)
         await delegate.prepare_request(turn)
         await delegate.on_input_messages(turn.run_state, [])
         assert inner.calls == [
             "bind",
             "prepare_turn",
+            "prepare_input",
             "prepare_request",
             "on_input_messages",
         ]
