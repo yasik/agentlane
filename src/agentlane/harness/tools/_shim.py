@@ -45,7 +45,6 @@ from ._read import read_tool
 from ._types import HarnessToolDefinition
 from ._write import write_tool
 
-_PROMPT_MARKER_KEY_SUFFIX = "prompt-appended"
 BASE_TOOL_NAMES: tuple[str, ...] = (
     READ_TOOL_NAME,
     FIND_TOOL_NAME,
@@ -122,10 +121,6 @@ class _BoundHarnessToolsShim(BoundShim):
         if turn.run_state.turn_count != 1:
             return
 
-        marker_key = _prompt_marker_key(self._shim_name)
-        if turn.run_state.shim_state.get(marker_key) is True:
-            return
-
         # Other shims can remove tools in `prepare_turn`. Describe only the tools
         # that the model gets, because a call to a different one fails the run.
         tools = turn.tools.normalized_tools if turn.tools else ()
@@ -142,7 +137,6 @@ class _BoundHarnessToolsShim(BoundShim):
             return
 
         turn.append_system_instruction(prompt_block)
-        turn.run_state.shim_state[marker_key] = True
 
     def _require_shim_state(self) -> ShimState:
         """Return the persisted shim state for the current run."""
@@ -510,11 +504,6 @@ def _dedupe_preserving_order(items: Iterable[str]) -> tuple[str, ...]:
         seen.add(normalized)
         deduped.append(normalized)
     return tuple(deduped)
-
-
-def _prompt_marker_key(shim_name: str) -> str:
-    """Return the persisted shim-state key for prompt append deduplication."""
-    return f"{shim_name}:{_PROMPT_MARKER_KEY_SUFFIX}"
 
 
 def _format_tool_names(names: Iterable[str]) -> str:

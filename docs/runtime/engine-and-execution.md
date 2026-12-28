@@ -126,8 +126,10 @@ Most application code uses the async context helpers
 ## Cancellation
 
 Cancellation is cooperative through a `CancellationToken`. `send_message(...)`
-and `publish_message(...)` accept an optional token, and the same token reaches
-the handler as `context.cancellation_token`:
+and `publish_message(...)` accept an optional token. Each delivery has its own token,
+which the handler reads as `context.cancellation_token`. When you cancel your token, the
+tokens of its deliveries are also canceled. When a delivery is canceled, your token does
+not change, so your other work continues:
 
 1. handlers read `context.cancellation_token.is_cancelled` (or await
    `wait_cancelled()`) to stop long work early
@@ -136,12 +138,18 @@ the handler as `context.cancellation_token`:
 3. forward `context.cancellation_token` to nested outbound sends so one cancel
    propagates down a call chain
 
+When you cancel the task that waits for `send_message(...)`, the runtime also cancels
+the delivery. It waits for the cleanup of the handler before the task continues. A
+delivery that did not start yet never starts.
+
 When you cancel one delivery, the runtime continues to run other deliveries.
 The runtime waits for the delivery's cleanup before it starts the next delivery
 for that recipient. Runtime shutdown cancels all active and queued deliveries.
 
-In distributed mode the token is not propagated across the process boundary, so
-cooperative cancellation applies within the worker that runs the delivery.
+In distributed mode the runtime does not send your token across the process boundary, so
+the token has an effect only in its own process. When you cancel the task that waits for
+`send_message(...)`, the handler in the other process also stops, but your task does not
+wait for its cleanup.
 
 ## Where Distributed Mode Fits
 

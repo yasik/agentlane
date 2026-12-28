@@ -90,8 +90,9 @@ class BoundShim:
     ) -> None:
         """Check the final request after all transforms; raise to reject it.
 
-        Validators must not mutate the request. The manager restores the
-        pre-preparation history when a transform or validator fails.
+        Validators must not mutate the request. When a transform or validator
+        fails, the manager restores the instructions, the history, and the turn
+        count from before the preparation.
         """
         del turn, messages
 
@@ -101,7 +102,7 @@ class BoundShim:
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
-        """Observe request preparation after validation or history rollback."""
+        """Observe request preparation after validation or rollback."""
         del turn, messages, error
 
     async def on_model_response(
@@ -375,7 +376,7 @@ class Shim(abc.ABC):
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
-        """Observe request preparation after validation or history rollback."""
+        """Observe request preparation after validation or rollback."""
         del turn, messages, error
 
     async def on_model_response(

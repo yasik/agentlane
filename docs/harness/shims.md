@@ -328,14 +328,16 @@ to initialize state from the invocation's starting history.
 `validate_request(turn, messages)` runs after all message transforms. Use it to
 check the complete request and raise an error before the model call. Validators
 must not mutate the request. If preparation, a message transform, or validation
-fails, the shim manager restores the history from before turn preparation.
-This rollback covers history; it does not undo external side effects or changes
-to instructions and shim state.
+fails, the shim manager restores the instructions, the history, and `turn_count` from
+before turn preparation. This rollback does not undo external side effects or changes
+to shim state, because a tool from an earlier turn can write shim state at the same
+time.
 
 `on_request_prepared(turn, messages, error)` observes the result after all
-validators succeed or after history rollback on failure. `error` is `None` on
+validators succeed or after the rollback on failure. `error` is `None` on
 success and contains the original exception on failure. Use this callback for
-request diagnostics. It must not change the request. Ordinary callback errors
+request diagnostics, and to save shim state that depends on an accepted request. The
+callback must not change the request. Ordinary callback errors
 are ignored, so diagnostics cannot replace the request result or its original
 error. Cancellation propagates, but does not roll back a request that passed
 validation.

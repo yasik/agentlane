@@ -1,6 +1,6 @@
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -142,7 +142,9 @@ def make_tool_call(*, tool_id: str, name: str, arguments: str) -> ToolCall:
 
 
 class SequenceModel(Model[ModelResponse]):
-    def __init__(self, responses: list[ModelResponse]) -> None:
+    """Return queued responses and raise queued errors in order."""
+
+    def __init__(self, responses: Sequence[ModelResponse | BaseException]) -> None:
         self._responses = list(responses)
         self.calls: list[list[MessageDict]] = []
         self.call_tools: list[Tools | None] = []
@@ -164,7 +166,12 @@ class SequenceModel(Model[ModelResponse]):
 
         self.calls.append([dict(message) for message in messages])
         self.call_tools.append(tools)
-        return self._responses.pop(0)
+
+        response = self._responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+
+        return response
 
 
 class StreamingSequenceModel(SequenceModel):

@@ -37,7 +37,6 @@ from agentlane.models import (
 )
 from agentlane.runtime import CancellationToken
 
-from ._cancellation import cancel_task_callback, cancellation_relay_task
 from ._constants import (
     DEFAULT_AGENT_NAME_WORD,
     DEFAULT_AGENT_TOOL_DESCRIPTION,
@@ -56,6 +55,7 @@ from ._handoff import (
 )
 from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._run import (
+    RunFailure,
     RunHistoryItem,
     RunInput,
     RunInstructions,
@@ -371,6 +371,7 @@ class AgentLifecycle:
             durable_run_state(run_state) if run_state is not None else None
         )
 
+        self._run_failure: RunFailure | None = None
         self._pending_inputs: deque[_QueuedRunInput] = deque()
         self._is_running = False
         self._bound_shim_manager: BoundShimManager | None = None
@@ -397,6 +398,11 @@ class AgentLifecycle:
         return copy_run_state(self._run_state)
 
     @property
+    def run_failure(self) -> RunFailure | None:
+        """Return the error and the conversation of the last run if it failed."""
+        return self._run_failure
+
+    @property
     def bound_shim_manager(self) -> BoundShimManager | None:
         """Return the already-bound shim manager, if any."""
         return self._bound_shim_manager
@@ -421,7 +427,7 @@ class AgentLifecycle:
         If the agent is already running, the input is simply appended; the
         active drainer will pick it up after the current turn finishes.
         """
-        await self._ensure_bound_extensions(agent=agent)
+        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
         future: Future[RunResult] = get_running_loop().create_future()
         queued_input = _QueuedRunInput(
             run_input=run_input,
@@ -453,17 +459,11 @@ class AgentLifecycle:
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
         """Queue one streamed run input and return its live stream handle."""
-        await self._ensure_bound_extensions(agent=agent)
+        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
 
-        # Give stream closure its own cancellation token and relay caller cancellation.
-        internal_token = CancellationToken()
+        # The end of the stream must not cancel other work of the caller.
+        internal_token = (cancellation_token or CancellationToken()).child()
         stream = RunStream(on_close=internal_token.cancel)
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=internal_token,
-        )
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         queued_input = _QueuedRunInput(
             run_input=run_input,
@@ -497,17 +497,11 @@ class AgentLifecycle:
         cancellation_token: CancellationToken | None = None,
     ) -> RunEventStream:
         """Queue one event-streamed run input and return its live stream handle."""
-        await self._ensure_bound_extensions(agent=agent)
+        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
 
-        # Give stream closure its own cancellation token and relay caller cancellation.
-        internal_token = CancellationToken()
+        # The end of the stream must not cancel other work of the caller.
+        internal_token = (cancellation_token or CancellationToken()).child()
         stream = RunEventStream(on_close=internal_token.cancel)
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=internal_token,
-        )
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         queued_input = _QueuedRunInput(
             run_input=run_input,
@@ -532,7 +526,9 @@ class AgentLifecycle:
 
         return stream
 
-    async def _ensure_bound_extensions(self, *, agent: Task) -> None:
+    async def _ensure_bound_extensions(
+        self, *, agent: Task, run_input: RunInput
+    ) -> None:
         """Bind shims and resolve the cached hook composition once."""
         if self._bound_shim_manager is not None:
             return
@@ -541,12 +537,17 @@ class AgentLifecycle:
             if self._bound_shim_manager is not None:
                 return
 
-            self._bound_shim_manager = await BoundShimManager.bind(
-                shims=self._descriptor.shims,
-                context=ShimBindingContext(
-                    task=agent,
-                ),
-            )
+            try:
+                self._bound_shim_manager = await BoundShimManager.bind(
+                    shims=self._descriptor.shims,
+                    context=ShimBindingContext(
+                        task=agent,
+                    ),
+                )
+            except BaseException as exc:
+                self._run_failure = RunFailure(exc, self._next_state(run_input))
+                raise
+
             self._resolved_hooks = coerce_runner_hooks(
                 self._configured_hooks,
                 self._bound_shim_manager.runner_hooks,
@@ -572,6 +573,7 @@ class AgentLifecycle:
         resets to idle.
         """
         active_input: _QueuedRunInput | None = None
+        working_state: RunState | None = None
         hooks = self._resolved_hooks
 
         try:
@@ -583,12 +585,10 @@ class AgentLifecycle:
 
                     active_input = self._pending_inputs.popleft()
 
-                # Build working state (outside lock)
-                working_state = _next_run_state(
-                    self._run_state,
-                    active_input.run_input,
-                    initial_instructions=self._descriptor.instructions,
-                )
+                # Build working state (outside lock). Clear the last run first, so
+                # that a failure here cannot report its state.
+                self._run_failure = working_state = None
+                working_state = self._next_state(active_input.run_input)
 
                 if (
                     active_input.cancellation_token is not None
@@ -596,7 +596,7 @@ class AgentLifecycle:
                 ):
                     # Skip cancelled queued input before opening a model session.
                     exc = asyncio.CancelledError()
-                    _fail_queued_input(active_input, exc)
+                    self._fail_run(active_input, exc, working_state)
                     active_input = None
                     continue
 
@@ -657,7 +657,7 @@ class AgentLifecycle:
                     # future is failed. The persisted baseline is unchanged,
                     # so subsequent queued inputs start from the last good
                     # state.
-                    _fail_queued_input(active_input, exc)
+                    self._fail_run(active_input, exc, working_state)
                 else:
                     # Commit the working state only after success, ensuring
                     # the baseline always reflects a completed turn. Handoff
@@ -682,7 +682,10 @@ class AgentLifecycle:
             # Catastrophic failure (cancellation, KeyboardInterrupt, etc.).
             # Fail any in-flight and remaining queued futures, then reset.
             if active_input is not None:
-                _fail_queued_input(active_input, exc)
+                if working_state is not None:
+                    self._fail_run(active_input, exc, working_state)
+                else:
+                    _fail_queued_input(active_input, exc)
 
             async with self._lock:
                 pending_inputs = list(self._pending_inputs)
@@ -694,8 +697,30 @@ class AgentLifecycle:
 
             raise
 
+    def _fail_run(
+        self, active_input: _QueuedRunInput, exc: BaseException, state: RunState
+    ) -> None:
+        """Record the failure of one run and report it to the caller."""
+        failure = RunFailure(exc, state)
 
-def _next_run_state(
+        # The next queued run can start before the consumer of a stream reads the
+        # failure, so the stream keeps its own.
+        self._run_failure = failure
+        if not isinstance(active_input.completion, Future):
+            active_input.completion.run_failure = failure
+
+        _fail_queued_input(active_input, exc)
+
+    def _next_state(self, run_input: RunInput) -> RunState:
+        """Build the private working state for one input."""
+        return next_run_state(
+            self._run_state,
+            run_input,
+            initial_instructions=self._descriptor.instructions,
+        )
+
+
+def next_run_state(
     current_state: RunState | None,
     run_input: RunInput,
     *,

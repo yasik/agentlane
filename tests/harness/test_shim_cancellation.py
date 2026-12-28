@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import suppress
 from contextvars import ContextVar, Token
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -161,6 +161,10 @@ class _ObserverJoinToken(CancellationToken):
         super().__init__()
         self.observing = asyncio.Event()
         self.joining = asyncio.Event()
+
+    def child(self) -> Self:
+        # Give the run this token, so that the test can observe its waits.
+        return self
 
     async def wait_cancelled(self) -> None:
         self.observing.set()
@@ -552,6 +556,32 @@ async def test_cancelled_drain_resolves_active_and_queued_streams_and_can_restar
 
     assert calls.count("blocked:end") == 2
     await _assert_no_task_leaks(before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stream", "events"])
+async def test_closed_low_level_stream_does_not_cancel_the_token_of_its_caller(
+    mode: _RunMode,
+) -> None:
+    token = CancellationToken()
+    agent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="fixture",
+            model=StreamingSequenceModel([make_assistant_response("must not run")]),
+        ),
+    )
+    enqueue = (
+        agent.enqueue_input_stream if mode == "stream" else agent.enqueue_input_events
+    )
+    stream = await enqueue("test", cancellation_token=token)
+
+    await stream.aclose()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stream.result()
+    assert not token.is_cancelled
 
 
 @pytest.mark.asyncio

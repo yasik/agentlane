@@ -22,7 +22,7 @@ from agentlane.runtime import (
 )
 
 from .._agent import Agent as RuntimeAgent
-from .._cancellation import cancel_task_callback, cancellation_relay_task
+from .._cancellation import cancel_task_callback
 from .._events import RunEventStream
 from .._hooks import RunnerHooks
 from .._json_file_state_store import JsonFileStateStore
@@ -400,14 +400,9 @@ class DefaultAgent(AgentBase):
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
         """Execute one primary-line run with live model streaming."""
-        stream_token = CancellationToken()
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=stream_token,
-        )
+        # The end of the stream must not cancel other work of the caller.
+        stream_token = (cancellation_token or CancellationToken()).child()
         stream = RunStream(on_close=stream_token.cancel)
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         stream_task = asyncio.create_task(
             self._run_stream_task(
@@ -429,14 +424,9 @@ class DefaultAgent(AgentBase):
         cancellation_token: CancellationToken | None = None,
     ) -> RunEventStream:
         """Execute one primary-line run with high-level run events."""
-        stream_token = CancellationToken()
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=stream_token,
-        )
+        # The end of the stream must not cancel other work of the caller.
+        stream_token = (cancellation_token or CancellationToken()).child()
         stream = RunEventStream(on_close=stream_token.cancel)
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         stream_task = asyncio.create_task(
             self._run_events_task(

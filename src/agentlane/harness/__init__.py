@@ -32,6 +32,7 @@ from ._model_call_limit import ModelCallLimit
 from ._run import (
     ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX,
     LiveRunStateView,
+    RunFailure,
     RunHistoryItem,
     RunInput,
     RunInstructions,
@@ -94,6 +95,7 @@ __all__ = [
     "RunEventStream",
     "RunHandoffEndEvent",
     "RunHandoffStartEvent",
+    "RunFailure",
     "RunHistoryItem",
     "RunInput",
     "RunInstructions",

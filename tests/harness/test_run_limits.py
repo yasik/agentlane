@@ -136,6 +136,7 @@ async def test_turn_limit_starts_again_for_a_resumed_state() -> None:
 
     # The limit must also start again when a different agent resumes the state.
     resumed = DefaultAgent(descriptor=descriptor, runner=Runner(max_turns=2))
+    first.run_state.history.append("second")
     result = await resumed.run(first.run_state)
 
     assert result.final_output == "done"
@@ -169,9 +170,8 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
     assert len(model.calls) == 1 + 3
     assert isinstance(errors.errors[0], MaxTurnsExceededError)
 
-    # An agent that handed off must still find the error of its target.
-    if not streaming:
-        assert errors.errors[1].__cause__ is errors.errors[0]
+    # An agent that handed off reports the error of its target.
+    assert all(error is errors.errors[0] for error in errors.errors)
 
 
 @pytest.mark.asyncio

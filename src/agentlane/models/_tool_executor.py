@@ -69,6 +69,7 @@ class ToolExecutor:
         cancellation_token: CancellationToken | None = None,
         on_tool_start: ToolStartCallback | None = None,
         on_tool_end: ToolEndCallback | None = None,
+        on_tool_message: Callable[[dict[str, Any]], None] | None = None,
         context: Mapping[str, ToolExecutionContext] | None = None,
         tracing: ModelTracing = ModelTracing.DISABLED,
     ) -> list[dict[str, Any]]:
@@ -89,6 +90,9 @@ class ToolExecutor:
             on_tool_end: Optional callback fired after one tool invocation
                 finishes, raises, or exhausts timeout retries. Parallel calls
                 fire it in completion order.
+            on_tool_message: Optional callback that gets the result message of one
+                tool before `on_tool_end`. The caller can keep it if a later callback
+                or a parallel call raises.
             context: Optional per-tool-call framework context keyed by tool
                 call id.
             tracing: Tracing mode for the tool-call spans. The harness runner
@@ -113,7 +117,11 @@ class ToolExecutor:
             try:
                 args = _parse_arguments(tool, call)
             except _InvalidArgumentsError as exc:
-                return self._adapter.format_error(call.id, function_name, str(exc))
+                message = self._adapter.format_error(call.id, function_name, str(exc))
+                if on_tool_message is not None:
+                    on_tool_message(message)
+
+                return message
 
             with function_span(
                 name=function_name,
@@ -145,14 +153,18 @@ class ToolExecutor:
                 if tracing.include_data():
                     span.span_data.output = completion.text
 
+                format_message = (
+                    self._adapter.format_error
+                    if completion.failed
+                    else self._adapter.format_success
+                )
+                message = format_message(call.id, function_name, completion.text)
+                if on_tool_message is not None:
+                    on_tool_message(message)
+
                 await _maybe_await(on_tool_end, call, completion.result)
 
-            if completion.failed:
-                return self._adapter.format_error(
-                    call.id, function_name, completion.text
-                )
-
-            return self._adapter.format_success(call.id, function_name, completion.text)
+            return message
 
         if tools.parallel_tool_calls and len(tool_calls) > 1:
             return await gather_or_cancel(run_call(call) for call in tool_calls)

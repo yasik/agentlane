@@ -403,8 +403,8 @@ because it can contain ephemeral messages.
 
 `turn_count` counts turns _started_, not completed: the runner increments it at
 the start of each turn, before shims prepare the turn and before the model is
-called. While turn N is being prepared or executed, `turn_count` is `N`, so the
-first turn observes `turn_count == 1`. A later run of the same conversation
+called. A turn whose preparation fails does not count. While turn N is being
+prepared or executed, `turn_count` is `N`, so the first turn observes `turn_count == 1`. A later run of the same conversation
 continues the count, so after a run finishes, `RunResult.turn_count` is the
 total number of turns of all completed runs so far.
 Gate first-turn logic on `turn_count == 1` rather than reading it as a
@@ -494,7 +494,10 @@ returns.
 When the child run fails, the tool result names the error and returns the
 child's partial work, so the caller model can retry, reassign, or stop. For the
 result format, see [Failed helper runs](./tools/agent.md#failed-helper-runs).
-A failed handoff raises an error, because the original agent does not resume.
+
+A failed handoff ends the run with the original error, because the first agent does not
+resume. If the arguments of a handoff are invalid, control does not transfer. The model
+gets the validation error and can correct the call.
 
 The first-party base `agent` tool is the generic spawned-helper form of this
 pattern. It accepts a one-word logging/tracing `name` plus a complete `task`
@@ -563,10 +566,11 @@ run events on `is_root`.
 When a run raises, including a cancelled run, the harness calls
 `on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
 `state` is the run's working state at the failure: the messages and responses
-that the run produced before the error. The harness discards that state after
-the hooks return, so copy what you keep. A failed delegated run reaches this
-hook with the child task, so you can keep a failed helper's history. An error
-that the hook raises does not replace the run error.
+that the run produced before the error. Each tool call that did not finish has an
+error as its result, so a later run can continue the state. The harness discards the
+state after the hooks return, so copy what you keep. A failed delegated run
+reaches this hook with the child task, so you can keep a failed helper's
+history. An error that the hook raises does not replace the run error.
 
 When a run starts more model turns than `max_turns` allows, the runner raises
 `MaxTurnsExceededError`, a `RuntimeError` subclass exported from

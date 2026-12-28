@@ -9,7 +9,14 @@ from agentlane.models.run import RunContext
 
 from .._cancellation import raise_cleanup_errors
 from .._hooks import RunnerHooks
-from .._run import RunHistoryItem, RunResult, RunState, copy_history_item
+from .._run import (
+    RunHistoryItem,
+    RunInstructions,
+    RunResult,
+    RunState,
+    copy_history_item,
+    copy_instructions,
+)
 from ._base import (
     BoundShim,
     DelegatingShim,
@@ -47,7 +54,7 @@ class BoundShimManager:
         self._sessions = sessions
         self._definitions = definitions
         self._started_sessions: list[BoundShim] = []
-        self._original_history: list[RunHistoryItem] | None = None
+        self._original_turn: tuple[RunInstructions, list[RunHistoryItem]] | None = None
         self._runner_hooks = _collect_runner_hooks(sessions)
 
     @classmethod
@@ -99,10 +106,13 @@ class BoundShimManager:
     ) -> None:
         """Let bound shims mutate the prepared turn in order."""
 
-        # Keep an independent history copy until all transforms and validators
-        # succeed. This rollback covers history, not shim state or tool effects.
-        original_history = [copy_history_item(item) for item in turn.run_state.history]
-        self._original_history = original_history
+        # Keep independent copies until all transforms and validators succeed. This
+        # rollback does not cover shim state, because tools of an earlier turn can
+        # write it at the same time.
+        self._original_turn = (
+            copy_instructions(turn.run_state.instructions),
+            [copy_history_item(item) for item in turn.run_state.history],
+        )
         try:
             for session in self._sessions:
                 await session.prepare_turn(turn)
@@ -115,11 +125,9 @@ class BoundShimManager:
                 for session in self._sessions:
                     await session.prepare_request(turn)
             else:
-                self._original_history = None
+                self._original_turn = None
         except BaseException as error:
-            # The snapshot is already private; transfer it instead of copying it.
-            turn.run_state.history = original_history
-            self._original_history = None
+            self.roll_back(turn.run_state)
             if prepare_request:
                 await self._notify_request_prepared(turn, [], error)
             raise
@@ -143,18 +151,29 @@ class BoundShimManager:
             for session in self._sessions:
                 await session.validate_request(turn, transformed_messages)
         except BaseException as error:
-            if self._original_history is not None:
-                # A failed final request must not persist a partial replacement,
-                # including when cancellation interrupts preparation.
-                turn.run_state.history = self._original_history
+            # A failed final request must not persist a partial replacement,
+            # including when cancellation interrupts preparation.
+            self.roll_back(turn.run_state)
             await self._notify_request_prepared(turn, transformed_messages, error)
             raise
         finally:
-            self._original_history = None
+            self._original_turn = None
 
         await self._notify_request_prepared(turn, transformed_messages, None)
 
         return transformed_messages
+
+    def roll_back(self, state: RunState) -> None:
+        """Undo a turn whose request was not accepted, if there is one."""
+        if self._original_turn is None:
+            return
+
+        state.instructions, state.history = self._original_turn
+        self._original_turn = None
+
+        # The run loop counted this turn before its preparation. A later run must
+        # prepare the same turn again, with the instructions of a first turn.
+        state.turn_count -= 1
 
     async def _notify_request_prepared(
         self,

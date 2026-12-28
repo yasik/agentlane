@@ -7,6 +7,7 @@ import pytest
 from agentlane.harness import AgentDescriptor, RunHistoryItem, RunState, Task
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
+    DEFAULT_COMPACTION_PROMPT,
     CompactionError,
     CompactionReport,
     CompactionRequest,
@@ -348,8 +349,9 @@ async def test_compaction_shim_runs_default_compactor_when_no_compactor_is_suppl
     await bound.prepare_request(turn)
 
     assert len(model.calls) == 1
-    assert model.calls[0][1]["content"] == "Base instruction [t=1]"
-    assert model.calls[0][2:] == history[:1]
+    assert model.calls[0][0]["content"] == "Base instruction [t=1]"
+    assert model.calls[0][1:-1] == history[:1]
+    assert model.calls[0][-1] == {"role": "user", "content": DEFAULT_COMPACTION_PROMPT}
     assert is_summary_item(turn.run_state.history[0])
     assert turn.run_state.history[1:] == history[-4:]
 

@@ -103,9 +103,11 @@ class DefaultCompactor:
             request.instructions,
             preservation.summary_input,
         )
-        summarizer_messages.insert(
-            0,
-            {"role": MessageRole.SYSTEM.value, "content": self._config.prompt},
+
+        # Put the prompt last, because many models reject a request that ends with an
+        # assistant message.
+        summarizer_messages.append(
+            {"role": MessageRole.USER.value, "content": self._config.prompt}
         )
         _raise_if_summarizer_request_overflows(
             messages=summarizer_messages,

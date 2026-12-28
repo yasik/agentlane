@@ -163,12 +163,14 @@ async def test_default_compactor_summarizes_old_head_and_retains_recent_tail() -
     result = await compactor.compact(_request(history, model))
 
     assert len(model.calls) == 1
-    assert model.calls[0][0] == {
-        "role": "system",
+    assert model.calls[0][0] == {"role": "system", "content": "Base instruction."}
+    assert model.calls[0][1:-1] == history[:3]
+
+    # Many models reject a request that ends with an assistant message.
+    assert model.calls[0][-1] == {
+        "role": "user",
         "content": DEFAULT_COMPACTION_PROMPT,
     }
-    assert model.calls[0][1] == {"role": "system", "content": "Base instruction."}
-    assert model.calls[0][2:] == history[:3]
     assert model.call_args == [{"max_tokens": 64}]
     assert model.call_tools == [None]
 
@@ -441,7 +443,7 @@ async def test_default_compactor_retains_tool_call_round_trip_atomically() -> No
 
     assert result.history[1:] == [tool_response, tool_result]
     assert result.dropped_items == tuple(history[:3])
-    assert model.calls[0][2:] == history[:3]
+    assert model.calls[0][1:-1] == history[:3]
 
 
 @pytest.mark.asyncio
@@ -558,7 +560,7 @@ async def test_default_compactor_recompacts_prior_summary_with_one_fresh_block()
 
     result = await compactor.compact(_request(history, model))
 
-    assert model.calls[0][2:] == provider_messages(
+    assert model.calls[0][1:-1] == provider_messages(
         [prior_summary, {"role": "user", "content": "fresh older turn [t=4]"}]
     )
     assert result.dropped_items == tuple(history[:-1])
@@ -611,7 +613,7 @@ async def test_default_compactor_recompacts_oversized_prior_summary_when_trigger
 
     result = await compactor.compact(_request(history, model, context_window=14))
 
-    assert model.calls[0][2:] == provider_messages([prior_summary])
+    assert model.calls[0][1:-1] == provider_messages([prior_summary])
     assert result.dropped_items == (prior_summary,)
     assert result.history[1:] == history[-1:]
 

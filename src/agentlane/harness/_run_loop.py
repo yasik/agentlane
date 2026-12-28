@@ -15,6 +15,7 @@ from strenum import LowercaseStrEnum
 
 from agentlane.messaging import AgentId
 from agentlane.models import (
+    Message,
     MessageDict,
     MessageRole,
     Model,
@@ -53,6 +54,7 @@ from ._constants import (
     DEFAULT_HANDOFF_AGENT_DESCRIPTION,
     DEFAULT_HANDOFF_AGENT_NAME,
     MISSING_MODEL_CHOICE,
+    MISSING_TOOL_CALL_RESULT,
 )
 from ._errors import MaxTurnsExceededError
 from ._events import (
@@ -62,7 +64,7 @@ from ._events import (
 )
 from ._handoff import (
     DefaultAgentToolInput,
-    DelegatedRunCapture,
+    DelegatedTaskInput,
     DelegationKind,
     default_handoff_task_message,
     default_handoff_tool_result,
@@ -375,6 +377,12 @@ class RunLoop:
         self.tool_call_counts: dict[str, int] = {}
         self.tool_round_trips = 0
         self.pending_calls: dict[str, _PendingToolCall] = {}
+
+        # Keep finished work that is not in the history yet, in case the run fails.
+        self.unsaved_calls: list[ToolCall] = []
+        self.unsaved_results: dict[str, MessageDict] = {}
+        self.unsaved_input: list[MessageDict] = []
+
         self._request_messages: list[MessageDict] = []
         self.inherited_turn: PreparedTurn | None = None
 
@@ -442,9 +450,21 @@ class RunLoop:
     async def _run_turns(
         self, model: Model[ModelResponse], span: Span[Any]
     ) -> RunResult:
-        while True:
-            turn = await self._prepare_turn()
+        turn = await self._prepare_turn()
 
+        # A run can fail after its answer, for example in its cleanup. If no shim added
+        # input, the next run returns that answer: the model has no more work, and many
+        # models reject a conversation that ends with their own answer.
+        answer = _final_answer(self.state)
+        if answer is not None:
+            if self.shims is not None:
+                self.shims.roll_back(self.state)
+            else:
+                self.state.turn_count -= 1
+
+            return self._result(answer.content)
+
+        while True:
             # Time the model call and keep its span as the parent for later tools.
             model_span = generation_span(
                 parent=span, disabled=model.tracing.is_disabled()
@@ -454,15 +474,22 @@ class RunLoop:
             if result is not None:
                 return result
 
+            turn = await self._prepare_turn()
+
     async def _prepare_turn(self) -> PreparedTurn:
-        self.state.turn_count += 1
+        # A cancelled run must not count a turn that no shim prepares.
+        if self.cancellation_token is not None and self.cancellation_token.is_cancelled:
+            raise asyncio.CancelledError
+
         if (
             self.max_turns is not None
-            and self.state.turn_count - self.run_start_turn > self.max_turns
+            and self.state.turn_count - self.run_start_turn >= self.max_turns
         ):
             raise MaxTurnsExceededError(
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
+
+        self.state.turn_count += 1
 
         # Build this turn from the agent's configured defaults.
         turn = PreparedTurn(
@@ -625,7 +652,16 @@ class RunLoop:
             )
 
         message = response.choices[0].message
-        tool_calls = cast(list[ToolCall], list(message.tool_calls or []))
+        tool_calls: list[ToolCall] = []
+        for call in message.tool_calls or []:
+            if not isinstance(call, ToolCall):
+                raise _model_behavior_error(
+                    "Runner received a tool call that is not a function call.",
+                    raw_response=response,
+                )
+
+            tool_calls.append(call)
+
         normal_calls = self._normal_tool_calls(
             tool_calls, completed.required_tool_call_ids, response
         )
@@ -665,6 +701,8 @@ class RunLoop:
         if transition[0] is not _NextStep.HANDOFF:
             self.state.history.append(response)
             self.state.history.extend(completed.input_messages or [])
+            self.unsaved_calls.clear()
+            self.unsaved_input.clear()
 
             # Mirror the input the provider already accepted for its successor.
             # Only committed output and delivered steering extend that input.
@@ -710,12 +748,12 @@ class RunLoop:
             case _NextStep.WAIT_FOR_TOOLS, _:
                 # Deliver outstanding results before accepting a final answer.
                 async with cancellation_scope(self.cancellation_token):
-                    self.state.history.extend(
-                        await _ready_tool_messages(
-                            self.pending_calls,
-                            completed.required_tool_call_ids,
-                        )
+                    messages = await _ready_tool_messages(
+                        self.pending_calls,
+                        completed.required_tool_call_ids,
                     )
+
+                self._save_tool_messages(messages)
 
             case _NextStep.FINISH, _:
                 # Only a final assistant message can become the run result.
@@ -725,16 +763,18 @@ class RunLoop:
                         raw_response=response,
                     )
 
-                # Ephemeral context ends with the run, so the result state
-                # excludes it.
-                return RunResult(
-                    final_output=message.content,
-                    responses=list(self.state.responses),
-                    turn_count=self.state.turn_count,
-                    run_state=durable_run_state(self.state),
-                )
+                return self._result(message.content)
 
         return None
+
+    def _result(self, final_output: object) -> RunResult:
+        # Ephemeral context ends with the run, so the result state excludes it.
+        return RunResult(
+            final_output=final_output,
+            responses=list(self.state.responses),
+            turn_count=self.state.turn_count,
+            run_state=durable_run_state(self.state),
+        )
 
     def _next_step(
         self,
@@ -789,7 +829,9 @@ class RunLoop:
         response: ModelResponse,
         call: ToolCall,
         definition: HandoffTool | DefaultHandoffTool,
-    ) -> RunResult:
+    ) -> RunResult | None:
+        """Transfer control, or return `None` if the model must correct the call."""
+
         # Complete steering and tool delivery before transferring control.
         if completed.continuation is not None:
             raise _model_behavior_error(
@@ -802,10 +844,29 @@ class RunLoop:
                 raw_response=response,
             )
 
+        # Return argument errors to the model so that it can correct the call.
+        try:
+            parsed_input = _parse_delegated_tool_args(
+                tool_call=call,
+                args_model=definition.args_type(),
+            )
+        except ModelBehaviorError as exc:
+            self.tool_round_trips += 1
+            self.state.history.append(response)
+            self.state.history.append(
+                _tool_result_message(
+                    tool_call=call,
+                    tool_name=definition.name,
+                    content=f"Error: {exc}",
+                )
+            )
+            return None
+
         return await self._execute_handoff(
             response=response,
             handoff_call=call,
             tool_definition=definition,
+            parsed_input=parsed_input,
             tools=tools,
         )
 
@@ -848,11 +909,57 @@ class RunLoop:
             )
 
         # Commit tool outputs together before reporting the end of the round.
-        self.state.history.extend(messages)
+        self._save_tool_messages(messages)
         if self.run_events is not None:
             self.run_events.state_snapshot(
                 RunStateSnapshotBoundary.TOOL_ROUND_END, self.state
             )
+
+    def _keep_result(self, message: MessageDict) -> None:
+        """Keep one tool result until its round is in the history."""
+        self.unsaved_results[str(message["tool_call_id"])] = message
+
+    def _save_tool_messages(self, messages: list[MessageDict]) -> None:
+        """Add tool results to the history."""
+        self.state.history.extend(messages)
+
+        # Some providers use a call ID again in a later turn.
+        for message in messages:
+            self.unsaved_results.pop(str(message["tool_call_id"]), None)
+
+    def _save_unfinished_turn(self) -> None:
+        """Save the work of a failed run that is not in the history yet.
+
+        Models reject a conversation that has a tool call without a result, so each
+        call gets one. A later run can then continue the conversation.
+        """
+
+        # A stream can break after it started async tools and before its response.
+        # Save their calls, so that the next run does not start the same work again.
+        if self.unsaved_calls:
+            self.state.history.append(
+                {
+                    "role": MessageRole.ASSISTANT.value,
+                    "tool_calls": [
+                        call.model_dump(mode="json", exclude_none=True)
+                        for call in self.unsaved_calls
+                    ],
+                }
+            )
+
+        calls = [*_unanswered_tool_calls(self.state.history), *self.unsaved_calls]
+        for call in calls:
+            self.state.history.append(
+                self.unsaved_results.get(call.id)
+                or _tool_result_message(
+                    tool_call=call,
+                    tool_name=call.function.name or "",
+                    content=MISSING_TOOL_CALL_RESULT,
+                )
+            )
+
+        # The model got this steering input, so the next run must also have it.
+        self.state.history.extend(self.unsaved_input)
 
     def _dispatch_async_call(
         self,
@@ -896,6 +1003,7 @@ class RunLoop:
 
         # Count the call before starting it; do not retry work after a timeout.
         self.tool_call_counts[name] = self.tool_call_counts.get(name, 0) + 1
+        self.unsaved_calls.append(call)
         self.pending_calls[call.id] = _PendingToolCall(
             call,
             asyncio.create_task(
@@ -928,9 +1036,15 @@ class RunLoop:
         result: RunResult | None,
         run_error: BaseException | None,
     ) -> None:
-        # Remove run-scoped context first, so end-of-run shims, events, and
-        # hooks see the same history that the lifecycle commits.
+        # A turn that was prepared but not sent must not remain.
+        if run_error is not None and self.shims is not None:
+            self.shims.roll_back(self.state)
+
+        # Then remove run-scoped context, so end-of-run shims, events, and hooks
+        # see the same history that the lifecycle commits.
         self.state.history = without_ephemeral_messages(self.state.history)
+        if run_error is not None:
+            self._save_unfinished_turn()
 
         # Attempt every cleanup step even if an earlier step fails.
         cleanup_errors: list[BaseException] = []
@@ -1111,6 +1225,7 @@ class RunLoop:
                     and event.response is not None
                 ):
                     completed_event = event
+                    self.unsaved_input = list(event.input_messages or [])
 
         # Validate the terminal contract before returning concrete values to the loop.
         if completed_event is None or completed_event.response is None:
@@ -1217,6 +1332,7 @@ class RunLoop:
                     ended_call,
                     result,
                 ),
+                on_tool_message=self._keep_result,
                 context={tool_call.id: context},
                 tracing=self.model.tracing,
                 parent_span=parent_span,
@@ -1248,11 +1364,14 @@ class RunLoop:
                 args_model=tool_definition.args_type(),
             )
         except ModelBehaviorError as exc:
-            return _tool_result_message(
+            message = _tool_result_message(
                 tool_call=tool_call,
                 tool_name=tool_definition.name,
                 content=f"Error: {exc}",
             )
+            self._keep_result(message)
+
+            return message
 
         # Hooks see only calls with valid arguments, as for normal tools.
         await self.hooks.on_tool_call_start(self.agent, tool_call)
@@ -1272,13 +1391,16 @@ class RunLoop:
                 parsed_input=parsed_input,
             )
 
-        await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
-
-        return _tool_result_message(
+        # Keep the result first, because the hook can fail.
+        message = _tool_result_message(
             tool_call=tool_call,
             tool_name=tool_definition.name,
             content=delegated_result,
         )
+        self._keep_result(message)
+        await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
+
+        return message
 
     async def _execute_handoff(
         self,
@@ -1286,6 +1408,7 @@ class RunLoop:
         response: ModelResponse,
         handoff_call: ToolCall,
         tool_definition: HandoffTool | DefaultHandoffTool,
+        parsed_input: DelegatedTaskInput,
         tools: Tools,
     ) -> RunResult:
         """Transfer control to another agent and return its final result.
@@ -1294,10 +1417,6 @@ class RunLoop:
         model events through the same callback; without it the child runs to
         completion via runtime messaging.
         """
-        parsed_input = _parse_delegated_tool_args(
-            tool_call=handoff_call,
-            args_model=tool_definition.args_type(),
-        )
 
         # Resolve the child model and configuration before transferring state.
         if isinstance(tool_definition, HandoffTool):
@@ -1368,45 +1487,44 @@ class RunLoop:
             handoff_descriptor.instructions
         )
 
-        # Let the next agent count its turns from the start of this run.
         recipient = delegated_agent_id(
             self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
         )
+        child = self.agent_delivery.bind_child(
+            recipient=recipient,
+            descriptor=handoff_descriptor,
+            parent_tools=self.runner_task.base_tools,
+        )
+
+        # Let the next agent count its turns from the start of this run.
         run_start_turns = self.agent_delegation.run_start_turns
         run_start_turns[recipient] = self.run_start_turn
 
         # Deliver through the runtime, forwarding events and controls for streamed runs.
         try:
             if self.emit is None:
-                capture = DelegatedRunCapture(recipient)
-                outcome = await self.agent_delivery.send(
-                    recipient=recipient,
-                    descriptor=handoff_descriptor,
-                    run_input=transferred_state,
-                    parent_tools=self.runner_task.base_tools,
-                    extra_hooks=capture,
-                )
-                handoff_result = require_handoff_result(outcome, capture.failure)
+                outcome = await self.agent_delivery.send(child, transferred_state)
+                handoff_result = require_handoff_result(outcome, child.run_failure)
             else:
-                handoff_result = await self.agent_delivery.stream_handoff(
-                    recipient=recipient,
-                    parent_tools=self.runner_task.base_tools,
-                    descriptor=handoff_descriptor,
-                    transferred_state=transferred_state,
+                handoff_result = await self.agent_delivery.stream(
+                    child,
+                    transferred_state,
                     emit=self.emit,
                     control_stream=self.control_stream,
                 )
+        except BaseException:
+            # The child has control, so a failed run also keeps the child's work. The
+            # child can also finish before the delivery of its result fails.
+            failure = child.run_failure
+            child_state = failure.state if failure else child.run_state
+            self._adopt_state(child_state or transferred_state)
+            raise
         finally:
             del run_start_turns[recipient]
 
-        # Adopt the child state so parent cleanup observes the final handoff outcome.
+        # Parent cleanup must observe the final handoff outcome.
         if handoff_result.run_state is not None:
-            child_state = handoff_result.run_state
-            self.state.instructions = copy_instructions(child_state.instructions)
-            self.state.history = list(child_state.history)
-            self.state.responses = list(child_state.responses)
-            self.state.shim_state = copy_shim_state(child_state.shim_state)
-            self.state.turn_count = child_state.turn_count
+            self._adopt_state(handoff_result.run_state)
 
         if self.run_events is not None:
             self.run_events.handoff_end(
@@ -1421,6 +1539,14 @@ class RunLoop:
         )
 
         return handoff_result
+
+    def _adopt_state(self, child_state: RunState) -> None:
+        """Continue with the conversation of the agent that got control."""
+        self.state.instructions = copy_instructions(child_state.instructions)
+        self.state.history = list(child_state.history)
+        self.state.responses = list(child_state.responses)
+        self.state.shim_state = copy_shim_state(child_state.shim_state)
+        self.state.turn_count = child_state.turn_count
 
     async def _run_delegated_sub_agent(
         self,
@@ -1517,20 +1643,17 @@ class RunLoop:
     ) -> str:
         """Run one agent-as-tool child and render its result or failure."""
 
-        # Capture a child failure at its source, where the error type and the
-        # partial state still exist.
-        capture = DelegatedRunCapture(recipient)
-
         # Use runtime delivery so child registration and lifecycle stay centralized.
-        outcome = await self.agent_delivery.send(
+        child = self.agent_delivery.bind_child(
             recipient=recipient,
             descriptor=descriptor,
-            run_input=run_input,
             parent_tools=self.runner_task.base_tools,
-            extra_hooks=capture,
         )
+        outcome = await self.agent_delivery.send(child, run_input)
 
-        return delegated_result_text(outcome, capture.failure)
+        # The outcome has only the text of an error. The child has the error itself
+        # and its partial state.
+        return delegated_result_text(outcome, child.run_failure)
 
 
 def _resolved_child_descriptor(
@@ -1614,6 +1737,40 @@ def _tool_result_message(
         "name": tool_name,
         "content": normalize_message_content(content),
     }
+
+
+def _unanswered_tool_calls(history: Sequence[RunHistoryItem]) -> list[ToolCall]:
+    """Return the tool calls of model responses that have no result."""
+
+    # Compare in order, because some providers use a call ID again in a later turn.
+    unanswered: dict[str, ToolCall] = {}
+    for item in history:
+        if isinstance(item, ModelResponse) and item.choices:
+            calls = cast(list[ToolCall], item.choices[0].message.tool_calls or [])
+            unanswered.update((call.id, call) for call in calls)
+        elif isinstance(item, dict):
+            unanswered.pop(str(item.get("tool_call_id")), None)
+
+    return list(unanswered.values())
+
+
+def _final_answer(state: RunState) -> Message | None:
+    """Return the final answer of the model if the conversation ends with it."""
+    response = state.responses[-1] if state.responses else None
+    if response is None or not response.choices:
+        return None
+
+    message = response.choices[0].message
+    if message.tool_calls:
+        return None
+
+    # A state from a store has the response as a plain message, so compare the content.
+    if render_request_messages(None, state.history[-1:]) != render_request_messages(
+        None, [response]
+    ):
+        return None
+
+    return message
 
 
 def _shim_manager(agent: Task) -> BoundShimManager | None:

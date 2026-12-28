@@ -81,6 +81,12 @@ MISSING_MODEL_CHOICE = (
 CHANGED_TOOL_CALL_ARGUMENTS = "Repeated call ID changed its arguments."
 """Used in model-behavior errors when a repeated call ID changes its arguments."""
 
+MISSING_TOOL_CALL_RESULT = (
+    "No result: the run was interrupted during this call. The tool may have run. "
+    "You can call it again if that is safe."
+)
+"""Recorded for each tool call that has no result when a run fails."""
+
 INVALID_DIRECTORY_ENTRY = "Directory entries must contain one child name"
 """Used in errors when a directory entry is not a single normalized child name."""
 

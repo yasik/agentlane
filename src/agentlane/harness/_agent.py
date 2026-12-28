@@ -26,7 +26,7 @@ from ._lifecycle import (
     DefaultHandoffTool,
     HandoffTool,
 )
-from ._run import RunHistoryItem, RunInput, RunResult, RunState
+from ._run import RunFailure, RunHistoryItem, RunInput, RunResult, RunState
 from ._runner import Runner
 from ._stream import RunStream
 from ._task import Task
@@ -183,6 +183,11 @@ class Agent(Task):
     def run_state(self) -> RunState | None:
         """Return a snapshot of the current resumable run state."""
         return self._lifecycle.run_state_snapshot()
+
+    @property
+    def run_failure(self) -> RunFailure | None:
+        """Return the error and the conversation of the last run if it failed."""
+        return self._lifecycle.run_failure
 
     async def _enqueue_input(
         self,

@@ -343,7 +343,7 @@ def create_peer(
 
 
 class _PeerCapture(RunnerHooks):
-    """Keep the outcome of one peer, which a failed agent run discards.
+    """Keep the outcome of one peer, also when the swarm stops it.
 
     Agents that the peer starts also use these hooks. Only the peer itself has
     no parent task.
@@ -363,19 +363,9 @@ class _PeerCapture(RunnerHooks):
         if task.parent_task_id is not None:
             return
 
-        # A failed handoff has the error of its target as the cause. An error can
-        # also be its own cause, so stop at an error that is already in the list.
-        causes: list[BaseException] = []
-        cause: BaseException | None = error
-        while cause is not None and cause not in causes:
-            causes.append(cause)
-            cause = cause.__cause__
-
-        self.limit_reached = any(
-            isinstance(cause, (MaxTurnsExceededError, ModelCallLimitError))
-            for cause in causes
+        self.limit_reached = isinstance(
+            error, (MaxTurnsExceededError, ModelCallLimitError)
         )
-
         self.error = error
         self.state = copy_run_state(state)
 

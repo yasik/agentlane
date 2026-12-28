@@ -179,6 +179,17 @@ class RunResult:
         return cast(RunResultRecord, serialize_value(self))
 
 
+@dataclass(frozen=True, slots=True)
+class RunFailure:
+    """Failure of one run."""
+
+    error: BaseException
+    """Exception that ended the run."""
+
+    state: RunState
+    """Conversation at the failure. A later run can continue it."""
+
+
 @overload
 def copy_run_state(run_state: RunState) -> RunState: ...
 

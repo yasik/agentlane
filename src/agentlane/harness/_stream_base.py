@@ -7,7 +7,7 @@ from typing import Any, Self, cast
 
 from agentlane.models import SteeringInput, SteeringReceipt
 
-from ._run import RunResult
+from ._run import RunFailure, RunResult
 
 
 class BaseRunStream[T](AsyncIterator[T]):
@@ -26,6 +26,9 @@ class BaseRunStream[T](AsyncIterator[T]):
         )
         self._closed = False
         self._cleaned_up = False
+        self.run_failure: RunFailure | None = None
+        """Error and conversation of the run, if the run of this stream failed."""
+
         self._end_sentinel = end_sentinel
         self._on_close = on_close
         self._cleanup_callbacks: list[Callable[[], None]] = []
@@ -53,6 +56,11 @@ class BaseRunStream[T](AsyncIterator[T]):
         if item is self._end_sentinel:
             raise StopAsyncIteration
         if isinstance(item, BaseException):
+            # The consumer gets the error here, so asyncio must not report it as lost.
+            # A cancelled `result()` call also cancels the future.
+            if not self._result_future.cancelled():
+                self._result_future.exception()
+
             raise item
         return cast(T, item)
 

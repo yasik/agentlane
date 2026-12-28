@@ -55,9 +55,10 @@ class RunnerHooks:
         Args:
             task: Harness task or agent whose run failed.
             state: Working run state at the failure. It holds the messages and
-                responses that the run produced before the error. The harness
-                discards this state after the hooks return, so copy the values
-                that you keep.
+                responses that the run produced before the error. The tool
+                calls of an unfinished round have an error as their result.
+                The harness discards this state after the hooks return, so
+                copy the values that you keep.
             error: Exception that ended the run.
         """
         _ = task

@@ -7,9 +7,9 @@ from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import ModelStreamEvent, Tools
 from agentlane.runtime import CancellationToken, RuntimeEngine
 
-from ._hooks import RunnerHooks, coerce_runner_hooks
+from ._hooks import RunnerHooks
 from ._lifecycle import AgentDescriptor, LifecycleRunner
-from ._run import RunInput, RunResult, RunState
+from ._run import RunInput, RunResult
 from ._stream import RunStream
 from ._stream_base import BaseRunStream
 from ._task import Task
@@ -46,53 +46,19 @@ class AgentDelivery:
         self.cancellation_token = cancellation_token
         self.child_hooks = child_hooks
 
-    async def send(
+    def bind_child(
         self,
         *,
         recipient: AgentId,
         descriptor: AgentDescriptor,
-        run_input: RunInput,
         parent_tools: Tools | None,
-        extra_hooks: RunnerHooks | None = None,
-    ) -> DeliveryOutcome:
-        """Create the child agent and deliver input through runtime messaging.
-
-        ``extra_hooks`` run for this child only. They run before the inherited run
-        hooks, because a hook that raises stops the hooks after it.
-        """
+    ) -> Task:
+        """Create the child agent under its own id."""
 
         # Bind this child to its own id. Parallel children share a runtime type,
         # so a factory for the type would give each one the last descriptor.
-        type(self.agent).bind(
+        return type(self.agent).bind(
             self._runtime(),
-            recipient,
-            runner=self.runner,
-            descriptor=descriptor,
-            parent_tools=parent_tools,
-            hooks=coerce_runner_hooks(extra_hooks, self.child_hooks),
-            parent_task_id=self.agent.id,
-        )
-
-        return await self.agent.send_message(
-            run_input,
-            recipient=recipient,
-            cancellation_token=self.cancellation_token,
-        )
-
-    async def stream_handoff(
-        self,
-        *,
-        recipient: AgentId,
-        parent_tools: Tools | None,
-        descriptor: AgentDescriptor,
-        transferred_state: RunState,
-        emit: Callable[[ModelStreamEvent], None],
-        control_stream: BaseRunStream[Any] | None,
-    ) -> RunResult:
-        """Transfer the run locally to another agent and stream its events."""
-        runtime = self._runtime()
-        bound_agent = type(self.agent).bind(
-            runtime,
             recipient,
             runner=self.runner,
             descriptor=descriptor,
@@ -100,15 +66,33 @@ class AgentDelivery:
             hooks=self.child_hooks,
             parent_task_id=self.agent.id,
         )
-        if not isinstance(bound_agent, _StreamRunnableAgent):
+
+    async def send(self, child: Task, run_input: RunInput) -> DeliveryOutcome:
+        """Deliver input to the child through runtime messaging."""
+        return await self.agent.send_message(
+            run_input,
+            recipient=child.id,
+            cancellation_token=self.cancellation_token,
+        )
+
+    async def stream(
+        self,
+        child: Task,
+        run_input: RunInput,
+        *,
+        emit: Callable[[ModelStreamEvent], None],
+        control_stream: BaseRunStream[Any] | None,
+    ) -> RunResult:
+        """Run the child locally and stream its events."""
+        if not isinstance(child, _StreamRunnableAgent):
             raise RuntimeError(
                 "Streamed handoff requires the child agent to support "
                 "`enqueue_input_stream`."
             )
 
         # Start the child only after checking its streaming capability.
-        child_stream = await bound_agent.enqueue_input_stream(
-            transferred_state,
+        child_stream = await child.enqueue_input_stream(
+            run_input,
             cancellation_token=self.cancellation_token,
         )
 

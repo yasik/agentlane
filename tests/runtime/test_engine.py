@@ -128,15 +128,19 @@ def test_runtime_reuses_registered_instance_by_agent_id() -> None:
 
 
 def test_handler_receives_the_delivery_cancellation_token() -> None:
-    """The token a handler reads off MessageContext is the one passed to send_message."""
+    """A caller stops the handler, but the end of a delivery does not stop the caller."""
     captured: list[CancellationToken] = []
 
     class TokenAgent(_ProtocolAgentMixin):
         @on_message
         async def handle(self, payload: str, context: MessageContext) -> object:
-            _ = payload
             captured.append(context.cancellation_token)
-            return None
+            if payload == "cancel":
+                raise asyncio.CancelledError
+
+            started.set()
+            await context.cancellation_token.wait_cancelled()
+            return "stopped"
 
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()
@@ -144,11 +148,238 @@ def test_handler_receives_the_delivery_cancellation_token() -> None:
         runtime.register_instance(agent_id, TokenAgent())
         token = CancellationToken()
 
-        await runtime.send_message("ping", recipient=agent_id, cancellation_token=token)
+        canceled = await runtime.send_message(
+            "cancel", recipient=agent_id, cancellation_token=token
+        )
+        assert canceled.status == DeliveryStatus.CANCELED
+        assert captured[0].is_cancelled
+        assert not token.is_cancelled
+
+        waiting = asyncio.create_task(
+            runtime.send_message("wait", recipient=agent_id, cancellation_token=token)
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        token.cancel()
+        outcome = await asyncio.wait_for(waiting, 1)
+        assert outcome.response_payload == "stopped"
         await runtime.stop_when_idle()
 
-        assert len(captured) == 1
-        assert captured[0] is token
+    started = asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_cancelled_sender_stops_its_delivery() -> None:
+    """The handler ends before the sender continues; a queued delivery never starts."""
+    calls: list[str] = []
+
+    class SlowAgent(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del context
+            calls.append(payload)
+            if payload == "three":
+                return None
+
+            started.set()
+            try:
+                return await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.01)
+                calls.append("cleaned")
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine(worker_count=1)
+        agent_id = AgentId.from_values("slow", "k")
+        runtime.register_instance(agent_id, SlowAgent())
+        running = asyncio.create_task(runtime.send_message("one", recipient=agent_id))
+        await asyncio.wait_for(started.wait(), 1)
+        queued = asyncio.create_task(runtime.send_message("two", recipient=agent_id))
+        await asyncio.sleep(0.01)
+
+        for sender in (queued, running):
+            sender.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(sender, 1)
+
+        assert calls == ["one", "cleaned"]
+
+        # The only worker is free again.
+        await asyncio.wait_for(runtime.send_message("three", recipient=agent_id), 1)
+        await asyncio.wait_for(runtime.stop_when_idle(), 1)
+        assert calls == ["one", "cleaned", "three"]
+
+    started = asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_second_cancellation_does_not_interrupt_the_cleanup() -> None:
+    """`stop()` cancels both deliveries, and then the first one cancels its send."""
+    cleaned: list[str] = []
+
+    class Waiting(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del payload, context
+            started.set()
+            try:
+                return await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.02)
+                cleaned.append("done")
+
+    class Sending(_ProtocolAgentMixin):
+        def __init__(self, runtime: SingleThreadedRuntimeEngine) -> None:
+            super().__init__()
+            self._runtime = runtime
+
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del context
+            sending = asyncio.create_task(
+                self._runtime.send_message(payload, recipient=waiting_id)
+            )
+            try:
+                return await asyncio.shield(sending)
+            finally:
+                await asyncio.sleep(0.01)
+                sending.cancel()
+                await asyncio.wait([sending])
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        sending_id = AgentId.from_values("sending", "k")
+        runtime.register_instance(waiting_id, Waiting())
+        runtime.register_instance(sending_id, Sending(runtime))
+        sender = asyncio.create_task(runtime.send_message("go", recipient=sending_id))
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(runtime.stop(), 1)
+        assert (await sender).status == DeliveryStatus.CANCELED
+
+    started = asyncio.Event()
+    waiting_id = AgentId.from_values("waiting", "k")
+    asyncio.run(scenario())
+    assert cleaned == ["done"]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_handler_that_handled_a_cancellation_can_still_be_cancelled(stop: bool) -> None:
+    """A handler can limit a part of its work and then continue."""
+
+    class Limiting(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del payload, context
+            current = asyncio.current_task()
+            assert current is not None
+            current.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.sleep(0)
+
+            started.set()
+            return await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        agent_id = AgentId.from_values("limiting", "k")
+        runtime.register_instance(agent_id, Limiting())
+        sender = asyncio.create_task(runtime.send_message("go", recipient=agent_id))
+        await asyncio.wait_for(started.wait(), 1)
+
+        if not stop:
+            sender.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(sender, 1)
+        await asyncio.wait_for(runtime.stop(), 1)
+
+    started = asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_cancelled_sender_stops_a_handler_that_ignores_its_token() -> None:
+    class Ignoring(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del payload, context
+            started.set()
+            return await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        agent_id = AgentId.from_values("ignoring", "k")
+        runtime.register_instance(agent_id, Ignoring())
+        token = CancellationToken()
+        sender = asyncio.create_task(
+            runtime.send_message("go", recipient=agent_id, cancellation_token=token)
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        token.cancel()
+
+        sender.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sender, 1)
+        await asyncio.wait_for(runtime.stop_when_idle(), 1)
+
+    started = asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_stop_ends_a_cleanup_that_does_not_finish() -> None:
+    class Stalled(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del payload
+            context.cancellation_token.link_future(cast(Any, asyncio.current_task()))
+            started.set()
+            try:
+                return await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.Event().wait()
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        agent_id = AgentId.from_values("stalled", "k")
+        runtime.register_instance(agent_id, Stalled())
+        token = CancellationToken()
+        sender = asyncio.create_task(
+            runtime.send_message("go", recipient=agent_id, cancellation_token=token)
+        )
+        await asyncio.wait_for(started.wait(), 1)
+        token.cancel()
+        await asyncio.wait_for(cleaning.wait(), 1)
+
+        await asyncio.wait_for(runtime.stop(), 1)
+        assert (await sender).status == DeliveryStatus.CANCELED
+
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    asyncio.run(scenario())
+
+
+def test_canceled_publication_does_not_cancel_the_token_of_its_caller() -> None:
+    captured: list[CancellationToken] = []
+
+    class Failing(_ProtocolAgentMixin):
+        @on_message
+        async def handle(self, payload: str, context: MessageContext) -> object:
+            del payload
+            captured.append(context.cancellation_token)
+            raise asyncio.CancelledError
+
+    async def scenario() -> None:
+        runtime = SingleThreadedRuntimeEngine()
+        runtime.register_factory("failing", lambda _engine: Failing())
+        runtime.subscribe_exact(topic_type="updates", agent_type="failing")
+        token = CancellationToken()
+
+        await runtime.publish_message(
+            "go",
+            topic=TopicId.from_values(type_value="updates", route_key="k"),
+            cancellation_token=token,
+        )
+        await runtime.stop_when_idle()
+
+        assert captured[0].is_cancelled
+        assert not token.is_cancelled
 
     asyncio.run(scenario())
 

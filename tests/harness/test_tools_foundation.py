@@ -260,6 +260,7 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
         )
         instructions_after_first = state.instructions
 
+        state.turn_count = 2
         second_turn = PreparedTurn(
             run_state=state,
             tools=Tools(tools=[existing]),

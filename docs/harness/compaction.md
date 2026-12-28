@@ -103,6 +103,9 @@ The default compactor does not decide when compaction should run. A shim still
 owns trigger evaluation, failure policy, observer reports, and the final
 `turn.replace_history(result.history)` call.
 
+The summary request has the agent's instructions, the history to compact, and the
+`prompt` of `DefaultCompactorConfig` as its last user message.
+
 The summary output cap is independent of the main-model output cap. The
 compactor removes `max_tokens`, `max_output_tokens`, and `max_completion_tokens`
 from the copied request arguments, then sets `max_tokens` to
@@ -403,7 +406,7 @@ the main-model output in the budget.
 After all message transforms, the shim checks the final messages, tool schemas,
 and output allowance against `context_window`. This includes selected plan
 context and messages injected by other shims. If the
-request is too large, the harness restores the history from before turn
+request is too large, the harness restores the run state from before turn
 preparation and raises `ContextOverflowError` before the main-model call.
 System instructions remain
 complete. Use a smaller configured window to leave room for estimation error
