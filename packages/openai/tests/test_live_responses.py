@@ -929,9 +929,9 @@ async def test_automatic_successor_keeps_handler_and_checks_permissions(
             return "catalog"
 
         async def prepare_turn(self, turn: PreparedTurn) -> None:
-            handler = original if turn.run_state.turn_count == 1 else replacement
+            handler = original if turn.turn_count == 1 else replacement
             turn.tools = Tools([Tool.from_function(handler, name="lookup")])
-            if exclude and turn.run_state.turn_count > 1:
+            if exclude and turn.turn_count > 1:
                 turn.exclude_tools(frozenset({"lookup"}))
 
     connection = Connection()
@@ -1043,6 +1043,7 @@ async def test_automatic_successor_defers_compaction_until_tool_result_submissio
     stopped = asyncio.Event()
     executions: list[str] = []
     transformed_turns: list[int] = []
+    reported_turns: list[int] = []
     reports: list[CompactionReport] = []
 
     async def lookup() -> str:
@@ -1063,12 +1064,21 @@ async def test_automatic_successor_defers_compaction_until_tool_result_submissio
         async def transform_messages(
             self, turn: PreparedTurn, messages: list[MessageDict]
         ) -> list[MessageDict]:
-            transformed_turns.append(turn.run_state.turn_count)
+            transformed_turns.append(turn.turn_count)
 
             return [
                 *messages,
                 {"role": "user", "content": "Transient request context"},
             ]
+
+        async def on_request_prepared(
+            self,
+            turn: PreparedTurn,
+            messages: list[MessageDict],
+            error: BaseException | None,
+        ) -> None:
+            del messages, error
+            reported_turns.append(turn.turn_count)
 
     def estimate(messages: Sequence[MessageDict]) -> int:
         return sum(
@@ -1197,7 +1207,8 @@ async def test_automatic_successor_defers_compaction_until_tool_result_submissio
                 if stream_event.text == "child started":
                     break
 
-            assert transformed_turns == [1]
+            # The successor is turn 2. It has no request of its own to report.
+            assert transformed_turns == reported_turns == [1]
             assert reports == []
             summarize.assert_not_awaited()
             assert not stopped.is_set()
@@ -1217,7 +1228,7 @@ async def test_automatic_successor_defers_compaction_until_tool_result_submissio
     assert executions == ["lookup"]
     assert stopped.is_set() and connection.closed
     assert str(receipt.status) == "applied"
-    assert transformed_turns == [1, 3]
+    assert transformed_turns == reported_turns == [1, 3]
     assert len(reports) == 1 and reports[0].compacted
     assert reports[0].estimated_tokens_after <= 100
     summarize.assert_awaited_once()

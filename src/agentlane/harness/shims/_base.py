@@ -100,8 +100,7 @@ class BoundShim:
         """Check the final request after all transforms; raise to reject it.
 
         Validators must not mutate the request. When a transform or validator
-        fails, the manager restores the instructions, the history, and the turn
-        count from before the preparation.
+        fails, the run loop does not write the turn to the conversation.
         """
         del turn, messages
 
@@ -111,7 +110,12 @@ class BoundShim:
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
-        """Observe request preparation after validation or rollback."""
+        """Observe the result of one request preparation.
+
+        On success, this runs after the run loop writes the turn to the
+        conversation, and `error` is `None`. On failure, the conversation does not
+        have the turn.
+        """
         del turn, messages, error
 
     async def on_model_response(
@@ -400,7 +404,12 @@ class Shim(abc.ABC):
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
-        """Observe request preparation after validation or rollback."""
+        """Observe the result of one request preparation.
+
+        On success, this runs after the run loop writes the turn to the
+        conversation, and `error` is `None`. On failure, the conversation does not
+        have the turn.
+        """
         del turn, messages, error
 
     async def on_model_response(

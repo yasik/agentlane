@@ -327,7 +327,7 @@ def test_find_tool_prompt_snippet_through_harness_tools_shim(tmp_path: Path) -> 
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["find"]
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

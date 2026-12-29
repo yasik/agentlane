@@ -61,7 +61,7 @@ def echo_tool(name: str) -> Tool[EchoArgs, str]:
     )
 
 
-def run_state(*, turn_count: int = 1) -> RunState:
+def run_state(*, turn_count: int = 0) -> RunState:
     return RunState(
         instructions="Base",
         history=[],

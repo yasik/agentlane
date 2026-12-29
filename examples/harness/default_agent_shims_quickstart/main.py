@@ -33,7 +33,7 @@ class ReplyPrefixShim(Shim):
         # Bootstrap-time system-prompt augmentation is explicit. After the run
         # starts, the persisted system instruction remains stable unless a shim
         # deliberately changes it again.
-        if turn.run_state.turn_count == 1:
+        if turn.turn_count == 1:
             turn.append_system_instruction(
                 "Always start every reply with `Care note:`.",
                 separator="\n",

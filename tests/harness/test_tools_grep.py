@@ -638,7 +638,7 @@ def test_grep_tool_prompt_metadata_renders_through_harness_tools_shim(
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["grep"]
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

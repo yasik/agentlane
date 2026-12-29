@@ -478,7 +478,7 @@ class _ChangeCatalog(Shim):
         return "change-catalog"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count == 2:
+        if turn.turn_count == 2:
             self.manager.remote_tools["remote"] = ("replacement",)
 
 

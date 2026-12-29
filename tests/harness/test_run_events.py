@@ -157,7 +157,7 @@ class _PreparedTurnShim(Shim):
         return "prepared-turn"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        turn.run_state.shim_state["prepared-turn"] = turn.run_state.turn_count
+        turn.run_state.shim_state["prepared-turn"] = turn.turn_count
 
 
 class _RecordingHooks(RunnerHooks):
@@ -352,6 +352,12 @@ def test_default_agent_run_events_orders_model_tool_and_state_events() -> None:
         assert snapshots[0].snapshot.response_count == 0
         assert snapshots[0].snapshot.shim_state == {}
         assert snapshots[1].snapshot.shim_state == {"prepared-turn": 1}
+
+        # A snapshot of a prepared turn is of the conversation that has the turn.
+        assert snapshots[1].snapshot.turn_count == 1
+        assert snapshots[1].snapshot.history_length == 1
+        assert snapshots[3].snapshot.turn_count == 2
+        assert snapshots[3].snapshot.history_length == 3
         assert snapshots[2].snapshot.turn_count == 1
         assert snapshots[2].snapshot.history_length == 3
         assert snapshots[2].snapshot.response_count == 1

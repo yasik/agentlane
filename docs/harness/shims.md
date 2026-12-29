@@ -97,12 +97,28 @@ in-memory state or custom bind-time setup.
 The main mutation surface is
 [`PreparedTurn`](../../src/agentlane/harness/shims/_types.py).
 
+A `PreparedTurn` is a draft of one model turn. Shims change the draft. When the
+request is complete, the run loop writes the draft to the conversation. If the
+preparation fails or is cancelled, the conversation does not change.
+
 It gives a shim access to:
 
-1. `run_state`
+1. `instructions`, `history`, and `turn_count`: the draft of this turn
 2. `tools`
 3. `model_args`
 4. `transient_state`
+5. `run_state`: the conversation before this turn
+
+Read the instructions, the history, and the turn number from the turn. During the
+preparation, `turn.run_state` does not have the changes of the shims, and its
+`turn_count` does not count this turn. Change the draft only through the turn:
+the run loop replaces a direct change to the instructions or the history of
+`turn.run_state`.
+
+The draft is for the preparation. After `validate_request(...)`, a change to the
+turn has no effect. In `on_model_response(...)`, read the conversation from
+`turn.run_state`, which then has the turn and the input that arrived during the
+model call.
 
 The most important helpers are:
 
@@ -119,7 +135,7 @@ Use them like this:
 1. change `tools` or `model_args` in `prepare_turn(...)`,
 2. append to the persisted system instruction only when the run needs a
    bootstrap-time behavior change,
-3. append visible conversation items to `RunState.history` in
+3. append visible conversation items to the history in
    `prepare_input(...)` for ongoing changes,
 4. replace the whole history only for persistent rewrite behavior such as
    conversation compaction,
@@ -252,6 +268,18 @@ Use it when a shim needs state to survive:
 2. explicit `RunState` resume paths,
 3. crash recovery through saved run state.
 
+A write to `run_state.shim_state` is immediate, and a failed request does not undo
+it. If a value is true only when the conversation gets the turn, for example the
+position of the last message that a shim added, put it in
+`turn.shim_state_updates`:
+
+```python
+turn.shim_state_updates["inbox:position"] = position
+```
+
+The run loop saves these values in `run_state.shim_state` when it writes the turn
+to the conversation.
+
 ## Lifecycle
 
 For an explicit model request, one bound shim session follows this order:
@@ -361,8 +389,8 @@ class InboxShim(Shim):
         return ()
 ```
 
-If the preparation of a request fails or is cancelled, the harness restores
-the history. The messages stay in the inbox, and the next run adds them again.
+If the preparation of a request fails or is cancelled, the conversation does not
+get the turn. The messages stay in the inbox, and the next run adds them again.
 
 A run can start with a conversation that already ends with the final answer of
 the model. If no shim adds input in `on_run_start(...)` or
@@ -389,19 +417,20 @@ to initialize state from the invocation's starting history.
 `validate_request(turn, messages)` runs after all message transforms. Use it to
 check the complete request and raise an error before the model call. Validators
 must not mutate the request. If preparation, a message transform, or validation
-fails, the shim manager restores the instructions, the history, and `turn_count` from
-before turn preparation. This rollback does not undo external side effects or changes
-to shim state, because a tool from an earlier turn can write shim state at the same
-time.
+fails, the run loop does not write the turn, so the instructions, the history, and
+`turn_count` of the conversation do not change. This does not undo external side
+effects or direct writes to `run_state.shim_state`, because a tool from an earlier
+turn can write shim state at the same time.
 
-`on_request_prepared(turn, messages, error)` observes the result after all
-validators succeed or after the rollback on failure. `error` is `None` on
-success and contains the original exception on failure. Use this callback for
-request diagnostics, and to save shim state that depends on an accepted request. The
-callback must not change the request. Ordinary callback errors
+`on_request_prepared(turn, messages, error)` observes the result. On success, it
+runs after the run loop writes the turn to the conversation, and `error` is
+`None`. On failure, `error` is the original exception. Use this callback for
+request diagnostics, and to remove input from its source after the conversation
+has it. The callback must not change the request. Ordinary callback errors
 are ignored, so diagnostics cannot replace the request result or its original
-error. Cancellation propagates, but does not roll back a request that passed
-validation.
+error. Cancellation propagates, but the conversation keeps a turn that passed
+validation. If a cancellation interrupts the report of one shim, the shims after
+it get no report.
 
 `on_run_end(...)` is the teardown callback. It receives the final
 `RunResult | None` and the same `transient_state`, and runs once after the
@@ -434,7 +463,7 @@ class ReplyPrefixShim(Shim):
         return "reply-prefix"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count == 1:
+        if turn.turn_count == 1:
             turn.append_system_instruction(
                 "Always start every reply with `Care note:`.",
                 separator="\n",

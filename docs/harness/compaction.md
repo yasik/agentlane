@@ -378,7 +378,7 @@ Compaction decisions should use the same canonical request shape that the
 runner sends to the model. Use:
 
 ```python
-messages = render_request_messages(turn.run_state.instructions, turn.run_state.history)
+messages = render_request_messages(turn.instructions, turn.history)
 ```
 
 The helper accepts the same run-history item types as the runner, including
@@ -406,8 +406,8 @@ the main-model output in the budget.
 After all message transforms, the shim checks the final messages, tool schemas,
 and output allowance against `context_window`. This includes selected plan
 context and messages injected by other shims. If the
-request is too large, the harness restores the run state from before turn
-preparation and raises `ContextOverflowError` before the main-model call.
+request is too large, the harness does not write the turn to the conversation and
+raises `ContextOverflowError` before the main-model call.
 System instructions remain
 complete. Use a smaller configured window to leave room for estimation error
 and provider framing.

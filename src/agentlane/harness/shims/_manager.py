@@ -9,14 +9,7 @@ from agentlane.models.run import RunContext
 
 from .._cancellation import raise_cleanup_errors
 from .._hooks import RunnerHooks
-from .._run import (
-    RunHistoryItem,
-    RunInstructions,
-    RunResult,
-    RunState,
-    copy_history_item,
-    copy_instructions,
-)
+from .._run import RunResult, RunState
 from ._base import (
     BoundShim,
     DelegatingShim,
@@ -54,7 +47,6 @@ class BoundShimManager:
         self._sessions = sessions
         self._definitions = definitions
         self._started_sessions: list[BoundShim] = []
-        self._original_turn: tuple[RunInstructions, list[RunHistoryItem]] | None = None
         self._runner_hooks = _collect_runner_hooks(sessions)
 
     @classmethod
@@ -104,15 +96,11 @@ class BoundShimManager:
     async def prepare_turn(
         self, turn: PreparedTurn, *, is_successor: bool = False
     ) -> None:
-        """Let bound shims change the prepared turn and add input, in order."""
+        """Let bound shims change the prepared turn and add input, in order.
 
-        # Keep independent copies until all transforms and validators succeed. This
-        # rollback does not cover shim state, because tools of an earlier turn can
-        # write it at the same time.
-        self._original_turn = (
-            copy_instructions(turn.run_state.instructions),
-            [copy_history_item(item) for item in turn.run_state.history],
-        )
+        The shims change only the draft in `turn`. After a failure, the run loop
+        does not write the turn, so the conversation does not change.
+        """
         try:
             for session in self._sessions:
                 await session.prepare_turn(turn)
@@ -121,7 +109,6 @@ class BoundShimManager:
             # An automatic successor is already running. Update tool permissions
             # above, but do not add input or report another request for it.
             if is_successor:
-                self._original_turn = None
                 return
 
             # Add all input before a shim prepares the request. After this method,
@@ -129,9 +116,8 @@ class BoundShimManager:
             for session in self._sessions:
                 await session.prepare_input(turn)
         except BaseException as error:
-            self.roll_back(turn.run_state)
             if not is_successor:
-                await self._notify_request_prepared(turn, [], error)
+                await self.notify_request_prepared(turn, [], error)
             raise
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
@@ -141,8 +127,7 @@ class BoundShimManager:
             for session in self._sessions:
                 await session.prepare_request(turn)
         except BaseException as error:
-            self.roll_back(turn.run_state)
-            await self._notify_request_prepared(turn, [], error)
+            await self.notify_request_prepared(turn, [], error)
             raise
 
     async def transform_messages(
@@ -164,36 +149,25 @@ class BoundShimManager:
             for session in self._sessions:
                 await session.validate_request(turn, transformed_messages)
         except BaseException as error:
-            # A failed final request must not persist a partial replacement,
-            # including when cancellation interrupts preparation.
-            self.roll_back(turn.run_state)
-            await self._notify_request_prepared(turn, transformed_messages, error)
+            # A failure includes a cancellation. The run loop does not write
+            # the turn, so no partial replacement stays in the conversation.
+            await self.notify_request_prepared(turn, transformed_messages, error)
             raise
-        finally:
-            self._original_turn = None
-
-        await self._notify_request_prepared(turn, transformed_messages, None)
 
         return transformed_messages
 
-    def roll_back(self, state: RunState) -> None:
-        """Undo a turn whose request was not accepted, if there is one."""
-        if self._original_turn is None:
-            return
-
-        state.instructions, state.history = self._original_turn
-        self._original_turn = None
-
-        # The run loop counted this turn before its preparation. A later run must
-        # prepare the same turn again, with the instructions of a first turn.
-        state.turn_count -= 1
-
-    async def _notify_request_prepared(
+    async def notify_request_prepared(
         self,
         turn: PreparedTurn,
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
+        """Tell bound shims the result of one request preparation.
+
+        The manager reports a failure. The run loop reports a success, after it
+        writes the turn to the conversation.
+        """
+
         # These observers cannot change whether validation accepted the request.
         for session in self._sessions:
             try:

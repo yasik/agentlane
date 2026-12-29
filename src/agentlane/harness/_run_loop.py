@@ -456,23 +456,12 @@ class RunLoop:
         # input, the next run returns that answer: the model has no more work, and many
         # models reject a conversation that ends with their own answer. The check is
         # before the request preparation, which can call a model to compact the history.
-        answer = _final_answer(self.state)
+        answer = _final_answer(self.state.responses, turn.history)
         if answer is not None:
-            if self.shims is not None:
-                self.shims.roll_back(self.state)
-            else:
-                self.state.turn_count -= 1
-
             return self._result(answer.content)
 
         while True:
             await self._prepare_request(turn)
-
-            # Only the stream's root loop emits state snapshots.
-            if self.run_events is not None:
-                self.run_events.state_snapshot(
-                    RunStateSnapshotBoundary.TURN_PREPARED, self.state
-                )
 
             # Time the model call and keep its span as the parent for later tools.
             model_span = generation_span(
@@ -486,7 +475,7 @@ class RunLoop:
             turn = await self._prepare_turn()
 
     async def _prepare_turn(self) -> PreparedTurn:
-        # A cancelled run must not count a turn that no shim prepares.
+        # A cancelled run must not prepare a turn.
         if self.cancellation_token is not None and self.cancellation_token.is_cancelled:
             raise asyncio.CancelledError
 
@@ -498,9 +487,8 @@ class RunLoop:
                 f"Runner exceeded the configured turn limit of {self.max_turns}."
             )
 
-        self.state.turn_count += 1
-
-        # Build this turn from the agent's configured defaults.
+        # Build this turn from the agent's configured defaults. The conversation
+        # does not change until `_call_model` writes the turn.
         turn = PreparedTurn(
             run_state=self.state,
             tools=self.runner_task.tools,
@@ -508,7 +496,7 @@ class RunLoop:
             transient_state=self.transient_state,
         )
 
-        # Let shims adjust the turn and add input to the conversation.
+        # Let shims adjust the turn and add input to it.
         if self.shims is not None:
             async with cancellation_scope(self.cancellation_token):
                 await self.shims.prepare_turn(
@@ -574,19 +562,35 @@ class RunLoop:
         turn: PreparedTurn,
         model_span: Span[GenerationSpanData],
     ) -> tuple[ModelResponse, ModelStreamEvent]:
-        # A successor already uses the accepted projection, including context
-        # that transforms added without persisting it. Do not rewrite or validate
-        # that input as if this were another request to the provider.
-        if self.inherited_turn is not None:
-            messages = self._request_messages
-        else:
-            messages = render_request_messages(
-                turn.run_state.instructions, turn.run_state.history
-            )
-            if self.shims is not None:
-                async with cancellation_scope(self.cancellation_token):
+        # One scope covers the request, the write of the turn, and the report. A
+        # cancellation before the write drops the turn. After the write, it keeps
+        # the turn and can only interrupt a report that waits.
+        async with cancellation_scope(self.cancellation_token):
+            # A successor already uses the accepted projection, including context
+            # that transforms added without persisting it. Do not rewrite or validate
+            # that input as if this were another request to the provider.
+            if self.inherited_turn is not None:
+                messages = self._request_messages
+            else:
+                messages = render_request_messages(turn.instructions, turn.history)
+                if self.shims is not None:
                     messages = await self.shims.transform_messages(turn, messages)
-            self._request_messages = messages
+                self._request_messages = messages
+
+            # The request is complete. This is the one place that writes a turn to
+            # the conversation.
+            self.state.apply(turn)
+
+            # Only the stream's root loop emits state snapshots.
+            if self.run_events is not None:
+                self.run_events.state_snapshot(
+                    RunStateSnapshotBoundary.TURN_PREPARED, self.state
+                )
+
+            # Shims learn of a prepared request only after the conversation has it,
+            # so a shim can then remove the input from its source.
+            if self.shims is not None and self.inherited_turn is None:
+                await self.shims.notify_request_prepared(turn, messages, None)
 
         # Record the model round separately from the agent's tools and other work.
         with model_span:
@@ -1046,12 +1050,8 @@ class RunLoop:
         result: RunResult | None,
         run_error: BaseException | None,
     ) -> None:
-        # A turn that was prepared but not sent must not remain.
-        if run_error is not None and self.shims is not None:
-            self.shims.roll_back(self.state)
-
-        # Then remove run-scoped context, so end-of-run shims, events, and hooks
-        # see the same history that the lifecycle commits.
+        # Remove run-scoped context, so end-of-run shims, events, and hooks see
+        # the same history that the lifecycle commits.
         self.state.history = without_ephemeral_messages(self.state.history)
         if run_error is not None:
             self._save_unfinished_turn()
@@ -1764,9 +1764,11 @@ def _unanswered_tool_calls(history: Sequence[RunHistoryItem]) -> list[ToolCall]:
     return list(unanswered.values())
 
 
-def _final_answer(state: RunState) -> Message | None:
+def _final_answer(
+    responses: Sequence[ModelResponse], history: Sequence[RunHistoryItem]
+) -> Message | None:
     """Return the final answer of the model if the conversation ends with it."""
-    response = state.responses[-1] if state.responses else None
+    response = responses[-1] if responses else None
     if response is None or not response.choices:
         return None
 
@@ -1775,7 +1777,7 @@ def _final_answer(state: RunState) -> Message | None:
         return None
 
     # A state from a store has the response as a plain message, so compare the content.
-    if render_request_messages(None, state.history[-1:]) != render_request_messages(
+    if render_request_messages(None, history[-1:]) != render_request_messages(
         None, [response]
     ):
         return None

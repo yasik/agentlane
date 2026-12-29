@@ -19,14 +19,20 @@ def _default_transient_state() -> RunContext[Any]:
 
 @dataclass(slots=True)
 class PreparedTurn:
-    """Mutable working state for one model turn.
+    """Draft of one model turn.
 
-    Shims may use this object to adjust the persisted run state, visible tools,
-    or model args before the runner builds the next model request.
+    Shims change the draft: `instructions`, `history`, `tools`, and `model_args`.
+    The turn changes nothing in the conversation. When the request is complete,
+    the run loop writes the draft to the conversation with `RunState.apply`. A
+    draft that it does not write changes nothing, and a change to the draft after
+    the write has no effect.
     """
 
     run_state: RunState
-    """Private working run state for the current run."""
+    """Conversation of the run. It does not have this turn until the run loop
+    writes the turn, so during the preparation, read the instructions, the
+    history, and the turn number from the turn. Only the run loop changes these
+    three values: its write replaces a direct change."""
 
     tools: Tools | None
     """Effective visible tools for this turn."""
@@ -48,6 +54,24 @@ class PreparedTurn:
     )
     """Owner-supplied state for compaction; collect during `prepare_turn`."""
 
+    instructions: RunInstructions = field(init=False)
+    """System instruction of this turn. Change it with `set_system_instruction` or
+    `append_system_instruction`."""
+
+    history: list[RunHistoryItem] = field(init=False)
+    """History of this turn. Change it with `append_history_item`,
+    `append_history_items`, or `replace_history`. The items are those of the
+    conversation, so do not change an item in place."""
+
+    turn_count: int = field(init=False)
+    """Number of this turn in the conversation, from 1."""
+
+    shim_state_updates: dict[str, object] = field(
+        default_factory=dict[str, object], init=False
+    )
+    """Values for the shim state of the conversation that are true only if the
+    conversation gets this turn, for example a read position."""
+
     _excluded_tool_names: set[str] = field(
         default_factory=set[str], init=False, repr=False
     )
@@ -59,6 +83,11 @@ class PreparedTurn:
     )
 
     def __post_init__(self) -> None:
+        # Start the draft from the conversation. This turn is the next one.
+        self.instructions = self.run_state.instructions
+        self.history = list(self.run_state.history)
+        self.turn_count = self.run_state.turn_count + 1
+
         if self.tools is not None:
             self._contributed_tool_names.update(
                 tool.name for tool in self.tools.normalized_tools
@@ -118,8 +147,8 @@ class PreparedTurn:
         )
 
     def set_system_instruction(self, value: RunInstructions) -> None:
-        """Replace the single persisted system instruction explicitly."""
-        self.run_state.instructions = value
+        """Replace the system instruction of this turn."""
+        self.instructions = value
 
     def append_system_instruction(
         self,
@@ -127,26 +156,28 @@ class PreparedTurn:
         *,
         separator: str = "\n\n",
     ) -> None:
-        """Append text to the tail of the persisted system instruction."""
-        current = self.run_state.instructions
+        """Append text to the end of the system instruction of this turn."""
+        current = self.instructions
         if current is None:
-            self.run_state.instructions = text
+            self.instructions = text
             return
+
         if isinstance(current, str):
-            self.run_state.instructions = f"{current}{separator}{text}"
+            self.instructions = f"{current}{separator}{text}"
             return
+
         rendered = render_instruction_text(current)
-        self.run_state.instructions = f"{rendered}{separator}{text}"
+        self.instructions = f"{rendered}{separator}{text}"
 
     def append_history_item(self, item: RunHistoryItem) -> None:
-        """Append one item to persisted conversation history."""
-        self.run_state.history.append(copy_history_item(item))
+        """Append a copy of one item to the history of this turn."""
+        self.history.append(copy_history_item(item))
 
     def append_history_items(self, items: list[RunHistoryItem]) -> None:
-        """Append multiple items to persisted conversation history."""
+        """Append copies of the items to the history of this turn."""
         for item in items:
             self.append_history_item(item)
 
     def replace_history(self, items: list[RunHistoryItem]) -> None:
-        """Replace persisted conversation history with copied items."""
-        self.run_state.history = [copy_history_item(item) for item in items]
+        """Replace the history of this turn with copies of the items."""
+        self.history = [copy_history_item(item) for item in items]

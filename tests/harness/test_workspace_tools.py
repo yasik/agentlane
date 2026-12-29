@@ -37,11 +37,11 @@ def test_workspace_tools_shim_renders_workspace_relative_guidance(
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["write"]
-        assert isinstance(state.instructions, str)
+        assert isinstance(turn.instructions, str)
         assert (
             "Tool paths are relative to the workspace root; do not prefix the "
             "workspace directory name."
-        ) in state.instructions
+        ) in turn.instructions
 
     asyncio.run(scenario())
 

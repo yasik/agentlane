@@ -357,7 +357,7 @@ async def test_shim_of_the_caller_sees_the_update(client: Client) -> None:
             return "read-history"
 
         async def prepare_request(self, turn: PreparedTurn) -> None:
-            seen.append(str(turn.run_state.history))
+            seen.append(str(turn.history))
 
     await client.create_channel("general", subscribers=["peer-1"])
     await client.post_message("general", author="peer-9", body="Sensor 4 lies.")

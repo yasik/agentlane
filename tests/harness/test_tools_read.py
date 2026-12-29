@@ -437,7 +437,7 @@ def test_read_tool_prompt_metadata_renders_through_shim(tmp_path: Path) -> None:
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["read"]
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

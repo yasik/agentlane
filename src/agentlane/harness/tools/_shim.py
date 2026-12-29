@@ -111,14 +111,12 @@ class _BoundHarnessToolsShim(BoundShim):
                         "Current task plan (supersedes historical write_plan calls):\n"
                     )
                     + json.dumps(snapshot, sort_keys=True),
-                    represented_by=_current_plan_representation(
-                        snapshot, turn.run_state.history
-                    ),
+                    represented_by=_current_plan_representation(snapshot, turn.history),
                 )
             )
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count != 1:
+        if turn.turn_count != 1:
             return
 
         # Other shims can remove tools in `prepare_turn`. Describe only the tools

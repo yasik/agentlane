@@ -372,13 +372,13 @@ def test_plan_tool_prompt_metadata_renders_through_shim() -> None:
         await bound.prepare_turn(turn)
         await bound.prepare_request(turn)
 
-        assert isinstance(state.instructions, str)
-        assert "- write_plan: Write or update the task plan" in state.instructions
+        assert isinstance(turn.instructions, str)
+        assert "- write_plan: Write or update the task plan" in turn.instructions
         assert (
             "Use `write_plan` to maintain a visible, step-by-step plan"
-            in state.instructions
+            in turn.instructions
         )
-        assert state.instructions.endswith("</default_tools>")
+        assert turn.instructions.endswith("</default_tools>")
 
     asyncio.run(scenario())
 

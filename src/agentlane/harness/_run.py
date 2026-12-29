@@ -7,7 +7,7 @@ lifecycle and the runner.
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, TypedDict, cast, overload
+from typing import Any, Protocol, TypedDict, cast, overload
 
 from pydantic import BaseModel, JsonValue
 
@@ -79,12 +79,35 @@ The harness accepts a small set of structured item kinds:
 """
 
 
+class TurnDraft(Protocol):
+    """Values that a run state takes from a prepared turn.
+
+    `PreparedTurn` is the draft. This type lets the run state read it without an
+    import of the shim package, which imports this module.
+    """
+
+    instructions: RunInstructions
+    """System instruction of the turn."""
+
+    history: list[RunHistoryItem]
+    """History of the turn."""
+
+    turn_count: int
+    """Number of the turn in the conversation, from 1."""
+
+    shim_state_updates: dict[str, object]
+    """Values for the shim state that are true only if the conversation gets the turn."""
+
+
 @dataclass(slots=True)
 class RunState:
     """Minimal resumable state for one harness agent run.
 
     The lifecycle creates private working copies before handing state to the
     runner, so failed turns never corrupt the persisted baseline.
+
+    Change a run state with its methods. Each method is one change of the
+    conversation, so the code that uses a run state does not assign its fields.
     """
 
     instructions: RunInstructions
@@ -111,18 +134,30 @@ class RunState:
     """Persisted shim-owned state that must survive resumed runs."""
 
     turn_count: int = 0
-    """Number of model turns started in this conversation (1-based during a turn).
+    """Number of model turns that this conversation has.
 
-    The runner increments this at the start of each turn, before shims prepare
-    the turn and before the model is called. While turn N is being prepared or
-    executed, `turn_count` is `N`; the first turn therefore observes
-    `turn_count == 1`. After a run finishes, it equals the total number of
-    turns of all completed runs so far. Gate first-turn logic on
-    `turn_count == 1` rather than a "completed-turns" reading.
+    The run loop counts a turn when it writes the prepared turn to the
+    conversation, immediately before the model call. While shims prepare turn N,
+    this value is `N - 1`, and `PreparedTurn.turn_count` is `N`. From the model
+    call of turn N, this value is `N`. After a run finishes, it is the total
+    number of turns of all completed runs. In a shim, use
+    `turn.turn_count == 1` to find the first turn.
     """
 
     revision: int = 0
     """Committed state generation, incremented after each successful run."""
+
+    def apply(self, turn: TurnDraft) -> None:
+        """Write a prepared turn to this conversation.
+
+        The run loop calls this when the request of the turn is complete. The
+        conversation gets its own history list, so a later change to the turn does
+        not change the conversation.
+        """
+        self.instructions = turn.instructions
+        self.history = list(turn.history)
+        self.turn_count = turn.turn_count
+        self.shim_state.update(turn.shim_state_updates)
 
 
 type RunInput = str | list[RunHistoryItem] | RunState
@@ -157,8 +192,8 @@ class RunResult:
     turn_count: int
     """Total number of model turns of the conversation, including this run.
 
-    Equal to the final value of `RunState.turn_count` (which the runner
-    increments at the start of each turn), so a single-turn run reports `1`.
+    Equal to the final value of `RunState.turn_count`, so a single-turn run
+    reports `1`.
     """
 
     run_state: RunState | None = None

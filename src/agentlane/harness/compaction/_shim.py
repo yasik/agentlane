@@ -175,8 +175,8 @@ class _BoundCompactionShim(BoundShim):
 
         latest = turn.run_state.shim_state.get(f"{self._config.name}:latest-user")
         request = CompactionRequest(
-            instructions=turn.run_state.instructions,
-            history=tuple(copy_history_item(item) for item in turn.run_state.history),
+            instructions=turn.instructions,
+            history=tuple(copy_history_item(item) for item in turn.history),
             signal=signal,
             model=self._model,
             model_args=(dict(turn.model_args) if turn.model_args is not None else None),
@@ -231,7 +231,7 @@ class _BoundCompactionShim(BoundShim):
             turn.replace_history(result.history)
 
         # Application message transforms can still reject the final request.
-        # Report success only after the manager accepts that complete request.
+        # Report success only after the run loop writes that complete request.
         self._pending_report = report
 
     async def on_request_prepared(
@@ -240,7 +240,7 @@ class _BoundCompactionShim(BoundShim):
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
-        """Report the accepted replacement or the restored original history."""
+        """Report the accepted replacement or the unchanged history."""
         report = self._pending_report
         self._pending_report = None
         if report is None:
@@ -263,7 +263,7 @@ class _BoundCompactionShim(BoundShim):
         else:
             report = replace(
                 report,
-                items_after=len(turn.run_state.history),
+                items_after=len(turn.history),
                 estimated_tokens_after=self._estimator(messages)
                 + _request_overhead(turn, self._estimator),
             )
@@ -309,8 +309,8 @@ def _context_signal(
     # Render once up front so the local estimator observes exactly the messages
     # that would be sent to the protected model for this turn.
     messages = render_request_messages(
-        turn.run_state.instructions,
-        turn.run_state.history,
+        turn.instructions,
+        turn.history,
     )
     local_estimate = estimator(messages) + overhead_tokens
     reported_tokens = _latest_reported_tokens(turn.run_state.responses)
@@ -320,9 +320,7 @@ def _context_signal(
         reported_tokens=reported_tokens,
         trigger_tokens=trigger_tokens,
     )
-    instructions_tokens = estimator(
-        render_request_messages(turn.run_state.instructions, [])
-    )
+    instructions_tokens = estimator(render_request_messages(turn.instructions, []))
     return ContextSignal(
         estimated_tokens=estimated_tokens,
         reported_tokens=reported_tokens,
@@ -330,8 +328,8 @@ def _context_signal(
         context_window=config.context_window,
         trigger_tokens=trigger_tokens,
         source=source,
-        turn_count=turn.run_state.turn_count,
-        history_item_count=len(turn.run_state.history),
+        turn_count=turn.turn_count,
+        history_item_count=len(turn.history),
     )
 
 

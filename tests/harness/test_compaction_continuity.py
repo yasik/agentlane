@@ -217,8 +217,10 @@ async def test_required_request_and_tail_leave_nothing_to_summarize() -> None:
         await manager.prepare_turn(turn)
         await manager.prepare_request(turn)
         messages = await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
+            turn, render_request_messages(turn.instructions, turn.history)
         )
+        state.apply(turn)
+        await manager.notify_request_prepared(turn, messages, None)
         assert state.history == original
         assert _token_estimator(messages) == 90
 
@@ -357,7 +359,7 @@ class _InjectedContext(BoundShim):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact_first", [True, False])
-async def test_final_validation_rolls_back_compaction_and_transformed_history(
+async def test_failed_final_validation_keeps_the_original_history(
     compact_first: bool,
 ) -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")])
@@ -377,11 +379,11 @@ async def test_final_validation_rolls_back_compaction_and_transformed_history(
     await manager.on_run_start(state, turn.transient_state)
     await manager.prepare_turn(turn)
     await manager.prepare_request(turn)
-    assert any(is_summary_item(item) for item in state.history)
+    assert any(is_summary_item(item) for item in turn.history)
 
     with pytest.raises(ContextOverflowError, match="Original history was preserved"):
         await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
+            turn, render_request_messages(turn.instructions, turn.history)
         )
 
     assert state.history == original
@@ -488,8 +490,9 @@ async def test_repeated_compactions_in_one_invocation_keep_captured_request() ->
         await manager.prepare_turn(turn)
         await manager.prepare_request(turn)
         messages = await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
+            turn, render_request_messages(turn.instructions, turn.history)
         )
+        state.apply(turn)
         assert messages.count(request) == 1
         assert sum(is_summary_item(message) for message in messages) == 1
 
@@ -515,7 +518,7 @@ class _FailingContext(BoundShim):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during_prepare", [True, False])
-async def test_preparation_and_transform_errors_restore_original_history(
+async def test_preparation_and_transform_errors_keep_the_original_history(
     during_prepare: bool,
 ) -> None:
     manager = BoundShimManager((_FailingContext(during_prepare=during_prepare),))
@@ -526,7 +529,7 @@ async def test_preparation_and_transform_errors_restore_original_history(
         await manager.prepare_turn(turn)
         await manager.prepare_request(turn)
         await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
+            turn, render_request_messages(turn.instructions, turn.history)
         )
 
     assert state.history == ["original"]
@@ -639,24 +642,24 @@ async def test_plan_decision_precedes_summary_in_both_shim_orders(
     await manager.on_run_start(state, turn.transient_state)
     await manager.prepare_turn(turn)
     await manager.prepare_request(turn)
-    prepared_history = deepcopy(state.history)
+    prepared_history = deepcopy(turn.history)
     messages = await manager.transform_messages(
         turn,
-        render_request_messages(state.instructions, state.history),
+        render_request_messages(turn.instructions, turn.history),
     )
 
     assert len(model.calls) == 1
-    assert state.history == prepared_history
+    assert turn.history == prepared_history
     projections = [
         item
-        for item in state.history
+        for item in turn.history
         if is_internal_message(item, origin="agentlane.compaction.context")
     ]
     assert len(projections) == (0 if retain_plan_call else 1)
     assert "Verify changes" in str(messages)
-    assert (call in state.history) == retain_plan_call
+    assert (call in turn.history) == retain_plan_call
     if projections:
-        assert state.history.index(projections[0]) < len(state.history) - 1
+        assert turn.history.index(projections[0]) < len(turn.history) - 1
 
 
 @pytest.mark.asyncio
@@ -736,24 +739,25 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
         await manager.prepare_turn(turn)
         await manager.prepare_request(turn)
         await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
+            turn, render_request_messages(turn.instructions, turn.history)
         )
+        state.apply(turn)
 
         projections = [
             message
-            for message in render_request_messages(None, state.history)
+            for message in render_request_messages(None, turn.history)
             if is_internal_message(message, origin="agentlane.compaction.context")
         ]
         assert len(model.calls) == attempt + 1
         assert len(projections) == (0 if retain_latest else 1)
         assert any(
             isinstance(item, dict) and item.get("tool_call_id") == "b"
-            for item in state.history
+            for item in turn.history
         )
         assert (
             any(
                 isinstance(item, dict) and item.get("tool_call_id") == "last-a"
-                for item in state.history
+                for item in turn.history
             )
             == retain_latest
         )

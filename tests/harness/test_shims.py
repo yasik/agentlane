@@ -241,7 +241,7 @@ class _FailAfterMutationShim(Shim):
         return "fail-after-mutation"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count >= 1:
+        if turn.turn_count >= 1:
             turn.run_state.shim_state["marker"] = "before-failure"
             raise RuntimeError("shim failure")
 
@@ -310,10 +310,10 @@ def test_prepared_turn_replace_history_copies_items() -> None:
 
     replacement["content"] = "mutated after replacement"
     content_parts[0]["text"] = "mutated after replacement"
-    assert state.history == [
+    assert turn.history == [
         {"role": "assistant", "content": [{"type": "text", "text": "kept"}]}
     ]
-    assert state.history[0] is not replacement
+    assert turn.history[0] is not replacement
 
 
 def test_default_agent_shim_can_add_tools() -> None:

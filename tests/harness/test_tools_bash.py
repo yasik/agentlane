@@ -691,7 +691,6 @@ def test_bash_tool_prompt_snippet_through_harness_tools_shim() -> None:
             instructions="Base",
             history=[],
             responses=[],
-            turn_count=1,
         )
         turn = PreparedTurn(
             run_state=state,
@@ -701,7 +700,7 @@ def test_bash_tool_prompt_snippet_through_harness_tools_shim() -> None:
 
         await bound.prepare_turn(turn)
         await bound.prepare_request(turn)
-        return cast(str, state.instructions)
+        return cast(str, turn.instructions)
 
     instructions = asyncio.run(scenario())
 

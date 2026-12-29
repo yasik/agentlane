@@ -89,7 +89,7 @@ class _BoundSkillsShim(BoundShim):
         )
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        if len(self._catalog) == 0 or turn.run_state.turn_count != 1:
+        if len(self._catalog) == 0 or turn.turn_count != 1:
             return
 
         # Other shims can remove the tool in `prepare_turn`. The skills are of no use

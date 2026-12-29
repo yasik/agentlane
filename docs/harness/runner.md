@@ -108,16 +108,17 @@ Before each model call, the runner works from one
 
 That object carries:
 
-1. the working `RunState` (which itself holds the persisted instructions and
-   history)
+1. the draft of the turn: its instructions, its history, and its turn number
 2. the effective visible tools for the turn
 3. the effective model arguments for the turn
 4. per-run transient state shared across shim callbacks
+5. the working `RunState`, which is the conversation without this turn
 
-Instructions are not a separate top-level field. They live inside the run state
-and are read or mutated through the run state, including the
+Shims read and change the draft, for example with the
 `set_system_instruction(...)` and `append_system_instruction(...)` helpers on
-the prepared turn.
+the prepared turn. When the request is complete, the runner writes the draft to
+the run state. A turn whose preparation fails or is cancelled does not change
+the run state.
 
 If bound shims exist, they are called in descriptor order to adjust that
 prepared turn before the runner builds the canonical message list. They may
@@ -208,7 +209,9 @@ Each emitted item is a `RunEvent`, a union tagged by `RunEventKind`:
    first-party plan-tool call
 
 `RunStateSnapshotEvent` boundaries are named by `RunStateSnapshotBoundary`:
-`run_start`, `turn_prepared`, `tool_round_end`, and `run_end`. The snapshot
+`run_start`, `turn_prepared`, `tool_round_end`, and `run_end`. The runner emits
+`turn_prepared` after it writes a prepared turn to the run state, so a turn whose
+preparation fails has no such event. The snapshot
 itself is compact (`turn_count`, `history_length`, `response_count`, and a copy
 of `shim_state`) rather than the full working state.
 
@@ -409,14 +412,14 @@ to resume the conversation. The persisted `shim_state` survives across resumes.
 persist history that you copy from hooks or from `RunLLMStartEvent.messages`,
 because it can contain ephemeral messages.
 
-`turn_count` counts turns _started_, not completed: the runner increments it at
-the start of each turn, before shims prepare the turn and before the model is
-called. A turn whose preparation fails does not count. While turn N is being
-prepared or executed, `turn_count` is `N`, so the first turn observes `turn_count == 1`. A later run of the same conversation
-continues the count, so after a run finishes, `RunResult.turn_count` is the
-total number of turns of all completed runs so far.
-Gate first-turn logic on `turn_count == 1` rather than reading it as a
-completed-turns count.
+`RunState.turn_count` counts turns _started_, not completed: the runner counts a
+turn when it writes the prepared turn to the run state, immediately before the
+model call. A turn whose preparation fails does not count. While shims prepare
+turn N, `RunState.turn_count` is `N - 1` and `PreparedTurn.turn_count` is `N`.
+From the model call of turn N, `RunState.turn_count` is `N`. A later run of the
+same conversation continues the count, so after a run finishes,
+`RunResult.turn_count` is the total number of turns of all completed runs so far.
+In a shim, use `turn.turn_count == 1` to find the first turn.
 
 ## Request Ownership
 

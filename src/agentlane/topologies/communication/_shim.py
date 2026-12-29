@@ -11,7 +11,7 @@ from agentlane.harness.shims import (
     ToolSourceBinding,
 )
 from agentlane.harness.tools import HarnessToolsShim
-from agentlane.models import MessageDict, internal_message
+from agentlane.models import internal_message
 
 from ._client import Client
 from ._errors import Error
@@ -108,12 +108,10 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         self._agent = agent
         self._max_update_chars = max_update_chars
         self._position_key = position_key
-        self._pending_position: Position | None = None
 
     async def prepare_input(self, turn: PreparedTurn) -> None:
         """Add what is new to the end of the conversation."""
         await super().prepare_input(turn)
-        self._pending_position = None
 
         # The run state holds only JSON values.
         stored = turn.run_state.shim_state.get(self._position_key, {})
@@ -130,7 +128,8 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         except Error:
             return
 
-        self._pending_position = update.position
+        # The position moves only if the conversation gets this turn.
+        turn.shim_state_updates[self._position_key] = update.position.model_dump()
         if update.is_empty:
             return
 
@@ -140,21 +139,6 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         turn.append_history_item(
             internal_message({"role": "user", "content": text}, origin="communication")
         )
-
-    async def on_request_prepared(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-        error: BaseException | None,
-    ) -> None:
-        """Move the position only if the request keeps the update."""
-        await super().on_request_prepared(turn, messages, error)
-
-        # After a rejected request, the harness restores the history but not
-        # the state of the shims.
-        position, self._pending_position = self._pending_position, None
-        if error is None and position is not None:
-            turn.run_state.shim_state[self._position_key] = position.model_dump()
 
     def inherit_tools(
         self, names: frozenset[str]

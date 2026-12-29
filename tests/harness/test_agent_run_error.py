@@ -560,12 +560,12 @@ class _BoundFirstTurnShim(DelegatingBoundShim):
         self._shim = shim
 
     async def prepare_input(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count == 1:
+        if turn.turn_count == 1:
             turn.append_history_item("note")
         self._shim.fail_once("prepare_input")
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count == 1:
+        if turn.turn_count == 1:
             turn.append_system_instruction("Use the tools.")
         self._shim.fail_once("prepare_request")
 
@@ -837,7 +837,7 @@ class _RequestLog(Shim):
         return "request-log"
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        self.histories.append([*turn.run_state.history])
+        self.histories.append([*turn.history])
 
 
 @pytest.mark.asyncio
@@ -1104,7 +1104,7 @@ async def test_failed_preparation_keeps_the_state_of_a_finished_tool() -> None:
 
     class BoundFailSecondTurn(BoundShim):
         async def prepare_request(self, turn: PreparedTurn) -> None:
-            if turn.run_state.turn_count == 2:
+            if turn.turn_count == 2:
                 preparing.set()
                 await finished.wait()
                 raise ConnectionError("no connection")
@@ -1202,8 +1202,29 @@ async def test_cancellation_before_a_request_does_not_count_the_turn(
     assert model.calls[0][0]["content"] == "Work.\n\nUse the tools."
 
 
+async def _cancel_when_blocked(
+    agent: DefaultAgent, entered: asyncio.Event
+) -> AgentRunError:
+    """Cancel a run after its shim waits, so that the token must interrupt it."""
+    token = CancellationToken()
+    running = asyncio.create_task(agent.run("task", cancellation_token=token))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        token.cancel()
+        with pytest.raises(AgentRunError) as caught:
+            await asyncio.wait_for(running, 1)
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+    return caught.value
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocked_in", ["prepare_input", "prepare_request"])
+@pytest.mark.parametrize(
+    "blocked_in",
+    ["prepare_input", "prepare_request", "transform_messages", "validate_request"],
+)
 async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) -> None:
     """A slow callback, such as a summarizer call, must not delay the cancellation."""
 
@@ -1224,6 +1245,18 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
             del turn
             await self.block("prepare_request")
 
+        async def transform_messages(
+            self, turn: PreparedTurn, messages: list[MessageDict]
+        ) -> None:
+            del turn, messages
+            await self.block("transform_messages")
+
+        async def validate_request(
+            self, turn: PreparedTurn, messages: list[MessageDict]
+        ) -> None:
+            del turn, messages
+            await self.block("validate_request")
+
         async def on_request_prepared(
             self,
             turn: PreparedTurn,
@@ -1238,27 +1271,74 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
                 self.entered.set()
                 await asyncio.Event().wait()
 
-    token = CancellationToken()
     model = _model("run", make_assistant_response("must not run"))
     shim = BlockedShim()
-    agent = _agent(model, shim)
-
-    # Cancel only after the callback waits, so that the token must interrupt it.
-    running = asyncio.create_task(agent.run("task", cancellation_token=token))
-    try:
-        await asyncio.wait_for(shim.entered.wait(), 1)
-        token.cancel()
-        with pytest.raises(AgentRunError) as caught:
-            await asyncio.wait_for(running, 1)
-    finally:
-        running.cancel()
-        await asyncio.gather(running, return_exceptions=True)
+    error = await _cancel_when_blocked(_agent(model, shim), shim.entered)
 
     # Nothing of the turn remains, and the shim gets the cancellation.
-    state = caught.value.state
+    state = error.state
     assert (state.history, state.turn_count) == (["task"], 0)
     assert [type(error) for error in shim.reported] == [asyncio.CancelledError]
     assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_cancellation_in_the_success_report_keeps_the_turn() -> None:
+    """A shim can remove input from its source when it gets the success report."""
+
+    class BlockedReport(Shim):
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+
+        @property
+        def name(self) -> str:
+            return "blocked-report"
+
+        async def prepare_input(self, turn: PreparedTurn) -> None:
+            turn.append_history_item("note")
+
+        async def on_request_prepared(
+            self,
+            turn: PreparedTurn,
+            messages: list[MessageDict],
+            error: BaseException | None,
+        ) -> None:
+            del turn, messages
+            if error is None:
+                self.entered.set()
+                await asyncio.Event().wait()
+
+    model = _model("run", make_assistant_response("must not run"))
+    shim = BlockedReport()
+    error = await _cancel_when_blocked(_agent(model, shim), shim.entered)
+
+    # The conversation already has the turn, so the input of the shim is not lost.
+    state = error.state
+    assert (state.history, state.turn_count) == (["task", "note"], 1)
+    assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_change_to_a_turn_after_its_request_has_no_effect() -> None:
+    """The draft is for the preparation. The conversation has its own history."""
+
+    class LateShim(Shim):
+        @property
+        def name(self) -> str:
+            return "late"
+
+        async def on_model_response(
+            self, turn: PreparedTurn, response: ModelResponse
+        ) -> None:
+            del response
+            turn.append_history_item("late note")
+
+    agent = _agent(_model("run", make_assistant_response("done")), LateShim())
+
+    await agent.run("task")
+
+    assert agent.run_state is not None
+    assert "late note" not in agent.run_state.history
 
 
 @pytest.mark.asyncio
@@ -1272,7 +1352,7 @@ async def test_cancelled_preparation_does_not_restore_ephemeral_messages() -> No
 
     class BoundEphemeralShim(BoundShim):
         async def prepare_request(self, turn: PreparedTurn) -> None:
-            if turn.run_state.turn_count == 1:
+            if turn.turn_count == 1:
                 note: MessageDict = {"role": "user", "content": "temporary"}
                 turn.append_history_item(
                     internal_message(note, origin="test", ephemeral=True)
