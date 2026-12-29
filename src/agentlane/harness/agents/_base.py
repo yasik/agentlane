@@ -168,18 +168,11 @@ async def _input_or_stop(
     if cancellation_token is None:
         return await next_input
 
-    # The wait ends when the input arrives or when the token is cancelled. A
-    # cancellation of the caller is not a stop: it raises here.
+    # The token cancels only the wait. `gather` returns after the wait has ended,
+    # with its cleanup. A cancellation of the caller is not a stop: it raises here.
     wait = asyncio.ensure_future(next_input)
-    stop = asyncio.ensure_future(cancellation_token.wait_cancelled())
-    try:
-        await asyncio.wait((wait, stop), return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        # End the two tasks, and let the wait finish its cleanup before the
-        # agent continues.
-        stop.cancel()
-        wait.cancel()
-        await asyncio.wait((wait, stop))
+    cancellation_token.link_future(wait)
+    await asyncio.gather(wait, return_exceptions=True)
 
     # The token decides. An input that arrives together with the stop is not
     # used, because its run cannot start. An error of the wait still reaches the

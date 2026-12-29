@@ -52,6 +52,14 @@ shared [design and review rules](../design.md).
   Example: `is_active`
 - Internal modules should use underscore-prefixed filenames. Detailed module and
   export rules live in [modules.md](./modules.md).
+- Give each instance attribute of a class with behavior a private name, for
+  example `self._state`. This applies in an internal module too. A public name
+  says that other code uses the attribute.
+- Other code uses the methods of the object. If it must read a value, add a
+  property. If it must change a value, add a method for that change.
+- Public fields are for data types, whose purpose is to hold values: a dataclass
+  or a Pydantic model that other code reads, and the data of an exception. A
+  dataclass that keeps internal state for its own methods is not a data type.
 
 ## Comments and docstrings
 

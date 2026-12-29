@@ -602,7 +602,8 @@ cancel it:
   conversation with the work of that run.
 - **While the agent is idle:** no run is open, so `run_until_stopped(...)` returns the
   result of the last run, as it does after `None`. An input that `next_input` returns
-  together with the stop, or after it, is not used.
+  together with the stop, or after it, is not used. If the token is already cancelled
+  when the run ends, `next_input` does not start.
 
 If you cancel the task that awaits `run_until_stopped(...)`, you get
 `asyncio.CancelledError`. An idle agent loses no work, because its conversation is

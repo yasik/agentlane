@@ -6,7 +6,13 @@ from typing import Any
 
 import pytest
 
-from agentlane.harness import AgentDescriptor, AgentRunError, RunResult
+from agentlane.harness import (
+    AgentDescriptor,
+    AgentRunError,
+    RunnerHooks,
+    RunResult,
+    Task,
+)
 from agentlane.harness.agents import DefaultAgent
 from agentlane.models import MessageDict, ModelResponse
 from agentlane.runtime import CancellationToken
@@ -128,7 +134,7 @@ async def test_token_stops_an_idle_agent_with_its_last_result(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("input_waits", [False, True])
-async def test_token_that_is_cancelled_before_the_wait_stops_the_agent(
+async def test_token_that_next_input_cancels_stops_the_agent(
     input_waits: bool,
 ) -> None:
     model = _model("one", "two")
@@ -210,6 +216,96 @@ async def test_input_that_arrives_after_the_stop_is_not_used() -> None:
 
     assert result.final_output == "one"
     assert len(model.calls) == 1
+
+
+class _StopAtRunEnd(RunnerHooks):
+    """Cancel the token when a run that succeeds ends."""
+
+    def __init__(self, token: CancellationToken) -> None:
+        self._token = token
+
+    async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
+        del task, result
+        self._token.cancel()
+
+
+@pytest.mark.asyncio
+async def test_token_cancelled_at_the_end_of_a_run_leaves_the_next_input() -> None:
+    token = CancellationToken()
+    inbox = _Inbox("second")
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(name="worker", model=_model("one", "two")),
+        hooks=_StopAtRunEnd(token),
+    )
+
+    result = await agent.run_until_stopped(
+        "first", next_input=inbox.next_input, cancellation_token=token
+    )
+
+    # `next_input` did not start, so the input is still there for the caller.
+    assert result.final_output == "one"
+    assert inbox.results == []
+    assert inbox.inputs.qsize() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_stopped", [False, True])
+async def test_cancelled_caller_leaves_no_wait_behind(is_stopped: bool) -> None:
+    token = CancellationToken()
+    is_idle, is_in_cleanup = asyncio.Event(), asyncio.Event()
+    ended: list[str] = []
+
+    async def next_input(result: RunResult) -> str:
+        del result
+        is_idle.set()
+        try:
+            await asyncio.sleep(10)
+        finally:
+            is_in_cleanup.set()
+            try:
+                await asyncio.sleep(10)
+            finally:
+                ended.append("wait")
+
+        return "second"
+
+    running = asyncio.create_task(
+        _agent(_model("one")).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        )
+    )
+    await asyncio.wait_for(is_idle.wait(), 1)
+
+    # The first cancellation starts the cleanup, and the second one ends it.
+    if is_stopped:
+        token.cancel()
+    else:
+        running.cancel()
+    await asyncio.wait_for(is_in_cleanup.wait(), 1)
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, 1)
+
+    assert ended == ["wait"]
+
+
+def test_token_works_across_separate_event_loops() -> None:
+    token = CancellationToken()
+
+    async def call() -> RunResult:
+        inbox = _Inbox("second", None)
+
+        async def next_input(result: RunResult) -> str | None:
+            # Let the agent wait for the token and the input for some time.
+            await asyncio.sleep(0.01)
+            return await inbox.next_input(result)
+
+        return await _agent(_model("one", "two")).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        )
+
+    assert [asyncio.run(call()).final_output for _ in range(2)] == ["two", "two"]
 
 
 class _StopInCall(SequenceModel):

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -515,6 +516,20 @@ def test_helper_that_holds_a_slot_gets_thread_limit_without_waiting() -> None:
         ]
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_handoff_start_turn_ends_with_the_handoff(fails: bool) -> None:
+    state = AgentDelegationState(max_depth=1, max_threads=1)
+    target = AgentId.from_values("worker", "target")
+
+    with suppress(LookupError):
+        with state.handoff(recipient=target, run_start_turn=0):
+            assert state.run_start_turn(target, default=5) == 0
+            if fails:
+                raise LookupError("delivery failed")
+
+    assert state.run_start_turn(target, default=5) == 5
 
 
 def test_cancelled_slot_wait_reserves_no_slot() -> None:

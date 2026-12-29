@@ -3,9 +3,9 @@
 import asyncio
 import json
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import AsyncExitStack, contextmanager
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Any, Literal, Protocol, cast, runtime_checkable
 
@@ -174,7 +174,6 @@ class RunnerTask(Protocol):
     def shims(self) -> Sequence[Shim] | None: ...
 
 
-@dataclass(slots=True)
 class AgentDelegationState:
     """Process-local guard state for spawned agent calls and handoffs.
 
@@ -188,16 +187,32 @@ class AgentDelegationState:
     ``await`` between them, so they need no lock.
     """
 
-    max_depth: int
-    max_threads: int
-    _live_agents: int = 0
-    _depth_by_agent: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
-    _waiters: deque[asyncio.Future[None]] = field(
-        default_factory=deque[asyncio.Future[None]]
-    )
-    run_start_turns: dict[AgentId, int] = field(default_factory=dict[AgentId, int])
-    """Turn count at the start of the run, for each agent that continues it
-    after a handoff."""
+    def __init__(self, *, max_depth: int, max_threads: int) -> None:
+        self._max_depth = max_depth
+        self._max_threads = max_threads
+        self._live_agents = 0
+        self._depth_by_agent: dict[AgentId, int] = {}
+        self._waiters: deque[asyncio.Future[None]] = deque()
+
+        # Turn count at the start of the run, for each agent that continues it
+        # after a handoff.
+        self._run_start_turns: dict[AgentId, int] = {}
+
+    def run_start_turn(self, agent_id: AgentId, *, default: int) -> int:
+        """Return the start turn of the run that this agent continues.
+
+        An agent that does not continue a run gets `default`.
+        """
+        return self._run_start_turns.get(agent_id, default)
+
+    @contextmanager
+    def handoff(self, *, recipient: AgentId, run_start_turn: int) -> Generator[None]:
+        """Let the recipient count its turns from the start of the current run."""
+        self._run_start_turns[recipient] = run_start_turn
+        try:
+            yield
+        finally:
+            del self._run_start_turns[recipient]
 
     async def reserve_child(
         self,
@@ -212,11 +227,11 @@ class AgentDelegationState:
         """
         parent_depth = self._depth_by_agent.get(parent_id, 0)
         child_depth = parent_depth + 1
-        if child_depth > self.max_depth:
+        if child_depth > self._max_depth:
             return _AgentDelegationLimit.DEPTH
 
         # Only a caller that holds no slot can wait without a deadlock.
-        while self._live_agents >= self.max_threads:
+        while self._live_agents >= self._max_threads:
             if parent_id in self._depth_by_agent:
                 return _AgentDelegationLimit.THREAD
 
@@ -334,69 +349,69 @@ class RunLoop:
         run_events: RunEventEmitter | None = None,
         control_stream: BaseRunStream[Any] | None = None,
     ) -> None:
-        self.agent = agent
-        self.runner_task = runner_task
-        self.model = model
-        self.state = state
-        self.shims = _shim_manager(self.agent)
+        self._agent = agent
+        self._runner_task = runner_task
+        self._model = model
+        self._state = state
+        self._shims = _shim_manager(self._agent)
 
         # Pass run hooks to delegated children. Shim hooks follow shim
         # inheritance instead, so a child that inherits a shim does not get
         # its hooks twice.
-        self.agent_delivery = AgentDelivery(
+        self._agent_delivery = AgentDelivery(
             agent,
             delegate_runner,
             cancellation_token,
             child_hooks=runner_hooks_without(
                 hooks,
-                self.shims.runner_hooks if self.shims is not None else (),
+                self._shims.runner_hooks if self._shims is not None else (),
             ),
         )
-        self.agent_delegation = agent_delegation
-        self.tool_executor = tool_executor
-        self.hooks = hooks
-        self.max_attempts = max_attempts
-        self.max_turns = max_turns
-        self.is_retryable = is_retryable
-        self.cancellation_token = cancellation_token
-        self.emit = emit
-        self.run_events = run_events
-        self.control_stream = control_stream
+        self._agent_delegation = agent_delegation
+        self._tool_executor = tool_executor
+        self._hooks = hooks
+        self._max_attempts = max_attempts
+        self._max_turns = max_turns
+        self._is_retryable = is_retryable
+        self._cancellation_token = cancellation_token
+        self._emit = emit
+        self._run_events = run_events
+        self._control_stream = control_stream
 
         # Child loops have no emitter of their own but inherit the stream's
         # event hooks, so they register their delegation tools through them.
-        self.event_emitters = run_event_emitters(hooks)
+        self._event_emitters = run_event_emitters(hooks)
 
         # Keep tool budgets, pending results, and accepted input local to this run.
-        self.transient_state = DefaultRunContext()
-        self.tool_call_counts: dict[str, int] = {}
-        self.tool_round_trips = 0
-        self.pending_calls: dict[str, _PendingToolCall] = {}
+        self._transient_state = DefaultRunContext()
+        self._tool_call_counts: dict[str, int] = {}
+        self._tool_round_trips = 0
+        self._pending_calls: dict[str, _PendingToolCall] = {}
 
         # Keep finished work that is not in the history yet, in case the run fails.
-        self.unsaved_calls: list[ToolCall] = []
-        self.unsaved_results: dict[str, MessageDict] = {}
-        self.unsaved_input: list[MessageDict] = []
+        self._unsaved_calls: list[ToolCall] = []
+        self._unsaved_results: dict[str, MessageDict] = {}
+        self._unsaved_input: list[MessageDict] = []
 
         self._request_messages: list[MessageDict] = []
-        self.inherited_turn: PreparedTurn | None = None
+        self._inherited_turn: PreparedTurn | None = None
 
         # A handoff continues the run of the previous agent and its turn limit.
-        self.run_start_turn = agent_delegation.run_start_turns.get(
-            agent.id, state.turn_count
+        self._run_start_turn = agent_delegation.run_start_turn(
+            agent.id, default=state.turn_count
         )
 
         # Build the harness retry policy once for models that do not own retries.
         self._retryable_run_once = retry_on_errors(
-            max_retries=self.max_attempts,
-            is_retryable=self.is_retryable,
+            max_retries=self._max_attempts,
+            is_retryable=self._is_retryable,
         )(self._run_once)
 
     async def run(self) -> RunResult:
         """Execute turns and close model and tool resources on every exit path."""
         # A run changes its state. Stop here, before the model session opens, so
         # that a committed state does not fail in the cleanup of the run.
-        if self.state.committed:
+        if self._state.committed:
             raise ValueError(
                 "A run needs a working run state. Pass `state.branch()` to "
                 "continue a committed state."
@@ -408,25 +423,25 @@ class RunLoop:
         # Open the model session before binding controls or starting the run.
         model_scope = AsyncExitStack()
         try:
-            async with cancellation_scope(self.cancellation_token):
-                model = await model_scope.enter_async_context(self.model.open_run())
+            async with cancellation_scope(self._cancellation_token):
+                model = await model_scope.enter_async_context(self._model.open_run())
 
-            if self.control_stream is not None:
-                self.control_stream.bind_steering(model.steer)
+            if self._control_stream is not None:
+                self._control_stream.bind_steering(model.steer)
 
             # Notify hooks and shims before the first prepared turn.
-            await self.hooks.on_agent_start(self.agent, self.state)
-            if self.shims is not None:
-                async with cancellation_scope(self.cancellation_token):
-                    await self.shims.on_run_start(self.state, self.transient_state)
-            if self.run_events is not None:
-                self.run_events.state_snapshot(
-                    RunStateSnapshotBoundary.RUN_START, self.state
+            await self._hooks.on_agent_start(self._agent, self._state)
+            if self._shims is not None:
+                async with cancellation_scope(self._cancellation_token):
+                    await self._shims.on_run_start(self._state, self._transient_state)
+            if self._run_events is not None:
+                self._run_events.state_snapshot(
+                    RunStateSnapshotBoundary.RUN_START, self._state
                 )
 
             # Join background tools before model and shim cleanup on every exit path.
             with agent_span(
-                name=self.runner_task.name, disabled=self.model.tracing.is_disabled()
+                name=self._runner_task.name, disabled=self._model.tracing.is_disabled()
             ) as span:
                 try:
                     result = await self._run_turns(model, span)
@@ -440,7 +455,7 @@ class RunLoop:
             # Attach undelivered call IDs to the original failure for diagnosis.
             unresolved = [
                 call_id
-                for call_id, entry in self.pending_calls.items()
+                for call_id, entry in self._pending_calls.items()
                 if not entry.delivered
             ]
             if unresolved:
@@ -459,7 +474,7 @@ class RunLoop:
         # input, the next run returns that answer: the model has no more work, and many
         # models reject a conversation that ends with their own answer. The check is
         # before the request preparation, which can call a model to compact the history.
-        answer = _final_answer(self.state.responses, turn.history)
+        answer = _final_answer(self._state.responses, turn.history)
         if answer is not None:
             return self._result(answer.content)
 
@@ -479,31 +494,34 @@ class RunLoop:
 
     async def _prepare_turn(self) -> PreparedTurn:
         # A cancelled run must not prepare a turn.
-        if self.cancellation_token is not None and self.cancellation_token.is_cancelled:
+        if (
+            self._cancellation_token is not None
+            and self._cancellation_token.is_cancelled
+        ):
             raise asyncio.CancelledError
 
         if (
-            self.max_turns is not None
-            and self.state.turn_count - self.run_start_turn >= self.max_turns
+            self._max_turns is not None
+            and self._state.turn_count - self._run_start_turn >= self._max_turns
         ):
             raise MaxTurnsExceededError(
-                f"Runner exceeded the configured turn limit of {self.max_turns}."
+                f"Runner exceeded the configured turn limit of {self._max_turns}."
             )
 
         # Build this turn from the agent's configured defaults. The conversation
         # does not change until `_call_model` writes the turn.
         turn = PreparedTurn(
-            run_state=self.state,
-            tools=self.runner_task.tools,
-            model_args=_model_args(self.runner_task),
-            transient_state=self.transient_state,
+            run_state=self._state,
+            tools=self._runner_task.tools,
+            model_args=_model_args(self._runner_task),
+            transient_state=self._transient_state,
         )
 
         # Let shims adjust the turn and add input to it.
-        if self.shims is not None:
-            async with cancellation_scope(self.cancellation_token):
-                await self.shims.prepare_turn(
-                    turn, is_successor=self.inherited_turn is not None
+        if self._shims is not None:
+            async with cancellation_scope(self._cancellation_token):
+                await self._shims.prepare_turn(
+                    turn, is_successor=self._inherited_turn is not None
                 )
 
         return turn
@@ -511,22 +529,22 @@ class RunLoop:
     async def _prepare_request(self, turn: PreparedTurn) -> None:
         # An automatic successor keeps the previous turn's tool handlers, and the
         # provider already has its request.
-        if self.inherited_turn is not None:
+        if self._inherited_turn is not None:
             turn.replace_tools(
-                self._inherited_tools(self.inherited_turn.tools, turn.tools)
+                self._inherited_tools(self._inherited_turn.tools, turn.tools)
             )
-        elif self.shims is not None:
-            async with cancellation_scope(self.cancellation_token):
-                await self.shims.prepare_request(turn)
+        elif self._shims is not None:
+            async with cancellation_scope(self._cancellation_token):
+                await self._shims.prepare_request(turn)
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
             turn.replace_tools(
-                _limit_tools(turn.tools, self.tool_call_counts, self.tool_round_trips)
+                _limit_tools(turn.tools, self._tool_call_counts, self._tool_round_trips)
             )
 
         # Classify this task's delegation events against its final tool catalog.
-        if self.event_emitters:
+        if self._event_emitters:
             delegation_names = frozenset(
                 tool.name
                 for tool in (
@@ -542,8 +560,8 @@ class RunLoop:
                     ),
                 )
             )
-            for emitter in self.event_emitters:
-                emitter.register_delegation_tool_names(self.agent, delegation_names)
+            for emitter in self._event_emitters:
+                emitter.register_delegation_tool_names(self._agent, delegation_names)
 
     def _inherited_tools(
         self, inherited: Tools | None, current: Tools | None
@@ -570,37 +588,37 @@ class RunLoop:
         # One scope covers the request, the write of the turn, and the report. A
         # cancellation before the write drops the turn. After the write, it keeps
         # the turn and can only interrupt a report that waits.
-        async with cancellation_scope(self.cancellation_token):
+        async with cancellation_scope(self._cancellation_token):
             # A successor already uses the accepted projection, including context
             # that transforms added without persisting it. Do not rewrite or validate
             # that input as if this were another request to the provider.
-            if self.inherited_turn is not None:
+            if self._inherited_turn is not None:
                 messages = self._request_messages
             else:
                 messages = render_request_messages(turn.instructions, turn.history)
-                if self.shims is not None:
-                    messages = await self.shims.transform_messages(turn, messages)
+                if self._shims is not None:
+                    messages = await self._shims.transform_messages(turn, messages)
                 self._request_messages = messages
 
             # The request is complete. This is the one place that writes a turn to
             # the conversation.
-            self.state.apply(turn)
+            self._state.apply(turn)
 
             # Only the stream's root loop emits state snapshots.
-            if self.run_events is not None:
-                self.run_events.state_snapshot(
-                    RunStateSnapshotBoundary.TURN_PREPARED, self.state
+            if self._run_events is not None:
+                self._run_events.state_snapshot(
+                    RunStateSnapshotBoundary.TURN_PREPARED, self._state
                 )
 
             # Shims learn of a prepared request only after the conversation has it,
             # so a shim can then remove the input from its source.
-            if self.shims is not None and self.inherited_turn is None:
-                await self.shims.notify_request_prepared(turn, messages, None)
+            if self._shims is not None and self._inherited_turn is None:
+                await self._shims.notify_request_prepared(turn, messages, None)
 
         # Record the model round separately from the agent's tools and other work.
         with model_span:
             # Use terminal calls only when the model does not need live events.
-            if self.emit is None and not model.requires_streaming:
+            if self._emit is None and not model.requires_streaming:
                 response = await self._run_with_retry(
                     model=model,
                     messages=messages,
@@ -626,7 +644,7 @@ class RunLoop:
                     messages=messages,
                     tools=turn.tools,
                     model_args=turn.model_args,
-                    emit=self.emit or (lambda event: None),
+                    emit=self._emit or (lambda event: None),
                     parent_span=model_span,
                 )
 
@@ -650,16 +668,16 @@ class RunLoop:
         span: Span[Any],
     ) -> RunResult | None:
         # Retain the response and the tool catalog used by an automatic successor.
-        self.state.add_response(response)
-        self.inherited_turn = (
+        self._state.add_response(response)
+        self._inherited_turn = (
             turn
             if completed.continuation == ModelContinuation.AUTOMATIC.value
             else None
         )
 
         # Let shims observe the response before selecting the next loop action.
-        if self.shims is not None:
-            await self.shims.on_model_response(turn, response)
+        if self._shims is not None:
+            await self._shims.on_model_response(turn, response)
 
         # Validate model output before reading the message or dispatching tools.
         if not response.choices:
@@ -722,15 +740,15 @@ class RunLoop:
         # Handoff transfers history itself. Other paths commit the response before
         # any steering input that follows it.
         if transition[0] is not _NextStep.HANDOFF:
-            self.state.append_history_items(
+            self._state.append_history_items(
                 [response, *(completed.input_messages or [])]
             )
-            self.unsaved_calls.clear()
-            self.unsaved_input.clear()
+            self._unsaved_calls.clear()
+            self._unsaved_input.clear()
 
             # Mirror the input the provider already accepted for its successor.
             # Only committed output and delivered steering extend that input.
-            if self.inherited_turn is not None:
+            if self._inherited_turn is not None:
                 self._request_messages = [
                     *self._request_messages,
                     *render_request_messages(
@@ -740,11 +758,13 @@ class RunLoop:
 
             # Capture steering only after delivery. A queued receipt does not
             # mean the model has received the new request.
-            if completed.input_messages and self.shims is not None:
-                await self.shims.on_input_messages(self.state, completed.input_messages)
+            if completed.input_messages and self._shims is not None:
+                await self._shims.on_input_messages(
+                    self._state, completed.input_messages
+                )
 
             if tool_calls:
-                self.tool_round_trips += 1
+                self._tool_round_trips += 1
 
         match transition:
             case _NextStep.HANDOFF, tuple() as target:
@@ -771,9 +791,9 @@ class RunLoop:
 
             case _NextStep.WAIT_FOR_TOOLS, _:
                 # Deliver outstanding results before accepting a final answer.
-                async with cancellation_scope(self.cancellation_token):
+                async with cancellation_scope(self._cancellation_token):
                     messages = await _ready_tool_messages(
-                        self.pending_calls,
+                        self._pending_calls,
                         completed.required_tool_call_ids,
                     )
 
@@ -789,9 +809,9 @@ class RunLoop:
         # removes the ephemeral context from it.
         return RunResult(
             final_output=final_output,
-            responses=list(self.state.responses),
-            turn_count=self.state.turn_count,
-            run_state=self.state,
+            responses=list(self._state.responses),
+            turn_count=self._state.turn_count,
+            run_state=self._state,
         )
 
     def _next_step(
@@ -825,15 +845,15 @@ class RunLoop:
     ) -> list[ToolCall]:
         # A repeated call ID must refer to the same work already in progress.
         for call in calls:
-            pending = self.pending_calls.get(call.id)
+            pending = self._pending_calls.get(call.id)
             if pending is not None and pending.call != call:
                 raise _model_behavior_error(
                     CHANGED_TOOL_CALL_ARGUMENTS, raw_response=response
                 )
 
         # Exclude dispatched calls and verify that every required result is known.
-        normal = [call for call in calls if call.id not in self.pending_calls]
-        if set(required_ids) - set(self.pending_calls) - {call.id for call in normal}:
+        normal = [call for call in calls if call.id not in self._pending_calls]
+        if set(required_ids) - set(self._pending_calls) - {call.id for call in normal}:
             raise _model_behavior_error(
                 "Steering requires an unknown tool result.", raw_response=response
             )
@@ -869,8 +889,8 @@ class RunLoop:
                 args_model=definition.args_type(),
             )
         except ModelBehaviorError as exc:
-            self.tool_round_trips += 1
-            self.state.append_history_items(
+            self._tool_round_trips += 1
+            self._state.append_history_items(
                 [
                     response,
                     _tool_result_message(
@@ -901,9 +921,9 @@ class RunLoop:
         # Run remaining calls with budgets that include tools started during streaming.
         messages: list[MessageDict] = []
         if normal_calls:
-            if self.pending_calls and tools is not None:
+            if self._pending_calls and tools is not None:
                 tools = _limit_tools(
-                    tools, self.tool_call_counts, self.tool_round_trips - 1
+                    tools, self._tool_call_counts, self._tool_round_trips - 1
                 )
 
             messages = await self._execute_tool_calls(
@@ -915,14 +935,14 @@ class RunLoop:
 
         for call in normal_calls:
             name = call.function.name or ""
-            self.tool_call_counts[name] = self.tool_call_counts.get(name, 0) + 1
+            self._tool_call_counts[name] = self._tool_call_counts.get(name, 0) + 1
 
         # Wait for required results. With no outputs to send, wait for the next
         # tool result; otherwise collect only results that are already ready.
-        async with cancellation_scope(self.cancellation_token):
+        async with cancellation_scope(self._cancellation_token):
             messages.extend(
                 await _ready_tool_messages(
-                    self.pending_calls,
+                    self._pending_calls,
                     completed.required_tool_call_ids,
                     wait=not messages,
                 )
@@ -930,22 +950,22 @@ class RunLoop:
 
         # Commit tool outputs together before reporting the end of the round.
         self._save_tool_messages(messages)
-        if self.run_events is not None:
-            self.run_events.state_snapshot(
-                RunStateSnapshotBoundary.TOOL_ROUND_END, self.state
+        if self._run_events is not None:
+            self._run_events.state_snapshot(
+                RunStateSnapshotBoundary.TOOL_ROUND_END, self._state
             )
 
     def _keep_result(self, message: MessageDict) -> None:
         """Keep one tool result until its round is in the history."""
-        self.unsaved_results[str(message["tool_call_id"])] = message
+        self._unsaved_results[str(message["tool_call_id"])] = message
 
     def _save_tool_messages(self, messages: list[MessageDict]) -> None:
         """Add tool results to the history."""
-        self.state.append_history_items(messages)
+        self._state.append_history_items(messages)
 
         # Some providers use a call ID again in a later turn.
         for message in messages:
-            self.unsaved_results.pop(str(message["tool_call_id"]), None)
+            self._unsaved_results.pop(str(message["tool_call_id"]), None)
 
     def _save_unfinished_turn(self) -> None:
         """Save the work of a failed run that is not in the history yet.
@@ -956,33 +976,33 @@ class RunLoop:
 
         # Answer the calls of the saved responses first. A model also rejects a
         # response that follows a call without a result.
-        state = self.state
+        state = self._state
         state.append_history_items(
             [self._result_for(call) for call in _unanswered_tool_calls(state.history)]
         )
 
         # A stream can break after it started async tools and before its response.
         # Save their calls, so that the next run does not start the same work again.
-        if self.unsaved_calls:
+        if self._unsaved_calls:
             state.append_history_items(
                 [
                     {
                         "role": MessageRole.ASSISTANT.value,
                         "tool_calls": [
                             call.model_dump(mode="json", exclude_none=True)
-                            for call in self.unsaved_calls
+                            for call in self._unsaved_calls
                         ],
                     },
-                    *map(self._result_for, self.unsaved_calls),
+                    *map(self._result_for, self._unsaved_calls),
                 ]
             )
 
         # The model got this steering input, so the next run must also have it.
-        state.append_history_items(self.unsaved_input)
+        state.append_history_items(self._unsaved_input)
 
     def _result_for(self, call: ToolCall) -> MessageDict:
         """Return the kept result of one call, or a note that it did not finish."""
-        return self.unsaved_results.get(call.id) or _tool_result_message(
+        return self._unsaved_results.get(call.id) or _tool_result_message(
             tool_call=call,
             tool_name=call.function.name or "",
             content=MISSING_TOOL_CALL_RESULT,
@@ -996,7 +1016,7 @@ class RunLoop:
         span: Span[Any],
     ) -> None:
         # Stream replay must not start the same tool call twice.
-        previous = self.pending_calls.get(call.id)
+        previous = self._pending_calls.get(call.id)
         if previous is not None:
             if previous.call != call:
                 raise _model_behavior_error(
@@ -1023,15 +1043,15 @@ class RunLoop:
         # Check the call budget before reserving a call slot. A turn without
         # remaining round trips has no tools, so it cannot reach this check.
         limit = (tools.tool_call_limits or {}).get(name)
-        if limit is not None and self.tool_call_counts.get(name, 0) >= limit:
+        if limit is not None and self._tool_call_counts.get(name, 0) >= limit:
             raise _model_behavior_error(
                 "Async call exceeds the tool budget.", raw_response=None
             )
 
         # Count the call before starting it; do not retry work after a timeout.
-        self.tool_call_counts[name] = self.tool_call_counts.get(name, 0) + 1
-        self.unsaved_calls.append(call)
-        self.pending_calls[call.id] = _PendingToolCall(
+        self._tool_call_counts[name] = self._tool_call_counts.get(name, 0) + 1
+        self._unsaved_calls.append(call)
+        self._pending_calls[call.id] = _PendingToolCall(
             call,
             asyncio.create_task(
                 self._execute_one_tool_call(
@@ -1044,16 +1064,16 @@ class RunLoop:
         )
 
     def _has_pending_results(self) -> bool:
-        return any(not entry.delivered for entry in self.pending_calls.values())
+        return any(not entry.delivered for entry in self._pending_calls.values())
 
     async def _cancel_pending_calls(self) -> None:
-        for entry in self.pending_calls.values():
+        for entry in self._pending_calls.values():
             if not entry.task.done():
                 entry.task.cancel()
 
         # Wait for cancellation cleanup and observe errors from completed tasks.
         await asyncio.gather(
-            *(entry.task for entry in self.pending_calls.values()),
+            *(entry.task for entry in self._pending_calls.values()),
             return_exceptions=True,
         )
 
@@ -1065,7 +1085,7 @@ class RunLoop:
     ) -> None:
         # Remove run-scoped context, so end-of-run shims, events, and hooks see
         # the same history that the lifecycle commits.
-        self.state.drop_ephemeral_messages()
+        self._state.drop_ephemeral_messages()
         if run_error is not None:
             self._save_unfinished_turn()
 
@@ -1076,16 +1096,16 @@ class RunLoop:
         except BaseException as exc:
             cleanup_errors.append(exc)
 
-        if self.shims is not None:
+        if self._shims is not None:
             try:
-                await self.shims.on_run_end(result, self.transient_state)
+                await self._shims.on_run_end(result, self._transient_state)
             except BaseException as exc:
                 cleanup_errors.append(exc)
 
-        if self.run_events is not None:
+        if self._run_events is not None:
             try:
-                self.run_events.state_snapshot(
-                    RunStateSnapshotBoundary.RUN_END, self.state
+                self._run_events.state_snapshot(
+                    RunStateSnapshotBoundary.RUN_END, self._state
                 )
             except BaseException as exc:
                 cleanup_errors.append(exc)
@@ -1093,12 +1113,12 @@ class RunLoop:
         # Give hooks the failed run's working state before the lifecycle drops it.
         if run_error is not None:
             try:
-                await self.hooks.on_agent_error(self.agent, self.state, run_error)
+                await self._hooks.on_agent_error(self._agent, self._state, run_error)
             except BaseException as exc:
                 cleanup_errors.append(exc)
 
         try:
-            await self.hooks.on_agent_end(self.agent, result)
+            await self._hooks.on_agent_end(self._agent, result)
         except BaseException as exc:
             cleanup_errors.append(exc)
 
@@ -1155,21 +1175,21 @@ class RunLoop:
     ) -> ModelResponse:
         """Execute one single model attempt (no retry logic here)."""
 
-        await self.hooks.on_llm_start(self.agent, messages)
+        await self._hooks.on_llm_start(self._agent, messages)
 
         # Stop the call on token cancellation, also for a model that ignores
         # the token it receives.
-        async with cancellation_scope(self.cancellation_token):
+        async with cancellation_scope(self._cancellation_token):
             response = await model(
                 provider_messages(messages),
                 extra_call_args=model_args,
-                schema=self.runner_task.schema,
+                schema=self._runner_task.schema,
                 tools=tools,
-                cancellation_token=self.cancellation_token,
+                cancellation_token=self._cancellation_token,
                 parent_span=parent_span,
             )
 
-        await self.hooks.on_llm_end(self.agent, response)
+        await self._hooks.on_llm_end(self._agent, response)
 
         return response
 
@@ -1192,17 +1212,17 @@ class RunLoop:
         """
         completed_event: ModelStreamEvent | None = None
 
-        await self.hooks.on_llm_start(self.agent, messages)
+        await self._hooks.on_llm_start(self._agent, messages)
         async with (
-            cancellation_scope(self.cancellation_token),
+            cancellation_scope(self._cancellation_token),
             AsyncExitStack() as scope,
         ):
             stream = model.stream_response(
                 provider_messages(messages),
                 extra_call_args=model_args,
-                schema=self.runner_task.schema,
+                schema=self._runner_task.schema,
                 tools=tools,
-                cancellation_token=self.cancellation_token,
+                cancellation_token=self._cancellation_token,
                 parent_span=parent_span,
             )
             close = getattr(stream, "aclose", None)
@@ -1218,8 +1238,8 @@ class RunLoop:
                 ):
                     # Queued steering precedes the tool outputs that resume the
                     # response.
-                    self.state.insert_history_items(
-                        _steering_offset(self.state.history), event.input_messages
+                    self._state.insert_history_items(
+                        _steering_offset(self._state.history), event.input_messages
                     )
 
                     # Keep the accepted projection in sync too. This response
@@ -1234,9 +1254,9 @@ class RunLoop:
 
                     # This provider event confirms delivery during the stream.
                     # Save the request now so later compaction preserves it.
-                    if self.shims is not None:
-                        await self.shims.on_input_messages(
-                            self.state, event.input_messages
+                    if self._shims is not None:
+                        await self._shims.on_input_messages(
+                            self._state, event.input_messages
                         )
 
                 # Start a complete async call before waiting for more model output.
@@ -1249,7 +1269,7 @@ class RunLoop:
                     and event.response is not None
                 ):
                     completed_event = event
-                    self.unsaved_input = list(event.input_messages or [])
+                    self._unsaved_input = list(event.input_messages or [])
 
         # Validate the terminal contract before returning concrete values to the loop.
         if completed_event is None or completed_event.response is None:
@@ -1259,7 +1279,7 @@ class RunLoop:
             )
 
         response = completed_event.response
-        await self.hooks.on_llm_end(self.agent, response)
+        await self._hooks.on_llm_end(self._agent, response)
 
         return response, completed_event
 
@@ -1338,27 +1358,27 @@ class RunLoop:
         if isinstance(tool_definition, Tool):
             tool_config = replace(tools, tools=(tool_definition,))
             context = ToolExecutionContext(
-                run_id=str(self.agent.task_id),
-                agent_name=self.runner_task.name,
+                run_id=str(self._agent.task_id),
+                agent_name=self._runner_task.name,
                 tool_call_id=tool_call.id,
-                run_state=self.state,
+                run_state=self._state,
             )
-            tool_messages = await self.tool_executor.execute(
+            tool_messages = await self._tool_executor.execute(
                 tool_calls=[tool_call],
                 tools=tool_config,
-                cancellation_token=self.cancellation_token,
-                on_tool_start=lambda started_call: self.hooks.on_tool_call_start(
-                    self.agent,
+                cancellation_token=self._cancellation_token,
+                on_tool_start=lambda started_call: self._hooks.on_tool_call_start(
+                    self._agent,
                     started_call,
                 ),
-                on_tool_end=lambda ended_call, result: self.hooks.on_tool_call_end(
-                    self.agent,
+                on_tool_end=lambda ended_call, result: self._hooks.on_tool_call_end(
+                    self._agent,
                     ended_call,
                     result,
                 ),
                 on_tool_message=self._keep_result,
                 context={tool_call.id: context},
-                tracing=self.model.tracing,
+                tracing=self._model.tracing,
                 parent_span=parent_span,
             )
 
@@ -1398,7 +1418,7 @@ class RunLoop:
             return message
 
         # Hooks see only calls with valid arguments, as for normal tools.
-        await self.hooks.on_tool_call_start(self.agent, tool_call)
+        await self._hooks.on_tool_call_start(self._agent, tool_call)
 
         if isinstance(tool_definition, AgentTool):
             delegated_result = await self._run_delegated_sub_agent(
@@ -1422,7 +1442,7 @@ class RunLoop:
             content=delegated_result,
         )
         self._keep_result(message)
-        await self.hooks.on_tool_call_end(self.agent, tool_call, delegated_result)
+        await self._hooks.on_tool_call_end(self._agent, tool_call, delegated_result)
 
         return message
 
@@ -1445,8 +1465,8 @@ class RunLoop:
         # Resolve the child model and configuration before transferring state.
         if isinstance(tool_definition, HandoffTool):
             handoff_descriptor = _resolved_child_descriptor(
-                runner_task=self.runner_task,
-                parent_model=self.model,
+                runner_task=self._runner_task,
+                parent_model=self._model,
                 descriptor=tool_definition.descriptor,
             )
         else:
@@ -1454,12 +1474,12 @@ class RunLoop:
             handoff_descriptor = AgentDescriptor(
                 name=DEFAULT_HANDOFF_AGENT_NAME,
                 description=DEFAULT_HANDOFF_AGENT_DESCRIPTION,
-                model=config.model or self.model,
+                model=config.model or self._model,
                 instructions=config.instructions,
                 model_args=(
                     dict(config.model_args)
                     if config.model_args is not None
-                    else _model_args(self.runner_task)
+                    else _model_args(self._runner_task)
                 ),
                 schema=config.schema,
                 tools=config.tools,
@@ -1469,18 +1489,18 @@ class RunLoop:
         handoff_descriptor = replace(
             handoff_descriptor,
             shims=_child_shims(
-                agent=self.agent,
-                runner_task=self.runner_task,
+                agent=self._agent,
+                runner_task=self._runner_task,
                 visible_tools=tools,
                 policy=handoff_descriptor.tools,
                 inherit_definitions=False,
             )
             + tuple(handoff_descriptor.shims or ()),
         )
-        await self.hooks.on_tool_call_start(self.agent, handoff_call)
-        if self.run_events is not None:
-            self.run_events.handoff_start(
-                task=self.agent,
+        await self._hooks.on_tool_call_start(self._agent, handoff_call)
+        if self._run_events is not None:
+            self._run_events.handoff_start(
+                task=self._agent,
                 tool_call=handoff_call,
                 target_name=handoff_descriptor.name,
             )
@@ -1490,10 +1510,10 @@ class RunLoop:
         # turn, add a synthetic tool acknowledgement, and then add the optional
         # user-side delegation message.
         transferred_state = replace(
-            self.state,
+            self._state,
             instructions=handoff_descriptor.instructions,
             history=[
-                *self.state.history,
+                *self._state.history,
                 response,
                 _tool_result_message(
                     tool_call=handoff_call,
@@ -1502,64 +1522,62 @@ class RunLoop:
                 ),
                 parsed_input.task or default_handoff_task_message(),
             ],
-            responses=list(self.state.responses),
+            responses=list(self._state.responses),
         )
 
         recipient = delegated_agent_id(
-            self.agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
+            self._agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
         )
-        child = self.agent_delivery.bind_child(
+        child = self._agent_delivery.bind_child(
             recipient=recipient,
             descriptor=handoff_descriptor,
-            parent_tools=self.runner_task.base_tools,
+            parent_tools=self._runner_task.base_tools,
         )
 
         # Let the next agent count its turns from the start of this run.
-        run_start_turns = self.agent_delegation.run_start_turns
-        run_start_turns[recipient] = self.run_start_turn
-
-        # Deliver through the runtime, forwarding events and controls for streamed runs.
-        try:
-            if self.emit is None:
-                outcome = await self.agent_delivery.send(child, transferred_state)
-                handoff_result = require_handoff_result(outcome, child.run_failure)
-            else:
-                handoff_result = await self.agent_delivery.stream(
-                    child,
-                    transferred_state,
-                    emit=self.emit,
-                    control_stream=self.control_stream,
-                )
-        except BaseException:
-            # The child has control, so a failed run also keeps the child's work. The
-            # child can also finish before the delivery of its result fails.
-            failure = child.run_failure
-            child_state = failure.state if failure else child.run_state
-            self.state.adopt(child_state or transferred_state)
-            raise
-        finally:
-            del run_start_turns[recipient]
+        with self._agent_delegation.handoff(
+            recipient=recipient, run_start_turn=self._run_start_turn
+        ):
+            # Deliver through the runtime, forwarding events and controls for streamed runs.
+            try:
+                if self._emit is None:
+                    outcome = await self._agent_delivery.send(child, transferred_state)
+                    handoff_result = require_handoff_result(outcome, child.run_failure)
+                else:
+                    handoff_result = await self._agent_delivery.stream(
+                        child,
+                        transferred_state,
+                        emit=self._emit,
+                        control_stream=self._control_stream,
+                    )
+            except BaseException:
+                # The child has control, so a failed run also keeps the child's work. The
+                # child can also finish before the delivery of its result fails.
+                failure = child.run_failure
+                child_state = failure.state if failure else child.run_state
+                self._state.adopt(child_state or transferred_state)
+                raise
 
         # Parent cleanup must observe the final handoff outcome.
         if handoff_result.run_state is not None:
-            self.state.adopt(handoff_result.run_state)
+            self._state.adopt(handoff_result.run_state)
 
-        if self.run_events is not None:
-            self.run_events.handoff_end(
-                task=self.agent,
+        if self._run_events is not None:
+            self._run_events.handoff_end(
+                task=self._agent,
                 tool_call=handoff_call,
                 target_name=handoff_descriptor.name,
                 result=handoff_result,
             )
 
-        await self.hooks.on_tool_call_end(
-            self.agent, handoff_call, handoff_result.final_output
+        await self._hooks.on_tool_call_end(
+            self._agent, handoff_call, handoff_result.final_output
         )
 
         # The result of this run holds the state of this run, which now has the
         # conversation of the child. The committed state of the child stays with
         # the child.
-        return replace(handoff_result, run_state=self.state)
+        return replace(handoff_result, run_state=self._state)
 
     async def _run_delegated_sub_agent(
         self,
@@ -1571,15 +1589,15 @@ class RunLoop:
     ) -> str:
         """Run one delegated sub-agent as a subroutine and return text output."""
         child_descriptor = _resolved_child_descriptor(
-            runner_task=self.runner_task,
-            parent_model=self.model,
+            runner_task=self._runner_task,
+            parent_model=self._model,
             descriptor=descriptor,
         )
         child_descriptor = replace(
             child_descriptor,
             shims=_child_shims(
-                agent=self.agent,
-                runner_task=self.runner_task,
+                agent=self._agent,
+                runner_task=self._runner_task,
                 visible_tools=visible_tools,
                 policy=child_descriptor.tools,
                 inherit_definitions=False,
@@ -1589,7 +1607,7 @@ class RunLoop:
 
         return await self._deliver_agent_tool(
             recipient=delegated_agent_id(
-                self.agent.id, tool_name, kind=DelegationKind.TOOL
+                self._agent.id, tool_name, kind=DelegationKind.TOOL
             ),
             descriptor=child_descriptor,
             run_input=run_input,
@@ -1607,10 +1625,10 @@ class RunLoop:
 
         # Reserve a child slot before building or running the delegated task.
         child_id = delegated_agent_id(
-            self.agent.id, tool_name, kind=DelegationKind.TOOL
+            self._agent.id, tool_name, kind=DelegationKind.TOOL
         )
-        limit = await self.agent_delegation.reserve_child(
-            parent_id=self.agent.id,
+        limit = await self._agent_delegation.reserve_child(
+            parent_id=self._agent.id,
             child_id=child_id,
         )
         if limit == _AgentDelegationLimit.DEPTH:
@@ -1621,18 +1639,18 @@ class RunLoop:
         try:
             child_descriptor = AgentDescriptor(
                 name=parsed_input.name,
-                model=tool_definition.model or self.model,
+                model=tool_definition.model or self._model,
                 instructions=tool_definition.resolved_instructions(),
                 model_args=(
                     dict(tool_definition.model_args)
                     if tool_definition.model_args is not None
-                    else _model_args(self.runner_task)
+                    else _model_args(self._runner_task)
                 ),
                 schema=tool_definition.output_schema,
                 tools=tool_definition.tools,
                 shims=_child_shims(
-                    agent=self.agent,
-                    runner_task=self.runner_task,
+                    agent=self._agent,
+                    runner_task=self._runner_task,
                     visible_tools=visible_tools,
                     policy=tool_definition.tools,
                     inherit_definitions=True,
@@ -1645,7 +1663,7 @@ class RunLoop:
             )
         finally:
             # Release the slot after success, failure, or cancellation.
-            await self.agent_delegation.release_child(child_id=child_id)
+            await self._agent_delegation.release_child(child_id=child_id)
 
     async def _deliver_agent_tool(
         self,
@@ -1657,12 +1675,12 @@ class RunLoop:
         """Run one agent-as-tool child and render its result or failure."""
 
         # Use runtime delivery so child registration and lifecycle stay centralized.
-        child = self.agent_delivery.bind_child(
+        child = self._agent_delivery.bind_child(
             recipient=recipient,
             descriptor=descriptor,
-            parent_tools=self.runner_task.base_tools,
+            parent_tools=self._runner_task.base_tools,
         )
-        outcome = await self.agent_delivery.send(child, run_input)
+        outcome = await self._agent_delivery.send(child, run_input)
 
         # The outcome has only the text of an error. The child has the error itself
         # and its partial state.

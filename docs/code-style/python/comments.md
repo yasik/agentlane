@@ -50,21 +50,21 @@ restrictions:
 ```python
 # Build this turn from the agent's configured defaults.
 turn = PreparedTurn(
-    run_state=self.state,
-    tools=self.runner_task.tools,
-    model_args=_model_args(self.runner_task),
-    transient_state=self.transient_state,
+    run_state=self._state,
+    tools=self._runner_task.tools,
+    model_args=_model_args(self._runner_task),
+    transient_state=self._transient_state,
 )
 
 # Let shims adjust the turn before applying tool restrictions.
-if self.shims is not None:
-    async with cancellation_scope(self.cancellation_token):
-        await self.shims.prepare_turn(turn)
+if self._shims is not None:
+    async with cancellation_scope(self._cancellation_token):
+        await self._shims.prepare_turn(turn)
 
 # Remove exhausted tools before the next model request.
 if turn.tools is not None:
     turn.replace_tools(
-        _limit_tools(turn.tools, self.tool_call_counts, self.tool_round_trips)
+        _limit_tools(turn.tools, self._tool_call_counts, self._tool_round_trips)
     )
 
 return turn

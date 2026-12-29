@@ -41,10 +41,10 @@ class AgentDelivery:
         cancellation_token: CancellationToken | None,
         child_hooks: RunnerHooks | None = None,
     ) -> None:
-        self.agent = agent
-        self.runner = runner
-        self.cancellation_token = cancellation_token
-        self.child_hooks = child_hooks
+        self._agent = agent
+        self._runner = runner
+        self._cancellation_token = cancellation_token
+        self._child_hooks = child_hooks
 
     def bind_child(
         self,
@@ -57,22 +57,22 @@ class AgentDelivery:
 
         # Bind this child to its own id. Parallel children share a runtime type,
         # so a factory for the type would give each one the last descriptor.
-        return type(self.agent).bind(
+        return type(self._agent).bind(
             self._runtime(),
             recipient,
-            runner=self.runner,
+            runner=self._runner,
             descriptor=descriptor,
             parent_tools=parent_tools,
-            hooks=self.child_hooks,
-            parent_task_id=self.agent.id,
+            hooks=self._child_hooks,
+            parent_task_id=self._agent.id,
         )
 
     async def send(self, child: Task, run_input: RunInput) -> DeliveryOutcome:
         """Deliver input to the child through runtime messaging."""
-        return await self.agent.send_message(
+        return await self._agent.send_message(
             run_input,
             recipient=child.id,
-            cancellation_token=self.cancellation_token,
+            cancellation_token=self._cancellation_token,
         )
 
     async def stream(
@@ -93,7 +93,7 @@ class AgentDelivery:
         # Start the child only after checking its streaming capability.
         child_stream = await child.enqueue_input_stream(
             run_input,
-            cancellation_token=self.cancellation_token,
+            cancellation_token=self._cancellation_token,
         )
 
         # Route subsequent steering to the child that now owns the run.
@@ -111,7 +111,7 @@ class AgentDelivery:
 
     def _runtime(self) -> RuntimeEngine:
         """Return the runtime engine required for delegated agent routing."""
-        engine = getattr(self.agent, "_engine", None)
+        engine = getattr(self._agent, "_engine", None)
         if isinstance(engine, RuntimeEngine):
             return engine
 

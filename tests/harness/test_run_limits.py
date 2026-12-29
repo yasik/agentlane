@@ -177,6 +177,23 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
 
 
 @pytest.mark.asyncio
+async def test_handoffs_of_the_first_run_share_its_turn_limit() -> None:
+    model = SequenceModel(
+        [_call(name, '{"task":"go"}') for name in ("b", "a", "b", "a")]
+    )
+    first = AgentDescriptor(name="a", model=model)
+    second = AgentDescriptor(name="b", model=model, handoffs=(first,))
+    first.handoffs = (second,)
+    agent = DefaultAgent(descriptor=first, runner=Runner(max_turns=3))
+
+    # The first run starts at turn zero, which is also a valid start turn.
+    with pytest.raises(AgentRunError, match="turn limit of 3"):
+        await agent.run("work")
+
+    assert len(model.calls) == 3
+
+
+@pytest.mark.asyncio
 async def test_runner_without_a_turn_limit() -> None:
     model = SequenceModel(_echo_rounds(200))
     agent = DefaultAgent(
