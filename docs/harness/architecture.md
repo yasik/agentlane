@@ -121,7 +121,7 @@ calls the model, inspects the response, executes tools or handoffs, and either
 continues or returns a final result.
 
 That split is what makes resumable runs practical. The lifecycle can keep a
-stable baseline of `RunState`, while the runner works on a private copy for the
+stable baseline of `RunState`, while the runner works on a branch of it for the
 current turn.
 
 [`agentlane.harness.agents.DefaultAgent`](../../src/agentlane/harness/agents/__init__.py)

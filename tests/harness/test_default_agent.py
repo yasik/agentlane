@@ -14,7 +14,6 @@ from agentlane.harness import (
     RunStream,
     Task,
 )
-from agentlane.harness._run import copy_run_state
 from agentlane.harness.agents import AgentBase, DefaultAgent
 from agentlane.models import (
     MessageDict,
@@ -171,7 +170,7 @@ class _RecordingRunner(Runner):
         del hooks
         del cancellation_token
 
-        copied = copy_run_state(state)
+        copied = state.branch()
         self.calls.append(copied)
 
         if not isinstance(agent, Agent):
@@ -533,9 +532,10 @@ def test_default_agent_fork_branches_without_mutating_persisted_state() -> None:
         )
 
         first = await agent.run("first")
-        persisted_after_run = copy_run_state(agent.run_state)
-        if persisted_after_run is None:
+        persisted = agent.run_state
+        if persisted is None:
             raise AssertionError("Expected persisted state after first run.")
+        persisted_after_run = persisted.branch()
 
         branch = await agent.fork("branch")
 

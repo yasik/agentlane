@@ -8,9 +8,10 @@ queued and drained in order after the active turn completes.
 Key invariants maintained here:
 
 - **Single-writer**: only one runner invocation per ``AgentId`` at a time.
-- **Copy-on-write**: every runner turn receives a private working copy of
-  ``RunState``. The persisted baseline is updated only after a successful
-  return.
+- **One owner**: the baseline is a committed `RunState`, which does not
+  change. Every runner turn works on a branch of it. After a successful
+  return, the lifecycle commits the state of that run, and it is the new
+  baseline.
 - **Durable baseline**: the baseline never contains ephemeral messages. Run
   input can contain them; the lifecycle removes them when it commits a run.
 - **Fair drain**: queued inputs are processed one-at-a-time in FIFO order.
@@ -23,7 +24,7 @@ from asyncio import Future, get_running_loop
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, Self
+from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
 from faker import Faker
 from pydantic import BaseModel
@@ -62,10 +63,6 @@ from ._run import (
     RunResult,
     RunState,
     ShimState,
-    copy_history_item,
-    copy_instructions,
-    copy_run_state,
-    durable_run_state,
 )
 from ._stream import RunStream
 from ._stream_base import close_stream_callback
@@ -346,8 +343,8 @@ class AgentLifecycle:
 
     The lifecycle coordinates two concerns:
 
-    1. **State ownership** — it holds the persisted ``RunState`` baseline and
-       creates isolated working copies for each runner turn.
+    1. **State ownership** — it holds the committed ``RunState`` baseline and
+       runs each runner turn on a branch of it.
     2. **Queue drain** — when the agent is already running, new inputs are
        appended to an internal queue. The first enqueuer becomes the
        "drainer" and processes all pending inputs sequentially.
@@ -364,11 +361,9 @@ class AgentLifecycle:
         self._descriptor = descriptor
         self._configured_hooks = hooks
 
-        # Defensive copy so the caller's original is never mutated. A baseline
-        # never holds ephemeral context, because no run owns it.
-        self._run_state = (
-            durable_run_state(run_state) if run_state is not None else None
-        )
+        # A baseline is a committed state, so it holds no ephemeral context. A
+        # state that is not committed stays with the caller, unchanged.
+        self._run_state = run_state.as_committed() if run_state is not None else None
 
         self._run_failure: RunFailure | None = None
         self._pending_inputs: deque[_QueuedRunInput] = deque()
@@ -377,8 +372,8 @@ class AgentLifecycle:
         self._resolved_hooks: RunnerHooks | None = None
 
         # Guards `_pending_inputs` and `_is_running`. Held only for queue
-        # bookkeeping — never during expensive operations like state copies
-        # or runner invocations.
+        # bookkeeping — never during expensive operations like a state branch
+        # or a runner invocation.
         self._lock = asyncio.Lock()
         self._bind_lock = asyncio.Lock()
 
@@ -392,9 +387,10 @@ class AgentLifecycle:
         """Return the number of queued run inputs not yet started."""
         return len(self._pending_inputs)
 
-    def run_state_snapshot(self) -> RunState | None:
-        """Return an isolated copy suitable for persistence or inspection."""
-        return copy_run_state(self._run_state)
+    @property
+    def run_state(self) -> RunState | None:
+        """Return the committed state of the last successful run."""
+        return self._run_state
 
     @property
     def run_failure(self) -> RunFailure | None:
@@ -660,15 +656,21 @@ class AgentLifecycle:
                     self._fail_run(active_input, exc, working_state)
                 else:
                     # Commit the working state only after success, ensuring
-                    # the baseline always reflects a completed turn. Handoff
-                    # may complete through a delegated child agent, so the
-                    # runner can return a different final run state than the
-                    # local working copy that started the turn. Ephemeral
-                    # context ends with the run, so the commit removes it.
-                    committed_state = copy_run_state(result.run_state) or working_state
-                    committed_state.commit(working_state.revision + 1)
-                    self._run_state = committed_state
-                    result.run_state = copy_run_state(committed_state)
+                    # the baseline always reflects a completed turn. A runner
+                    # can return a different final state than the branch that
+                    # it got. The working state then takes that conversation,
+                    # as after a handoff, so a state of a different owner stays
+                    # as it is.
+                    final_state = result.run_state
+                    if final_state is not None and final_state is not working_state:
+                        working_state.adopt(final_state)
+
+                    # Ephemeral context ends with the run, so the commit
+                    # removes it. The baseline and the result then hold the
+                    # same committed state.
+                    working_state.commit(working_state.revision + 1)
+                    self._run_state = working_state
+                    result.run_state = working_state
                     _resolve_queued_input(active_input, result)
 
                 # Keep the active input until its outcome is delivered. An
@@ -725,6 +727,9 @@ def next_run_state(
 ) -> RunState:
     """Build the next working state for one queued input.
 
+    The working state is a branch, so the run changes neither the baseline nor a
+    state of the caller.
+
     Three cases:
       1. ``RunState`` input + no baseline → resume from the provided state.
       2. Plain input + no baseline → start a brand-new conversation.
@@ -742,19 +747,19 @@ def next_run_state(
                 "Cannot resume a `RunState` when the agent already has persisted run state."
             )
 
-        return copy_run_state(run_input)
+        return run_input.branch()
 
     # Case 2: first input — initialize a new conversation
     if current_state is None:
         return RunState(
-            instructions=copy_instructions(initial_instructions),
+            instructions=initial_instructions,
             history=_copied_run_input_items(run_input),
             responses=[],
             shim_state=ShimState(),
         )
 
-    # Case 3: continuation — fork from the current baseline
-    next_state = copy_run_state(current_state)
+    # Case 3: continuation — branch from the current baseline
+    next_state = current_state.branch()
     next_state.append_history_items(_copied_run_input_items(run_input))
 
     return next_state
@@ -765,13 +770,35 @@ def _copied_run_input_items(
 ) -> list[RunHistoryItem]:
     """Return the items of one raw run input for a history.
 
-    A string is one item. Each item of a list is shallow-copied to prevent
-    cross-state aliasing of mutable containers.
+    A string is one item. This is the place where items enter a conversation
+    from the application, so each item of a list is copied. The application can
+    then use its own objects again.
     """
     if isinstance(run_input, str):
         return [run_input]
 
-    return [copy_history_item(item) for item in run_input]
+    return [cast(RunHistoryItem, _copied_input_value(item)) for item in run_input]
+
+
+def _copied_input_value(value: object) -> object:
+    """Copy the lists, mappings, and models of one input value.
+
+    Other values are shared. `copy.deepcopy` is not possible here, because an
+    item can be a `PromptSpec`, and a prompt template cannot be deep-copied.
+    """
+    if isinstance(value, list):
+        return [_copied_input_value(item) for item in cast(list[object], value)]
+
+    if isinstance(value, dict):
+        return {
+            key: _copied_input_value(item)
+            for key, item in cast(dict[str, object], value).items()
+        }
+
+    if isinstance(value, BaseModel):
+        return value.model_copy(deep=True)
+
+    return value
 
 
 def _set_future_result(future: Future[RunResult], value: RunResult) -> None:

@@ -458,19 +458,15 @@ tool calls. The tool handler receives only its own single context.
 
 ### Live Run-State View
 
-The runner also stamps a read-only view of the live run onto each ordinary
+The runner also puts a read-only view of the live run on each ordinary
 tool's context as `context.run_state`, typed as
-[`RunStateView`](../../src/agentlane/models/_tool.py) and implemented by
-[`LiveRunStateView`](../../src/agentlane/harness/_run.py). It lets a tool
-observe the run it is executing inside without an app-built side channel:
+[`RunStateView`](../../src/agentlane/models/_tool.py). The view is the
+[`RunState`](../../src/agentlane/harness/_run.py) of the run, which implements
+the protocol. It is not a copy. It lets a tool observe the run it is executing
+inside without an app-built side channel:
 
-- `run_state.task_id` — the stable task identity for the run. `context.run_id`
-  is guaranteed to equal `str(run_state.task_id)`, so per-run stores may be
-  keyed by either field consistently. This is the documented, stable
-  relationship between `run_id` and task identity.
-- `run_state.shim_state` — the live persisted shim-owned state, read-only. The
-  view reads through to current values, so state a shim writes earlier in the
-  run is visible to later tool calls.
+- `run_state.shim_state` — the live persisted shim-owned state. State that a
+  shim writes earlier in the run is visible to later tool calls.
 - `run_state.active_skill_names` — the names of skills active for the run. A
   skills shim records these under a `shim_state` key ending in
   [`ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX`](../../src/agentlane/harness/_run.py)
@@ -479,15 +475,16 @@ observe the run it is executing inside without an app-built side channel:
   read this instead of reaching for a private state key.
 
 `context.run_state` is `None` when a tool runs outside a runner loop (for
-example a direct `tool.run(...)` call). The view is read-only; a tool that
-needs to persist state should do so through its own shim, never by mutating the
-run.
+example a direct `tool.run(...)` call). The `RunStateView` type has no method
+that changes the run, and the type checker rejects a write. A tool that needs
+to persist state must do so through its own shim, not through this view.
 
-The read-only boundary is enforced at the top-level `shim_state` mapping:
-inserting, replacing, or deleting keys through `context.run_state.shim_state`
-raises `TypeError`. Values stored under those keys are ordinary shim-owned
-objects. Shims that expose nested containers should expose immutable values when
-they need stronger protection.
+To key a per-run store, use `context.run_id`. It is the task id of the agent
+that runs the tool, as a string.
+
+Only the type protects the run. `context.run_state` is the state of the run, so
+no check at run time stops a write through `context.run_state.shim_state`. Do
+not write to it.
 
 ## Agent-As-Tool
 
@@ -578,8 +575,9 @@ When a run raises, including a cancelled run, the harness calls
 `on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
 `state` is the run's working state at the failure: the messages and responses
 that the run produced before the error. Each tool call that did not finish has an
-error as its result, so a later run can continue the state. The harness discards the
-state after the hooks return, so copy what you keep. To continue a failed `DefaultAgent` run, you do not need a
+error as its result, so a later run can continue the state. The state is the one in
+`AgentRunError.state`. The harness does not change it after the hooks return, so a hook
+can keep it. To change it, call `state.branch()`. To continue a failed `DefaultAgent` run, you do not need a
 hook; see [Failed runs](./default-agents.md#failed-runs). A failed delegated run
 reaches this hook with the child task, so you can keep a failed helper's
 history. An error that the hook raises does not replace the run error.

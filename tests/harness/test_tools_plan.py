@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -412,9 +413,12 @@ def test_plan_preservation_during_compaction_after_json_restore_keeps_prefix() -
         # Repeated history replacement must recover the latest exact plan from
         # the persisted native tool state, including after a new process binds.
         for _ in range(2):
-            state.history[:] = [
-                {"role": "assistant", "content": "old evidence " * 3000}
-            ]
+            # The state of an agent does not change, so the long history is in a
+            # new state. The snapshot below makes its own branch.
+            state = replace(
+                state,
+                history=[{"role": "assistant", "content": "old evidence " * 3000}],
+            )
             compaction = CompactionShim(
                 CompactionShimConfig(context_window=32000, trigger_tokens=4000),
                 DefaultCompactor(

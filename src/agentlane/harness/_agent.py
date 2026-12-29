@@ -181,8 +181,13 @@ class Agent(Task):
 
     @property
     def run_state(self) -> RunState | None:
-        """Return a snapshot of the current resumable run state."""
-        return self._lifecycle.run_state_snapshot()
+        """Return the committed state of the last successful run.
+
+        The state is the object that the agent keeps, not a copy. It does not
+        change. To continue the conversation in another place, pass it as run
+        input or call `branch()`.
+        """
+        return self._lifecycle.run_state
 
     @property
     def run_failure(self) -> RunFailure | None:

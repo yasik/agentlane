@@ -83,12 +83,9 @@ from ._lifecycle import (
 )
 from ._render import normalize_message_content, render_request_messages
 from ._run import (
-    LiveRunStateView,
     RunHistoryItem,
     RunResult,
     RunState,
-    copy_instructions,
-    durable_run_state,
 )
 from ._stream_base import BaseRunStream
 from ._task import Task
@@ -397,6 +394,14 @@ class RunLoop:
 
     async def run(self) -> RunResult:
         """Execute turns and close model and tool resources on every exit path."""
+        # A run changes its state. Stop here, before the model session opens, so
+        # that a committed state does not fail in the cleanup of the run.
+        if self.state.committed:
+            raise ValueError(
+                "A run needs a working run state. Pass `state.branch()` to "
+                "continue a committed state."
+            )
+
         run_error: BaseException | None = None
         result: RunResult | None = None
 
@@ -780,12 +785,13 @@ class RunLoop:
         return None
 
     def _result(self, final_output: object) -> RunResult:
-        # Ephemeral context ends with the run, so the result state excludes it.
+        # The result holds the state of this run, not a copy. The end of the run
+        # removes the ephemeral context from it.
         return RunResult(
             final_output=final_output,
             responses=list(self.state.responses),
             turn_count=self.state.turn_count,
-            run_state=durable_run_state(self.state),
+            run_state=self.state,
         )
 
     def _next_step(
@@ -1335,7 +1341,7 @@ class RunLoop:
                 run_id=str(self.agent.task_id),
                 agent_name=self.runner_task.name,
                 tool_call_id=tool_call.id,
-                run_state=LiveRunStateView(self.state, self.agent.task_id),
+                run_state=self.state,
             )
             tool_messages = await self.tool_executor.execute(
                 tool_calls=[tool_call],
@@ -1485,7 +1491,7 @@ class RunLoop:
         # user-side delegation message.
         transferred_state = replace(
             self.state,
-            instructions=copy_instructions(handoff_descriptor.instructions),
+            instructions=handoff_descriptor.instructions,
             history=[
                 *self.state.history,
                 response,
@@ -1550,7 +1556,10 @@ class RunLoop:
             self.agent, handoff_call, handoff_result.final_output
         )
 
-        return handoff_result
+        # The result of this run holds the state of this run, which now has the
+        # conversation of the child. The committed state of the child stays with
+        # the child.
+        return replace(handoff_result, run_state=self.state)
 
     async def _run_delegated_sub_agent(
         self,

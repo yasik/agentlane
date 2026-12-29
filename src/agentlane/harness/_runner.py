@@ -82,9 +82,10 @@ class Runner:
     ) -> RunResult:
         """Execute the generic harness loop for the provided run state.
 
-        The lifecycle passes a private working copy of ``state``, so the
-        runner mutates it freely (incrementing ``turn_count``, appending
-        responses) without risking the persisted baseline.
+        The run owns `state` and changes it, so `state` must be a working
+        state: for a committed state, pass `state.branch()`. The lifecycle
+        passes a branch of its baseline, so a failed run does not change the
+        baseline. The result holds the same state object.
         """
         runner_task, model = _resolve_run_dependencies(agent)
 

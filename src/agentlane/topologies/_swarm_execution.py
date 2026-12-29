@@ -19,7 +19,6 @@ from agentlane.harness import (
     RunResult,
     RunState,
     Task,
-    copy_run_state,
 )
 from agentlane.harness.agents import DefaultAgent
 
@@ -118,7 +117,7 @@ class PeerCapture(RunnerHooks):
         self.limit_reached = isinstance(
             error, (MaxTurnsExceededError, ModelCallLimitError)
         )
-        self.state = copy_run_state(state)
+        self.state = state
 
     async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
         if result is None or task.parent_task_id is not None:
@@ -126,7 +125,7 @@ class PeerCapture(RunnerHooks):
 
         # The run can still fail after this answer, during its cleanup.
         self.output = result.final_output
-        self.state = copy_run_state(result.run_state)
+        self.state = result.run_state
 
 
 async def run_peers(

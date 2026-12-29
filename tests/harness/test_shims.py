@@ -5,6 +5,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState, ShimState
+from agentlane.harness._run import RunHistoryItem
 from agentlane.harness._tooling import merge_tools
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
@@ -292,9 +293,9 @@ def test_default_agent_shim_can_transform_messages() -> None:
     asyncio.run(scenario())
 
 
-def test_prepared_turn_replace_history_copies_items() -> None:
-    content_parts = [{"type": "text", "text": "kept"}]
-    replacement = {"role": "assistant", "content": content_parts}
+def test_prepared_turn_replace_history_keeps_the_items_in_its_own_list() -> None:
+    replacement = {"role": "assistant", "content": "kept"}
+    items: list[RunHistoryItem] = [replacement]
     state = RunState(
         instructions=None,
         history=[{"role": "user", "content": "old"}],
@@ -306,14 +307,13 @@ def test_prepared_turn_replace_history_copies_items() -> None:
         model_args=None,
     )
 
-    turn.replace_history([replacement])
+    turn.replace_history(items)
+    items.append({"role": "user", "content": "added to the list of the shim"})
 
-    replacement["content"] = "mutated after replacement"
-    content_parts[0]["text"] = "mutated after replacement"
-    assert turn.history == [
-        {"role": "assistant", "content": [{"type": "text", "text": "kept"}]}
-    ]
-    assert turn.history[0] is not replacement
+    # An item does not change after it enters a conversation, so the turn shares it.
+    assert turn.history == [replacement]
+    assert turn.history[0] is replacement
+    assert state.history == [{"role": "user", "content": "old"}]
 
 
 def test_default_agent_shim_can_add_tools() -> None:

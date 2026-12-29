@@ -19,7 +19,7 @@ from agentlane.models import (
 )
 from agentlane.models.run import RunContext
 
-from .._run import RunState, copy_history_item
+from .._run import RunState
 from ..shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
 from ._config import CompactionShimConfig
 from ._constants import (
@@ -176,7 +176,7 @@ class _BoundCompactionShim(BoundShim):
         latest = turn.run_state.shim_state.get(f"{self._config.name}:latest-user")
         request = CompactionRequest(
             instructions=turn.instructions,
-            history=tuple(copy_history_item(item) for item in turn.history),
+            history=tuple(turn.history),
             signal=signal,
             model=self._model,
             model_args=(dict(turn.model_args) if turn.model_args is not None else None),

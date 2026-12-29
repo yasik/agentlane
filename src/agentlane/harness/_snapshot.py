@@ -17,7 +17,7 @@ from agentlane.messaging import AgentId
 from agentlane.models import ModelResponse, render_instruction_text
 
 from ._render import render_request_messages
-from ._run import RunHistoryItem, RunState, ShimState, without_ephemeral_messages
+from ._run import RunHistoryItem, RunState, ShimState
 
 
 class _RunStatePayload(BaseModel):
@@ -89,6 +89,7 @@ class AgentSnapshot(BaseModel):
 
         The snapshot omits ephemeral messages, because they end with their run.
         """
+        run_state = run_state.as_committed()
         instructions = run_state.instructions
         if instructions is not None and not isinstance(instructions, str):
             instructions = render_instruction_text(instructions)
@@ -101,9 +102,7 @@ class AgentSnapshot(BaseModel):
             state=_RunStatePayload.model_validate(
                 {
                     "instructions": instructions,
-                    "history": render_request_messages(
-                        None, without_ephemeral_messages(run_state.history)
-                    ),
+                    "history": render_request_messages(None, run_state.history),
                     "responses": run_state.responses,
                     "shim_state": run_state.shim_state,
                     "turn_count": run_state.turn_count,

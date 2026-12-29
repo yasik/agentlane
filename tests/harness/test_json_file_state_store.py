@@ -76,6 +76,31 @@ class _ReplacingRunner(Runner):
         )
 
 
+class _OtherOwnerRunner(_ReplacingRunner):
+    """Return a state that a different owner committed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.returned: RunState | None = None
+
+    async def run(
+        self,
+        agent: Task,
+        state: RunState,
+        *,
+        hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> RunResult:
+        result = await super().run(
+            agent, state, hooks=hooks, cancellation_token=cancellation_token
+        )
+        self.returned = result.run_state
+        if self.returned is not None:
+            self.returned.commit(revision=7)
+
+        return result
+
+
 class _BlockingRunner(Runner):
     def __init__(self) -> None:
         super().__init__()
@@ -318,6 +343,31 @@ def test_default_agent_replacement_runner_keeps_revision_sequence(
         assert stored is not None
         assert stored.revision == 2
 
+        # The agent commits the conversation that the runner returned, not only
+        # the branch that the runner got.
+        assert (first.run_state.turn_count, second.run_state.turn_count) == (1, 2)
+        assert agent.run_state is second.run_state
+
+    asyncio.run(scenario())
+
+
+def test_default_agent_takes_the_conversation_of_a_committed_runner_state() -> None:
+    async def scenario() -> None:
+        runner = _OtherOwnerRunner()
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(name="Assistant"), runner=runner
+        )
+
+        result = await agent.run("first")
+
+        # The agent commits its own state. The state of the other owner stays as
+        # it is.
+        assert result.run_state is not None
+        assert result.run_state is not runner.returned
+        assert (result.run_state.turn_count, result.run_state.revision) == (1, 1)
+        assert runner.returned is not None
+        assert runner.returned.revision == 7
+
     asyncio.run(scenario())
 
 
@@ -424,7 +474,9 @@ def test_default_agent_state_path_save_failure_keeps_previous_baseline(
             state_path=state_path,
         )
         await agent.run("first question")
-        baseline = agent.run_state
+        kept = agent.run_state
+        assert kept is not None
+        baseline = kept.branch()
 
         def fail_save(
             self: JsonFileStateStore,
@@ -442,6 +494,7 @@ def test_default_agent_state_path_save_failure_keeps_previous_baseline(
         with pytest.raises(AgentRunError, match="simulated save failure"):
             await agent.run("second question")
 
+        assert agent.run_state is kept
         assert agent.run_state == baseline
         stored = JsonFileStateStore(state_path).load()
         assert stored is not None

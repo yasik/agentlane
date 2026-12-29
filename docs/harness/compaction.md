@@ -503,9 +503,8 @@ successful `CompactionResult.history` with:
 turn.replace_history(result.history)
 ```
 
-`replace_history(...)` copies the provided items before installing them, so a
-caller can safely mutate local result objects after the prepared turn is
-updated.
+`replace_history(...)` puts the provided items in a new list. It does not copy
+the items, so do not change an item after you give it to the turn.
 
 All `prepare_turn(...)` and `prepare_input(...)` callbacks finish before
 `prepare_request(...)` begins. Owners publish current state through

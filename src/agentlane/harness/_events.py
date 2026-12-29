@@ -41,7 +41,7 @@ from agentlane.models import (
 )
 
 from ._hooks import RunnerHooks, runner_hook_leaves
-from ._run import RunResult, RunState, copy_generic_value
+from ._run import RunResult, RunState
 from ._serialization import serialize_value
 from ._stream_base import BaseRunStream
 from ._task import Task
@@ -788,9 +788,7 @@ def _compact_state_snapshot(state: RunState) -> RunStateSnapshot:
         turn_count=state.turn_count,
         history_length=len(state.history),
         response_count=len(state.responses),
-        shim_state={
-            key: copy_generic_value(value) for key, value in state.shim_state.items()
-        },
+        shim_state=state.shim_state.copy().context,
     )
 
 

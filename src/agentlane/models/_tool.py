@@ -38,28 +38,20 @@ class RunStateView(Protocol):
 
     Tools receive this through ``ToolExecutionContext.run_state`` so a handler
     can observe the run without an app-built side channel: which skills are
-    active, what shim-owned state has accumulated, and the stable task identity
-    used to key per-run stores. The view is read-only; tools that need to
-    persist state should do so through their own shim, not by mutating the run.
+    active and what shim-owned state has accumulated. Read the view only:
+    tools that need to persist state should do so through their own shim, not
+    by mutating the run. To key a per-run store, use
+    `ToolExecutionContext.run_id`.
 
-    The harness supplies the concrete implementation. This protocol lives in
-    ``models`` so the tool primitive can carry it without depending on the
-    harness package.
+    The harness `RunState` implements this protocol, so the view is the state
+    of the run and not a copy. Only this type protects the state: no check at
+    run time stops a write. This protocol lives in `models` so the tool
+    primitive can carry it without depending on the harness package.
     """
 
     @property
-    def task_id(self) -> str:
-        """Return the stable task identity for this run.
-
-        This equals ``ToolExecutionContext.run_id`` for the same execution:
-        the harness derives ``run_id`` as ``str(task_id)``. Tools may key
-        per-run stores by this value and match them back from either field.
-        """
-        ...
-
-    @property
     def shim_state(self) -> Mapping[str, object]:
-        """Return the persisted shim-owned state for this run, read-only."""
+        """Return the persisted shim-owned state for this run. Do not change it."""
         ...
 
     @property
@@ -77,14 +69,13 @@ class RunStateView(Protocol):
 class ToolExecutionContext:
     """Framework correlation context for one tool execution.
 
-    Carries correlation identity plus an optional read-only view of the live
-    run (``run_state``). ``run_id`` is the harness-stamped run identity and is
-    guaranteed to equal ``str(run_state.task_id)`` when ``run_state`` is
-    present, so per-run stores may be keyed by either consistently.
+    Carries correlation identity plus an optional view of the live run
+    (`run_state`). `run_id` is the harness-stamped run identity: the task id of
+    the agent that runs the tool, as a string. Use it to key a per-run store.
     """
 
     run_id: str | None = None
-    """Stable run identity; equals ``str(run_state.task_id)`` when set."""
+    """Stable run identity: the task id of the running agent, as a string."""
 
     agent_name: str | None = None
     """Name of the agent that issued this tool call."""
@@ -96,7 +87,7 @@ class ToolExecutionContext:
     """Host-application correlation data; never framework-populated."""
 
     run_state: RunStateView | None = None
-    """Read-only view of the live run, or ``None`` outside a runner loop."""
+    """View of the live run, or `None` outside a runner loop. Do not change it."""
 
 
 type ToolHandler[ArgsT: BaseModel, ResultT] = Callable[

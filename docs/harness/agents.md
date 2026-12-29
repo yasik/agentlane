@@ -57,8 +57,27 @@ Supported run-history items include:
    models.
 
 When you ask an agent for its current run state through
-[`Agent.run_state`](../../src/agentlane/harness/_agent.py), you get a snapshot
-of the resumable state for that concrete agent instance.
+[`Agent.run_state`](../../src/agentlane/harness/_agent.py), you get the
+committed state of the last successful run of that agent instance. This is the
+object that the agent keeps, not a copy. The result of the run holds the same
+object in `result.run_state`.
+
+A committed state does not change. `state.committed` is `True`, and each method
+that changes the state raises `RuntimeError`. A later run commits a new state
+and leaves the earlier one as it was. To continue a conversation yourself, pass
+the state as run input, or call `state.branch()` and change the branch:
+
+```python
+state = result.run_state.branch()
+state.append_history_items(["One more question."])
+result = await other_agent.run(state)
+```
+
+A branch has its own history list and its own shim state, and it shares the
+history items with the state that it continues. Do not change a history item
+after you give it to an agent. The same rule applies to the instructions: a
+state holds the `PromptSpec` of the descriptor, not a copy, so do not change
+its values after the first run.
 
 List input can contain run-scoped context. Put an
 [ephemeral message](../models/overview.md#ephemeral-context) after the user
@@ -78,9 +97,9 @@ result = await agent.run(["Summarize this file.", view])
 The model receives the message on each model call of that run. When the run
 ends, the agent commits the state without it. The persisted baseline never
 contains ephemeral messages. If you pass a `RunState` with ephemeral messages
-to the agent constructor, the agent removes them from that baseline. A
-`RunState` that you pass as run input starts a run, so that run keeps its
-ephemeral messages.
+to the agent constructor, the baseline of the agent does not contain them, and
+your state does not change. A `RunState` that you pass as run input starts a
+run, so that run keeps its ephemeral messages.
 
 ## Tools And Handoffs
 

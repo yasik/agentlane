@@ -157,7 +157,10 @@ stack:
 1. `final_output` is the answer extracted from the terminal run turn
 2. `responses` is the raw `ModelResponse` list of the conversation, including this run
 3. `turn_count` is the number of model turns in the conversation, including this run
-4. `run_state` is the final resumable `RunState` when available
+4. `run_state` is the committed `RunState` of the run when available. It is the
+   same object as `agent.run_state` after a primary run, not a copy, and it
+   does not change. For more information, see
+   [Agents](./agents.md).
 
 ```python
 result = await agent.run("I feel dizzy after starting a new medication.")
@@ -435,7 +438,7 @@ persisted primary conversation line.
 
 Simple current behavior:
 
-1. snapshot the current persisted baseline
+1. start from the committed baseline
 2. run the branch under a fresh runtime agent id
 3. return the branch `RunResult`
 4. keep `DefaultAgent.run_state` unchanged
@@ -514,6 +517,10 @@ The state depends on where the run failed:
 
 `run(error.state)` replaces the conversation that the agent saved after the failure. If a
 `fork(...)` failed, continue it with `fork(error.state)`.
+
+To change the state before you continue, call `error.state.branch()` and change the
+branch. After a failure that follows the final answer, `error.state` is a committed
+state, which does not change.
 
 ### Limit the time of a run
 

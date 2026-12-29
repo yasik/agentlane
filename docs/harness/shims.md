@@ -178,9 +178,13 @@ of the harness request builder. Supported items include:
 4. user-side content values such as strings, JSON-like values, or Pydantic
    models.
 
-`replace_history(...)` uses the same item contract and copies the supplied
-items before installing them. It is the sanctioned whole-history rewrite point
-for compaction and similar persisted history transformations.
+`replace_history(...)` uses the same item contract. It is the sanctioned
+whole-history rewrite point for compaction and similar persisted history
+transformations.
+
+The history methods do not copy an item. An item does not change after it
+enters a conversation, so do not change an item after you give it to the turn,
+and do not change an item that the turn already has.
 
 ### Internal context messages
 
@@ -264,10 +268,14 @@ survive a resumed run.
 
 ### Persisted Resumable State
 
-`PreparedTurn.run_state.shim_state` is copied into the saved
-[`RunState`](../../src/agentlane/harness/_run.py).
+`PreparedTurn.run_state.shim_state` is a part of the
+[`RunState`](../../src/agentlane/harness/_run.py) that the agent commits and saves.
 
 It is typed as [`ShimState`](../../src/agentlane/harness/_run.py).
+
+Store plain data that `copy.deepcopy` accepts, for example the JSON values that a
+state store saves. Each run works on its own copy of the values, so do not keep a
+reference to a value and change it later. Read the value from the state again.
 
 Use it when a shim needs state to survive:
 

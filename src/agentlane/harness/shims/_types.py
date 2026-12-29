@@ -6,7 +6,7 @@ from typing import Any
 from agentlane.models import Tools, ToolSpec, render_instruction_text
 from agentlane.models.run import DefaultRunContext, RunContext
 
-from .._run import RunHistoryItem, RunInstructions, RunState, copy_history_item
+from .._run import RunHistoryItem, RunInstructions, RunState
 from .._tooling import merge_tools
 from .._types import PreservedContext
 from ._errors import ToolNameCollisionError
@@ -200,14 +200,13 @@ class PreparedTurn:
         self.instructions = f"{rendered}{separator}{text}"
 
     def append_history_item(self, item: RunHistoryItem) -> None:
-        """Append a copy of one item to the history of this turn."""
-        self.history.append(copy_history_item(item))
+        """Append one item to the history of this turn. The turn does not copy it."""
+        self.history.append(item)
 
     def append_history_items(self, items: list[RunHistoryItem]) -> None:
-        """Append copies of the items to the history of this turn."""
-        for item in items:
-            self.append_history_item(item)
+        """Append the items to the history of this turn."""
+        self.history.extend(items)
 
     def replace_history(self, items: list[RunHistoryItem]) -> None:
-        """Replace the history of this turn with copies of the items."""
-        self.history = [copy_history_item(item) for item in items]
+        """Replace the history of this turn with the items, in a new list."""
+        self.history = list(items)

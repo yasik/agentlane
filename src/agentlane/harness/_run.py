@@ -1,27 +1,25 @@
-"""Minimal run-state contracts and copy utilities for the harness.
+"""Minimal run-state contracts for the harness.
 
 This module defines the canonical data shapes that flow between the agent
 lifecycle and the runner.
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from types import MappingProxyType
-from typing import Any, Protocol, Self, TypedDict, cast, overload
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol, Self, TypedDict, cast
 
 from pydantic import BaseModel, JsonValue
 
-from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
     ModelResponse,
     PromptSpec,
-    RunStateView,
     is_ephemeral_message,
 )
 from agentlane.models.run import DefaultRunContext
 
-from ._serialization import serialize_value
+from ._serialization import OMIT_FROM_RECORD, serialize_value
 
 ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX = ":active-skill-names"
 """Documented `shim_state` key suffix that holds active skill names.
@@ -40,6 +38,10 @@ class ShimState(DefaultRunContext):
     This keeps the same mapping-style access as `DefaultRunContext` while
     making the persisted nature of shim-owned state explicit at the harness
     boundary.
+
+    A value is plain data that `copy.deepcopy` accepts, for example the JSON
+    values that a state store saves. Each branch of a run state gets its own copy
+    of each value, so do not keep a reference to a value and change it later.
     """
 
     def __eq__(self, other: object) -> bool:
@@ -50,6 +52,10 @@ class ShimState(DefaultRunContext):
             other_mapping = cast(Mapping[str, object], other)
             return self.context == dict(other_mapping)
         return NotImplemented
+
+    def copy(self) -> Self:
+        """Return a shim state with its own copy of each value."""
+        return type(self)(context=deepcopy(self.context))
 
 
 def _empty_shim_state() -> ShimState:
@@ -103,11 +109,18 @@ class TurnDraft(Protocol):
 class RunState:
     """Minimal resumable state for one harness agent run.
 
-    The lifecycle creates private working copies before handing state to the
-    runner, so failed turns never corrupt the persisted baseline.
-
-    Change a run state with its methods. Each method is one change of the
+    A run state has one owner at a time. A run owns its working state and changes
+    it with the methods of this class. Each method is one change of the
     conversation, so the code that uses a run state does not assign its fields.
+
+    When the run ends, the agent commits the state. A committed state does not
+    change: each change method raises an error. The agent, the result of the run,
+    and the caller then use the same object, with no copy. To continue a
+    conversation, a run works on `branch()`, so a failed run does not change the
+    committed state.
+
+    An item does not change after it enters a conversation. Thus a branch shares
+    the items of the state that it continues.
     """
 
     instructions: RunInstructions
@@ -147,6 +160,63 @@ class RunState:
     revision: int = 0
     """Committed state generation, incremented after each successful run."""
 
+    committed: bool = field(
+        default=False, init=False, compare=False, metadata=OMIT_FROM_RECORD
+    )
+    """True after `commit(...)`. A committed state does not change.
+
+    This is the phase of the object, not a part of the conversation. Thus it is
+    not in a record or a snapshot, and two states with the same conversation are
+    equal.
+    """
+
+    @property
+    def active_skill_names(self) -> tuple[str, ...]:
+        """Names of the active skills, read from the documented state keys."""
+        names: list[str] = []
+        for key, value in self.shim_state.items():
+            if not key.endswith(ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX):
+                continue
+
+            if not isinstance(value, list):
+                continue
+
+            for entry in cast(list[object], value):
+                if isinstance(entry, str) and entry not in names:
+                    names.append(entry)
+
+        return tuple(names)
+
+    def branch(self) -> Self:
+        """Return a working state that continues this conversation.
+
+        The branch has its own lists and its own shim state, so a change to the
+        branch does not change this state. The two share the items.
+
+        `dataclasses.replace` does not do this: its result shares each list and
+        the shim state that you do not replace.
+        """
+        return replace(
+            self,
+            history=list(self.history),
+            responses=list(self.responses),
+            shim_state=self.shim_state.copy(),
+        )
+
+    def as_committed(self) -> Self:
+        """Return this conversation as a committed state.
+
+        A committed state is returned as it is. For a working state, the result is
+        a committed branch with the same revision, and this state does not change.
+        """
+        if self.committed:
+            return self
+
+        state = self.branch()
+        state.commit(self.revision)
+
+        return state
+
     def apply(self, turn: TurnDraft) -> None:
         """Write a prepared turn to this conversation.
 
@@ -154,6 +224,7 @@ class RunState:
         conversation gets its own history list, so a later change to the turn does
         not change the conversation.
         """
+        self._require_working()
         self.instructions = turn.instructions
         self.history = list(turn.history)
         self.turn_count = turn.turn_count
@@ -161,41 +232,56 @@ class RunState:
 
     def add_response(self, response: ModelResponse) -> None:
         """Keep the raw response of one model call."""
+        self._require_working()
         self.responses.append(response)
 
     def append_history_items(self, items: Sequence[RunHistoryItem]) -> None:
         """Add items to the end of the history. The state does not copy them."""
+        self._require_working()
         self.history.extend(items)
 
     def insert_history_items(
         self, offset: int, items: Sequence[RunHistoryItem]
     ) -> None:
         """Add items to the history before the item at `offset`."""
+        self._require_working()
         self.history[offset:offset] = items
 
     def drop_ephemeral_messages(self) -> None:
         """Remove the messages that are only for the active run."""
-        self.history = without_ephemeral_messages(self.history)
+        self._require_working()
+        self.history = [item for item in self.history if not is_ephemeral_message(item)]
 
     def adopt(self, other: Self) -> None:
         """Continue with the conversation of `other`, for example after a handoff.
 
-        This state gets its own copies. Its revision does not change.
+        This state gets its own lists and its own shim state. Its revision does
+        not change.
         """
-        self.instructions = copy_instructions(other.instructions)
+        self._require_working()
+        self.instructions = other.instructions
         self.history = list(other.history)
         self.responses = list(other.responses)
-        self.shim_state = copy_shim_state(other.shim_state)
+        self.shim_state = other.shim_state.copy()
         self.turn_count = other.turn_count
 
     def commit(self, revision: int) -> None:
         """Make this the committed state of generation `revision`.
 
         Messages that are only for the active run end with the run, so the commit
-        removes them.
+        removes them. After the commit, this state does not change.
         """
         self.drop_ephemeral_messages()
         self.revision = revision
+        self.committed = True
+
+    def _require_working(self) -> None:
+        """Reject a change to a committed state."""
+        if self.committed:
+            raise RuntimeError(
+                "A committed run state does not change. "
+                "Call `branch()` to continue the conversation."
+            )
 
 
 type RunInput = str | list[RunHistoryItem] | RunState
@@ -235,9 +321,14 @@ class RunResult:
     """
 
     run_state: RunState | None = None
-    """Final resumable run state for this completed run when available.
+    """Committed state of this completed run when available.
 
-    This state does not contain ephemeral messages.
+    After a run of an agent, this is the state object that the agent keeps, not a
+    copy. It does not contain ephemeral messages, and it does not change. To
+    continue the conversation, pass it as run input or call `branch()`.
+
+    A direct call of a `Runner` returns the state that the caller gave, and
+    nothing commits it.
     """
 
     def to_dict(self) -> RunResultRecord:
@@ -269,129 +360,3 @@ class RunFailure:
 
     state: RunState
     """Conversation at the failure. A later run can continue it."""
-
-
-@overload
-def copy_run_state(run_state: RunState) -> RunState: ...
-
-
-@overload
-def copy_run_state(run_state: None) -> None: ...
-
-
-def copy_run_state(run_state: RunState | None) -> RunState | None:
-    """Return an isolated copy of one run state, or `None` passthrough."""
-    if run_state is None:
-        return None
-
-    return RunState(
-        instructions=copy_instructions(run_state.instructions),
-        history=[copy_history_item(item) for item in run_state.history],
-        responses=list(run_state.responses),
-        shim_state=copy_shim_state(run_state.shim_state),
-        turn_count=run_state.turn_count,
-        revision=run_state.revision,
-    )
-
-
-def without_ephemeral_messages(
-    history: Sequence[RunHistoryItem],
-) -> list[RunHistoryItem]:
-    """Return history items without run-scoped ephemeral messages, in order."""
-    return [item for item in history if not is_ephemeral_message(item)]
-
-
-def durable_run_state(run_state: RunState) -> RunState:
-    """Return an isolated copy of run state without ephemeral messages.
-
-    Use this at each boundary where working state becomes committed state.
-    """
-    durable_state = copy_run_state(run_state)
-    durable_state.drop_ephemeral_messages()
-
-    return durable_state
-
-
-def copy_shim_state(shim_state: ShimState) -> ShimState:
-    """Return an isolated copy of one persisted shim-state container."""
-    return ShimState(
-        context={key: copy_generic_value(value) for key, value in shim_state.items()}
-    )
-
-
-def copy_instructions(instructions: RunInstructions) -> RunInstructions:
-    """Copy one persisted instruction source for state ownership."""
-    if instructions is None or isinstance(instructions, str):
-        return instructions
-
-    copied_values = (
-        cast(Any, copy_generic_value(instructions.values))
-        if instructions.values is not None
-        else None
-    )
-    return PromptSpec(
-        template=instructions.template,
-        values=copied_values,
-    )
-
-
-def copy_history_item(item: RunHistoryItem) -> RunHistoryItem:
-    """Copy one typed run-history item for isolated ownership.
-
-    Mutable containers and structured `BaseModel` payloads are copied.
-    Everything else — strings, `ModelResponse`, `PromptSpec` — is treated
-    as immutable.
-    """
-    return cast(RunHistoryItem, copy_generic_value(item))
-
-
-def copy_generic_value(value: object) -> object:
-    """Copy one generic shim-state value for isolated ownership."""
-    if isinstance(value, list):
-        return [copy_generic_value(item) for item in cast(list[object], value)]
-    if isinstance(value, dict):
-        return {
-            key: copy_generic_value(item)
-            for key, item in cast(dict[str, object], value).items()
-        }
-    if isinstance(value, BaseModel):
-        return value.model_copy(deep=True)
-    return value
-
-
-@dataclass(frozen=True, slots=True)
-class LiveRunStateView(RunStateView):
-    """Read-only `RunStateView` backed by one live harness `RunState`.
-
-    Cheap to construct: it wraps the live `RunState` and the run's task
-    identity by reference, reading through on each access. The runner builds
-    one per local tool call and stamps it onto `ToolExecutionContext` so tool
-    handlers can observe the run without an app-built side channel.
-    """
-
-    _run_state: RunState
-    _task_id: AgentId
-
-    @property
-    def task_id(self) -> str:
-        """Return the stable task identity (`str` of the run's task id)."""
-        return str(self._task_id)
-
-    @property
-    def shim_state(self) -> Mapping[str, object]:
-        """Return the live persisted shim state as a read-only mapping."""
-        return MappingProxyType(self._run_state.shim_state)
-
-    @property
-    def active_skill_names(self) -> tuple[str, ...]:
-        """Return active skill names read from the documented state keys."""
-        names: list[str] = []
-        for key, value in self._run_state.shim_state.items():
-            if not key.endswith(ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX):
-                continue
-            if not isinstance(value, list):
-                continue
-            for entry in cast(list[object], value):
-                if isinstance(entry, str) and entry not in names:
-                    names.append(entry)
-        return tuple(names)

@@ -38,8 +38,11 @@ fix into unrelated refactoring.
   applies it.
 - Do not keep an alias of a mutable field of a state object and then change the
   alias. A search for the writes of the state does not find such a change.
-- To make a different state object, use its constructor, a copy function, or
-  `dataclasses.replace`. That is construction, not a change of state.
+- To make a different state object, use its constructor, a method of the type
+  that returns a new object, or `dataclasses.replace`. That is construction,
+  not a change of state. The result of `dataclasses.replace` shares each
+  mutable field that you do not replace, so give it to an owner that makes its
+  own branch, or replace those fields.
 - Before the handoff, search outside the module of the type for an assignment
   to one of its fields and for a change of one of its collections in place.
   Search the tests also. Each result is a method that the type does not have.
@@ -55,6 +58,43 @@ turn.accept()
 
 # Right: the owner of the state applies the draft.
 state.apply(turn)
+```
+
+## State ownership
+
+- Give each state object one owner at a time. Write down the owner before you
+  write the code. The owner changes the object. Other code reads it.
+- Use the object directly. Do not copy a state from one layer to the next so
+  that each layer has its own. A copy in two layers of one path shows that the
+  owner is not clear.
+- When an operation ends, give its state to the next owner. A state that is
+  finished does not change. The next operation works on a new object that
+  continues it, for example `state.branch()`. Thus a failed operation does not
+  change the finished state, and no caller needs a defensive copy.
+- Let the object refuse a change that its phase does not permit. For example,
+  each change method of a committed `RunState` raises an error.
+- Copy a value only where it enters from the application, one time.
+- A function, a view, or a filter of a state is a method of its type. A module
+  function whose main argument is the state, such as `copy_state(state)` or
+  `without_x(state.items)`, is a method that the type does not have. A wrapper
+  class that gives a view of a state shows that the state does not implement
+  the protocol itself.
+- Before you add a copy function, compare it with `copy.deepcopy` and with no
+  copy. Keep a hand-made copy only for a reason that a test or a measurement
+  shows, and put the reason in its docstring.
+- Before the handoff, count the copies of the state on one full operation.
+  Measure them. Do not estimate.
+
+```python
+# Wrong: each layer protects itself with a copy.
+baseline = copy_run_state(run_state)
+working = copy_run_state(baseline)
+result.run_state = copy_run_state(working)
+
+# Right: one owner at a time, and one object.
+working = baseline.branch()
+working.commit(revision)
+result.run_state = working
 ```
 
 ## Simplicity and client setup

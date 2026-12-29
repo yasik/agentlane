@@ -489,7 +489,8 @@ async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
     model = _FailingModel([make_assistant_response("first answer")])
     agent = _agent(model)
     await agent.run("first")
-    baseline = agent.run_state
+    assert agent.run_state is not None
+    baseline = agent.run_state.branch()
 
     with pytest.raises(RuntimeError, match="model failed"):
         await agent.run(["second", _view_note()])
@@ -502,7 +503,8 @@ async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
     stream_model = _BlockingStreamModel([make_assistant_response("first answer")])
     stream_agent = _agent(stream_model)
     await stream_agent.run("first")
-    baseline = stream_agent.run_state
+    assert stream_agent.run_state is not None
+    baseline = stream_agent.run_state.branch()
 
     stream = await stream_agent.run_stream(["second", _view_note()])
     while not stream_model.calls:

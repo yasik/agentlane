@@ -806,7 +806,6 @@ class _AuditedBoundShim(DelegatingBoundShim):
             assert self.session.prepared > 0
             assert context.run_id == self.session.task_id
             assert context.run_state is not None
-            assert str(context.run_state.task_id) == self.session.task_id
             assert tool.name in self.session.hook_calls
             self.session.guarded_calls.append(context)
             if context.agent_name in self.audit.denied_agents:

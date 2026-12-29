@@ -1584,6 +1584,9 @@ def test_runner_transfers_handoff_to_specialist_and_returns_child_result() -> No
 
         result = await runner.run(agent, state)
 
+        # The result of the parent holds the state of the parent run, which has the
+        # conversation of the child. The committed state of the child stays with it.
+        assert result.run_state is state
         assert result.final_output == "refund approved"
         assert len(result.responses) == 2
         assert result.turn_count == 2
@@ -2220,9 +2223,8 @@ def test_runner_run_exposes_live_run_state_to_tool_handler() -> None:
         assert len(seen) == 1
         context = seen[0]
         assert context.run_state is not None
-        # run_id is the documented str(task_id); the view confirms it.
+        assert context.run_state is state
         assert context.run_id == str(agent.task_id)
-        assert context.run_state.task_id == context.run_id
         assert context.run_state.active_skill_names == ("alpha", "beta")
         assert context.run_state.shim_state.get("skills:active-skill-names") == [
             "alpha",
@@ -2269,7 +2271,6 @@ def test_runner_run_stream_exposes_live_run_state_to_tool_handler() -> None:
         context = seen[0]
         assert context.run_state is not None
         assert context.run_id == str(agent.task_id)
-        assert context.run_state.task_id == context.run_id
         assert context.run_state.active_skill_names == ("alpha", "beta")
 
     asyncio.run(scenario())

@@ -34,8 +34,6 @@ from .._run import (
     RunInput,
     RunResult,
     RunState,
-    copy_run_state,
-    durable_run_state,
 )
 from .._runner import Runner
 from .._snapshot import AgentSnapshot
@@ -158,12 +156,14 @@ class DefaultAgent(AgentBase):
             if restored_snapshot is not None
             else agent_id or _default_agent_id(self._descriptor)
         )
-        # A baseline never holds ephemeral context. Snapshots are already clean.
-        self._run_state: RunState | None = None
+
+        # A baseline is a committed state, so it holds no ephemeral context. A
+        # state that is not committed stays with the caller, unchanged.
         if restored_snapshot is not None:
-            self._run_state = restored_snapshot.to_run_state()
-        elif run_state is not None:
-            self._run_state = durable_run_state(run_state)
+            run_state = restored_snapshot.to_run_state()
+        self._run_state: RunState | None = (
+            run_state.as_committed() if run_state is not None else None
+        )
 
         # The agent persists one resumable state value and one stable runtime
         # identity locally. Concurrent ``run(...)`` calls on the same agent
@@ -266,8 +266,13 @@ class DefaultAgent(AgentBase):
 
     @property
     def run_state(self) -> RunState | None:
-        """Return a defensive copy of the latest persisted run state."""
-        return copy_run_state(self._run_state)
+        """Return the committed state of the last successful run.
+
+        The state is the object that the agent keeps, not a copy. It does not
+        change: a later run commits a new state. To continue the conversation in
+        another place, pass it as run input or call `branch()`.
+        """
+        return self._run_state
 
     def snapshot(self) -> AgentSnapshot | None:
         """Return the latest committed state as a portable snapshot.
@@ -340,7 +345,7 @@ class DefaultAgent(AgentBase):
     ) -> RunResult:
         """Run one branch without mutating the agent's persisted main state.
 
-        This method snapshots the current persisted baseline, if any, runs the
+        This method starts from the committed baseline, if any, runs the
         branch under a fresh runtime agent id, and returns the branch result
         without storing it back onto internal run state.
 
@@ -362,9 +367,7 @@ class DefaultAgent(AgentBase):
             # released before the branch executes because forked runs do not
             # write back into the agent's primary conversation line.
             effective_runner = self._resolved_runner()
-            initial_state = (
-                None if isinstance(input, RunState) else copy_run_state(self._run_state)
-            )
+            initial_state = None if isinstance(input, RunState) else self._run_state
 
         fork_agent_id = _fork_agent_id(self._agent_id)
 
@@ -665,9 +668,8 @@ class DefaultAgent(AgentBase):
 
     def _commit_run_state(self, run_state: RunState | None) -> None:
         """Keep and, when configured, durably save one committed state."""
-        committed_state = copy_run_state(run_state)
-        if self._state_store is None or committed_state is None:
-            self._run_state = committed_state
+        if self._state_store is None or run_state is None:
+            self._run_state = run_state
             return
 
         expected_revision = (
@@ -676,7 +678,7 @@ class DefaultAgent(AgentBase):
         try:
             snapshot = AgentSnapshot.capture(
                 agent_id=self._agent_id,
-                run_state=committed_state,
+                run_state=run_state,
             )
             self._state_store.save(
                 snapshot,
@@ -687,10 +689,10 @@ class DefaultAgent(AgentBase):
             raise AgentRunError(
                 f"DefaultAgent could not save the conversation: {exc}",
                 cause=exc,
-                state=committed_state,
+                state=run_state,
             ) from exc
 
-        self._run_state = committed_state
+        self._run_state = run_state
 
     def _prepare_primary_run(
         self,
@@ -702,10 +704,9 @@ class DefaultAgent(AgentBase):
         if self._state_store is None or self._run_state is None:
             return run_input, None
 
-        # Use the persisted revision when a resumed run later saves its state.
-        resumed_state = replace(
-            copy_run_state(run_input), revision=self._run_state.revision
-        )
+        # Use the persisted revision when a resumed run later saves its state. The
+        # lifecycle starts the run on a branch of this state.
+        resumed_state = replace(run_input, revision=self._run_state.revision)
 
         return resumed_state, None
 

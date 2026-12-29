@@ -10,10 +10,10 @@ from agentlane.harness import (
     RunState,
     Task,
 )
-from agentlane.harness._run import RunHistoryItem, copy_run_state
+from agentlane.harness._run import RunHistoryItem
 from agentlane.harness.shims import Shim
 from agentlane.messaging import AgentId, DeliveryStatus
-from agentlane.models import ModelResponse
+from agentlane.models import ModelResponse, internal_message
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 
 
@@ -113,9 +113,7 @@ class _RecordingRunner(Runner):
     ) -> RunResult:
         _ = hooks
         _ = cancellation_token
-        copied = copy_run_state(state)
-        assert copied is not None
-        self.calls.append(copied)
+        self.calls.append(state.branch())
 
         if self._block_first_turn and len(self.calls) == 1:
             self.first_turn_started.set()
@@ -400,7 +398,33 @@ def test_agent_continues_from_preloaded_run_state() -> None:
         assert len(agent.run_state.responses) == 2
         assert recovered_state.turn_count == 1
 
+        # The agent and the result hold the same committed state, not two copies.
+        assert agent.run_state is result.run_state
+        assert agent.run_state.committed
+
     asyncio.run(scenario())
+
+
+def test_agent_baseline_is_a_committed_state_without_run_only_messages() -> None:
+    note = internal_message(
+        {"role": "user", "content": "The user views report.csv."},
+        origin="ui_view",
+        ephemeral=True,
+    )
+    preloaded = RunState(instructions=None, history=["before", note], responses=[])
+
+    agent = Agent.bind(
+        SingleThreadedRuntimeEngine(),
+        AgentId.from_values("assistant-agent", "session-preloaded"),
+        runner=_RecordingRunner(),
+        descriptor=AgentDescriptor(name="Preloaded"),
+        run_state=preloaded,
+    )
+
+    # The agent keeps a committed branch. The state of the caller does not change.
+    assert agent.run_state is not None
+    assert (agent.run_state.history, agent.run_state.committed) == (["before"], True)
+    assert (preloaded.history, preloaded.committed) == (["before", note], False)
 
 
 def test_agent_accepts_run_state_as_runtime_input() -> None:

@@ -39,13 +39,13 @@ rules.
 
 The models package also exports shared values for tool and stream contracts:
 
-| Enum | Values |
-| --- | --- |
-| `ToolChoice` | `auto`, `required`, `none` |
-| `ToolErrorKind` | `error`, `timeout`, `cancelled`, `nonzero_exit` |
-| `PlanStepState` | `pending`, `in_progress`, `completed` |
-| `SteeringStatus` | `submitted`, `accepted`, `applied`, `failed`, `unknown` |
-| `ModelContinuation` | `automatic`, `explicit` |
+| Enum                | Values                                                  |
+| ------------------- | ------------------------------------------------------- |
+| `ToolChoice`        | `auto`, `required`, `none`                              |
+| `ToolErrorKind`     | `error`, `timeout`, `cancelled`, `nonzero_exit`         |
+| `PlanStepState`     | `pending`, `in_progress`, `completed`                   |
+| `SteeringStatus`    | `submitted`, `accepted`, `applied`, `failed`, `unknown` |
+| `ModelContinuation` | `automatic`, `explicit`                                 |
 
 Use each member's `.value` in existing string fields. `ToolError.kind` also
 accepts custom strings. The `PlanStepStatus` type and the string types for
@@ -181,10 +181,10 @@ itself is a tool failure.
 The event loop is one thread that runs all async work in turn. Choose the
 function type from the code inside the tool:
 
-| Code inside the tool | Function | Where it runs |
-| --- | --- | --- |
-| Awaited I/O, such as an async HTTP client | `async def` | On the event loop |
-| Blocking calls, such as `requests` or `time.sleep` | `def` | In a worker thread |
+| Code inside the tool                               | Function    | Where it runs      |
+| -------------------------------------------------- | ----------- | ------------------ |
+| Awaited I/O, such as an async HTTP client          | `async def` | On the event loop  |
+| Blocking calls, such as `requests` or `time.sleep` | `def`       | In a worker thread |
 
 An `async def` tool gives control back to the event loop each time it awaits
 pending work. A blocking call inside it has no `await`, so it stops all other
@@ -305,15 +305,15 @@ with choice `none` so provider defaults cannot restore disabled functions.
 
 The supported boundaries are:
 
-| Feature | Adapter and harness behavior |
-| --- | --- |
-| Reasoning, cache, diagnostics, tier, and text options | Passed to the SDK; native response metadata is retained. |
-| Hosted search, image generation, code interpreter, and server tool search | Native declarations pass through; returned artifacts and items are retained. |
-| Direct local and MCP function calls | Run through the existing harness executor and prepared tool policies. |
-| Compaction options and items | Passed through and retained; they do not coordinate a second history owner. Select one compaction policy. |
+| Feature                                                                                                                      | Adapter and harness behavior                                                                               |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Reasoning, cache, diagnostics, tier, and text options                                                                        | Passed to the SDK; native response metadata is retained.                                                   |
+| Hosted search, image generation, code interpreter, and server tool search                                                    | Native declarations pass through; returned artifacts and items are retained.                               |
+| Direct local and MCP function calls                                                                                          | Run through the existing harness executor and prepared tool policies.                                      |
+| Compaction options and items                                                                                                 | Passed through and retained; they do not coordinate a second history owner. Select one compaction policy.  |
 | Custom raw-text, computer, local shell, patch, hosted MCP approval, client tool search, and programmatic or namespaced calls | No local execution integration. Unsupported calls raise `ResponseError` with the native response attached. |
-| Steering | Set `websocket=True` and use the active run stream's `steer(...)` method. |
-| Async local and MCP function calls | Select names with `async_tools`; the harness executes complete calls while model output continues. |
+| Steering                                                                                                                     | Set `websocket=True` and use the active run stream's `steer(...)` method.                                  |
+| Async local and MCP function calls                                                                                           | Select names with `async_tools`; the harness executes complete calls while model output continues.         |
 
 `ResponsesClient.handles_retries` is `True`. The adapter owns HTTP retries;
 the SDK and harness do not add retry attempts. Retries honor SDK `Retry-After`
@@ -509,20 +509,17 @@ live run on `context.run_state`, typed as
 [`RunStateView`](../../src/agentlane/models/_tool.py), so a tool can observe the
 run it is executing inside without an app-built side channel:
 
-- `run_state.task_id` — the stable task identity for the run.
-- `run_state.shim_state` — the persisted shim-owned state, read-only.
+- `run_state.shim_state` — the persisted shim-owned state.
 - `run_state.active_skill_names` — the names of skills active for the run.
 
 `run_state` is `None` when a tool runs outside a runner loop (for example a
-direct `tool.run(...)` call). When present, `context.run_id` is guaranteed to
-equal `str(run_state.task_id)`, so per-run stores may be keyed by either field
-consistently. `RunStateView` is a read surface only; a tool that needs to
-persist state should do so through its own shim.
+direct `tool.run(...)` call). To key a per-run store, use `context.run_id`.
+`RunStateView` is a read surface only; a tool that needs to persist state must
+do so through its own shim.
 
-The harness enforces that read surface at the top-level `shim_state` mapping:
-key insertions, replacements, and deletions through `run_state.shim_state` raise
-`TypeError`. Values under those keys are still the shim owner's objects, so shims
-should store immutable values when nested mutation would be unsafe.
+Only the type protects the run. In the harness, `run_state` is the state of the
+run, so no check at run time stops a write through `run_state.shim_state`. Do
+not write to it.
 
 `RunStateView` is a structural protocol defined in the models layer; the
 harness supplies the concrete live implementation. A skills shim records active
