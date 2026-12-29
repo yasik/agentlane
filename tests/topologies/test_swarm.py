@@ -21,11 +21,13 @@ from harness.tools_test_utils import (
 from agentlane.harness import (
     DEFAULT_AGENT_TOOL_NAME,
     AgentDescriptor,
+    AgentRunError,
     AgentSnapshot,
     JsonFileStateStore,
     MaxTurnsExceededError,
     ModelCallLimit,
     ModelCallLimitError,
+    RunInput,
     RunnerHooks,
     RunResult,
     RunState,
@@ -557,6 +559,54 @@ async def test_failed_peer_stops_the_others(client: Client) -> None:
     assert (stopped.output, stopped.error) == (None, None)
     assert stopped.state is not None
     assert "partial evidence" in str(stopped.state.history)
+
+
+@pytest.mark.asyncio
+async def test_caller_continues_one_failed_peer_and_loses_another(
+    client: Client,
+) -> None:
+    async def fail_one_time(call: int) -> ModelResponse:
+        if call == 0:
+            return _echo("partial evidence")
+        if call == 1:
+            raise ConnectionError("The provider is down.")
+        return make_assistant_response("Late answer.")
+
+    async def fail(call: int) -> ModelResponse:
+        del call
+        raise LookupError("The provider rejected the request.")
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        del name
+        if isinstance(error.__cause__, ConnectionError):
+            return error.state
+
+        return None
+
+    model = _PeerModel({"peer-1": fail_one_time, "peer-2": fail})
+    result = await asyncio.wait_for(
+        run_swarm(
+            "Work together.",
+            _peers(model),
+            communication=_communication(client),
+            on_failure=on_failure,
+        ),
+        timeout=10,
+    )
+
+    # The lost peer does not fail the swarm, and its result has the error.
+    assert (result.status, result.error) == (SwarmStatus.COMPLETED, None)
+    assert isinstance(result.peers["peer-2"].error, LookupError)
+
+    # The other peer continued with its finished tool call.
+    continued = result.peers["peer-1"]
+    assert (continued.output, continued.error) == ("Late answer.", None)
+    assert [message["role"] for message in model.requests["peer-1"][-1]] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+    ]
 
 
 @pytest.mark.asyncio

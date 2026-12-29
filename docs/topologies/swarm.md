@@ -187,7 +187,7 @@ These arguments set the limits:
 | ----------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
 | `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
-| `max_turns` | `None`  | Limits the turns of each peer. A peer that reaches the limit stops the swarm.                                                                              |
+| `max_turns` | `None`  | Limits the turns of each peer in one run. A peer that reaches the limit stops the swarm.                                                                   |
 
 Without a `ModelCallLimit`, only the timeout limits the cost of a run. Create a
 new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
@@ -196,29 +196,112 @@ new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
 A swarm does not retry model calls. The OpenAI and LiteLLM clients retry failed HTTP
 requests, and `max_retries` in their `Config` sets the total number of attempts. A
 `ModelCallLimit` does not count these retries. A WebSocket connection or your own
-`Model` must handle its own errors.
+`Model` must handle its own errors. To continue a peer after its run fails, see
+[React to a failed peer](#react-to-a-failed-peer).
 
 Set the request timeout of the model client to a small part of the swarm timeout.
 The default `timeout` in `Config` is 600 seconds. A request without a response
 stops its peer for that time.
 
+## React to a failed peer
+
+By default, the first failed peer stops the swarm. To let the other peers continue,
+give an `on_failure` function. The swarm calls it with the name of the failed peer and
+the [`AgentRunError`](../harness/default-agents.md#failed-runs) of its run. The function
+decides what that peer does next:
+
+```python
+from collections import Counter
+from collections.abc import Sequence
+
+from agentlane.harness import (
+    AgentDescriptor,
+    AgentRunError,
+    ModelCallLimit,
+    RunInput,
+)
+from agentlane.topologies import SwarmResult, run_swarm
+from agentlane.topologies.communication import (
+    Channel,
+    Client,
+    CommunicationConfig,
+)
+
+
+async def work_on(
+    goal: str,
+    peers: Sequence[AgentDescriptor],
+    client: Client,
+    channels: Sequence[Channel],
+) -> SwarmResult:
+    attempts: Counter[str] = Counter()
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        # Continue each peer two times. Lose it after that.
+        attempts[name] += 1
+        if attempts[name] > 2:
+            return None
+
+        return error.state
+
+    return await run_swarm(
+        goal,
+        peers,
+        communication=CommunicationConfig(client=client, channels=channels),
+        on_failure=on_failure,
+        hooks=ModelCallLimit(300),
+    )
+```
+
+The return value of the function sets the next step of the peer:
+
+| Return value     | Result                                                                                                                                                                           |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `error.state`    | The peer continues from the failure. Finished tool calls do not run again.                                                                                                       |
+| A text or a list | The peer starts a new run on its last saved conversation, which does not have the failed run. After a failure in the first run, the peer gets only this input, without the goal. |
+| `None`           | The peer is lost. Its `PeerResult` keeps the error and the conversation. The other peers continue.                                                                               |
+
+`error.__cause__` is the original error. Use it to continue a peer only after an error
+that can go away, such as a connection error of your model client.
+
+These rules apply:
+
+- **The function counts the attempts.** The swarm does not limit the number of new
+  runs and does not wait between them. A peer that fails before its first model call
+  can start many times in one second, and a `ModelCallLimit` does not count these
+  runs. To wait before a new run, use `asyncio.sleep` in the function. The other
+  peers work during that time.
+- **A limit does not call the function.** A peer that reaches `max_turns` or a
+  `ModelCallLimit` stops the swarm, and so does the timeout. The timeout includes
+  the time in the function and the time of each new run.
+- **Each run counts its turns from zero.** This is also true when the peer
+  continues from `error.state`. Thus `max_turns` does not limit the total turns of
+  a peer that continues after a failure. To limit the total, use a
+  `ModelCallLimit`, which counts the model calls of all runs.
+- **An error of the function stops the swarm.** The status is `FAILED`, and
+  `SwarmResult.error` is that error. The result keeps the work of all peers.
+- **The other peers do not learn that a peer is lost.** If they wait for its
+  messages, tell them in the goal what to do when a peer does not answer.
+
 ## Read the result
 
 `SwarmResult.status` tells you why the run ended:
 
-| Status          | Meaning                                                                                               |
-| --------------- | ----------------------------------------------------------------------------------------------------- |
-| `COMPLETED`     | Every peer gave its final answer.                                                                     |
-| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                    |
-| `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. |
+| Status          | Meaning                                                                                                                                                                       |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `COMPLETED`     | Every peer gave its final answer. With `on_failure`, some peers can be lost, but one or more gave an answer.                                                                  |
+| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                                                                                            |
+| `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. With `on_failure`, all peers were lost or the function raised an error. |
 
 `SwarmResult.error` has the error that ended the run, or `None` if the run
 completed. `SwarmResult.peers` contains one `PeerResult` for each peer name:
 
 - `output`: the final answer, or `None` if the peer did not finish or gave an
   empty answer. Finished peers keep their answers after every status.
-- `error`: the error of this peer, or `None`. A peer that the swarm stopped has
-  no error.
+- `error`: the error of this peer, or `None`. A peer that the swarm stopped
+  during its work has no error. A peer that the swarm stopped while it waited for
+  `on_failure` has the error of its failed run. A lost peer has the error of its
+  last run.
 - `state`: the conversation of the peer, which includes its partial work. The
   value is `None` if the swarm stopped the peer before its run started.
 
@@ -235,7 +318,7 @@ def choose_answer(result: SwarmResult) -> str | None:
     if result.status is SwarmStatus.FAILED:
         raise RuntimeError("A peer failed.") from result.error
 
-    # After a limit, only the peers that finished have an answer.
+    # A peer that did not finish has no answer.
     answers = [
         str(peer.output)
         for peer in result.peers.values()
@@ -324,15 +407,15 @@ Container 1             Container 2             Container 3
 Do not use both functions for the same swarm. With `create_peer`, your
 application does the work that `run_swarm` does in one process:
 
-| Work                                        | `run_swarm`             | `create_peer`                                      |
-| ------------------------------------------- | ----------------------- | -------------------------------------------------- |
-| Create the channels and subscribe the peers | Setup stage             | Your application, one time, before the peers start |
-| Give the goal to the peers                  | All peers               | Your application, for each peer                    |
-| Limit the time                              | `timeout`               | Your application                                   |
-| Limit the model calls                       | One count for all peers | One count for each process                         |
-| React to a failed peer                      | Stops the other peers   | Your application                                   |
-| Collect the answers                         | `SwarmResult`           | Your application                                   |
-| Save the conversations                      | `state_store_factory`   | `state_store`                                      |
+| Work                                        | `run_swarm`                                  | `create_peer`                                      |
+| ------------------------------------------- | -------------------------------------------- | -------------------------------------------------- |
+| Create the channels and subscribe the peers | Setup stage                                  | Your application, one time, before the peers start |
+| Give the goal to the peers                  | All peers                                    | Your application, for each peer                    |
+| Limit the time                              | `timeout`                                    | Your application                                   |
+| Limit the model calls                       | One count for all peers                      | One count for each process                         |
+| React to a failed peer                      | Stops the other peers, or calls `on_failure` | Your application                                   |
+| Collect the answers                         | `SwarmResult`                                | Your application                                   |
+| Save the conversations                      | `state_store_factory`                        | `state_store`                                      |
 
 ### Run each peer in its own process
 
