@@ -1648,7 +1648,9 @@ def test_active_skill_reloads_on_demand_after_compaction_and_json_restore(
         shims = (shim, compaction) if skills_first else (compaction, shim)
 
         for cycle in range(2):
-            state.history.append({"role": "assistant", "content": "evidence " * 10_000})
+            state.append_history_items(
+                [{"role": "assistant", "content": "evidence " * 10_000}]
+            )
             snapshot = AgentSnapshot.capture(
                 agent_id=AgentId.from_values("writer", "main"), run_state=state
             )

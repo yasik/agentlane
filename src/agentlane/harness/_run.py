@@ -7,7 +7,7 @@ lifecycle and the runner.
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Protocol, TypedDict, cast, overload
+from typing import Any, Protocol, Self, TypedDict, cast, overload
 
 from pydantic import BaseModel, JsonValue
 
@@ -96,7 +96,7 @@ class TurnDraft(Protocol):
     """Number of the turn in the conversation, from 1."""
 
     shim_state_updates: dict[str, object]
-    """Values for the shim state that are true only if the conversation gets the turn."""
+    """Shim state values that are true only if the conversation gets the turn."""
 
 
 @dataclass(slots=True)
@@ -119,9 +119,9 @@ class RunState:
     Items may be prior `ModelResponse` assistant turns, canonical message
     dicts, prompt specs, or user-side content values. The runner resolves each
     item into canonical `MessageDict` at request time. Normal operation
-    appends to this list; whole-list replacement through
-    `PreparedTurn.replace_history(...)` is the sanctioned rewrite point for
-    compaction and other history-rewrite shims.
+    appends to this list with `append_history_items(...)`. A shim that rewrites
+    the history, for example for compaction, uses
+    `PreparedTurn.replace_history(...)`, and `apply(...)` writes the result.
 
     Working history can contain ephemeral messages for the active run. The
     harness removes them before it commits the state.
@@ -158,6 +158,44 @@ class RunState:
         self.history = list(turn.history)
         self.turn_count = turn.turn_count
         self.shim_state.update(turn.shim_state_updates)
+
+    def add_response(self, response: ModelResponse) -> None:
+        """Keep the raw response of one model call."""
+        self.responses.append(response)
+
+    def append_history_items(self, items: Sequence[RunHistoryItem]) -> None:
+        """Add items to the end of the history. The state does not copy them."""
+        self.history.extend(items)
+
+    def insert_history_items(
+        self, offset: int, items: Sequence[RunHistoryItem]
+    ) -> None:
+        """Add items to the history before the item at `offset`."""
+        self.history[offset:offset] = items
+
+    def drop_ephemeral_messages(self) -> None:
+        """Remove the messages that are only for the active run."""
+        self.history = without_ephemeral_messages(self.history)
+
+    def adopt(self, other: Self) -> None:
+        """Continue with the conversation of `other`, for example after a handoff.
+
+        This state gets its own copies. Its revision does not change.
+        """
+        self.instructions = copy_instructions(other.instructions)
+        self.history = list(other.history)
+        self.responses = list(other.responses)
+        self.shim_state = copy_shim_state(other.shim_state)
+        self.turn_count = other.turn_count
+
+    def commit(self, revision: int) -> None:
+        """Make this the committed state of generation `revision`.
+
+        Messages that are only for the active run end with the run, so the commit
+        removes them.
+        """
+        self.drop_ephemeral_messages()
+        self.revision = revision
 
 
 type RunInput = str | list[RunHistoryItem] | RunState
@@ -269,7 +307,8 @@ def durable_run_state(run_state: RunState) -> RunState:
     Use this at each boundary where working state becomes committed state.
     """
     durable_state = copy_run_state(run_state)
-    durable_state.history = without_ephemeral_messages(durable_state.history)
+    durable_state.drop_ephemeral_messages()
+
     return durable_state
 
 

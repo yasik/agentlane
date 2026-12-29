@@ -72,7 +72,7 @@ async def test_plan_representation_uses_final_invocation_within_message(
             make_tool_call(tool_id="last", name="write_plan", arguments=final),
         ],
     )
-    state.history.append(response)
+    state.append_history_items([response])
     state.shim_state["harness-tools:plan"] = {"explanation": None, **current}
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
@@ -479,17 +479,19 @@ def test_plan_prepare_contributes_latest_state_without_changing_history() -> Non
         shim = HarnessToolsShim((plan_tool(),))
         bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state(turn_count=3)
-        state.history.append(
-            make_assistant_response(
-                None,
-                tool_calls=[
-                    make_tool_call(
-                        tool_id="old",
-                        name="write_plan",
-                        arguments='{"plan":[{"step":"Old step","status":"pending"}]}',
-                    )
-                ],
-            )
+        state.append_history_items(
+            [
+                make_assistant_response(
+                    None,
+                    tool_calls=[
+                        make_tool_call(
+                            tool_id="old",
+                            name="write_plan",
+                            arguments='{"plan":[{"step":"Old step","status":"pending"}]}',
+                        )
+                    ],
+                )
+            ]
         )
         latest = {
             "explanation": "New requirement",

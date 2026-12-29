@@ -129,7 +129,7 @@ class _BoundCommunicationShim(DelegatingBoundShim):
             return
 
         # The position moves only if the conversation gets this turn.
-        turn.shim_state_updates[self._position_key] = update.position.model_dump()
+        turn.set_shim_state(self._position_key, update.position.model_dump())
         if update.is_empty:
             return
 

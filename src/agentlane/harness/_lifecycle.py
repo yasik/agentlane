@@ -66,7 +66,6 @@ from ._run import (
     copy_instructions,
     copy_run_state,
     durable_run_state,
-    without_ephemeral_messages,
 )
 from ._stream import RunStream
 from ._stream_base import close_stream_callback
@@ -667,10 +666,7 @@ class AgentLifecycle:
                     # local working copy that started the turn. Ephemeral
                     # context ends with the run, so the commit removes it.
                     committed_state = copy_run_state(result.run_state) or working_state
-                    committed_state.history = without_ephemeral_messages(
-                        committed_state.history
-                    )
-                    committed_state.revision = working_state.revision + 1
+                    committed_state.commit(working_state.revision + 1)
                     self._run_state = committed_state
                     result.run_state = copy_run_state(committed_state)
                     _resolve_queued_input(active_input, result)
@@ -759,35 +755,23 @@ def next_run_state(
 
     # Case 3: continuation — fork from the current baseline
     next_state = copy_run_state(current_state)
-    _append_run_input(next_state.history, run_input)
+    next_state.append_history_items(_copied_run_input_items(run_input))
 
     return next_state
-
-
-def _append_run_input(
-    history: list[RunHistoryItem],
-    run_input: str | list[RunHistoryItem],
-) -> None:
-    """Append one raw run input onto continuation history.
-
-    Strings are appended directly. Lists are iterated and each item is
-    shallow-copied to prevent cross-state aliasing of mutable containers.
-    """
-    if isinstance(run_input, str):
-        history.append(run_input)
-        return
-
-    for item in run_input:
-        history.append(copy_history_item(item))
 
 
 def _copied_run_input_items(
     run_input: str | list[RunHistoryItem],
 ) -> list[RunHistoryItem]:
-    """Return copied run-input items for initializing persisted history."""
-    history: list[RunHistoryItem] = []
-    _append_run_input(history, run_input)
-    return history
+    """Return the items of one raw run input for a history.
+
+    A string is one item. Each item of a list is shallow-copied to prevent
+    cross-state aliasing of mutable containers.
+    """
+    if isinstance(run_input, str):
+        return [run_input]
+
+    return [copy_history_item(item) for item in run_input]
 
 
 def _set_future_result(future: Future[RunResult], value: RunResult) -> None:

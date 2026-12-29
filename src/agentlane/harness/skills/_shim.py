@@ -81,11 +81,13 @@ class _BoundSkillsShim(BoundShim):
             return
 
         turn.add_tools((self._tool,))
-        turn.tools = apply_active_skill_tool_filters(
-            tools=turn.tools,
-            catalog=self._catalog,
-            shim_state=turn.run_state.shim_state,
-            active_names_key=active_skill_names_key(self._shim_name),
+        turn.replace_tools(
+            apply_active_skill_tool_filters(
+                tools=turn.tools,
+                catalog=self._catalog,
+                shim_state=turn.run_state.shim_state,
+                active_names_key=active_skill_names_key(self._shim_name),
+            )
         )
 
     async def prepare_request(self, turn: PreparedTurn) -> None:

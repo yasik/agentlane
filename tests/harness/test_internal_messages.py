@@ -327,7 +327,7 @@ class _ViewContextShim(Shim):
         self, state: RunState, transient_state: RunContext[Any]
     ) -> None:
         del transient_state
-        state.history.append(_view_note())
+        state.append_history_items([_view_note()])
 
 
 def test_ephemeral_marker_copies_internal_message_with_lifetime_flag() -> None:

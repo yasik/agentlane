@@ -6,8 +6,8 @@ Read the page that matches the work you are doing instead of treating
 
 ## Pages
 
-1. [Design and review](./design.md): ownership, simplicity, behavior, and useful
-   verification for all languages.
+1. [Design and review](./design.md): ownership, state changes, simplicity,
+   behavior, and useful verification for all languages.
 2. [Python](./python/README.md): Python style, imports and typing,
    comments, modules, tests, and first-party tool design.
 3. [Workspace packages](./workspace-packages.md): how to add and register a new

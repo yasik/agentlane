@@ -703,8 +703,9 @@ class DefaultAgent(AgentBase):
             return run_input, None
 
         # Use the persisted revision when a resumed run later saves its state.
-        resumed_state = copy_run_state(run_input)
-        resumed_state.revision = self._run_state.revision
+        resumed_state = replace(
+            copy_run_state(run_input), revision=self._run_state.revision
+        )
 
         return resumed_state, None
 

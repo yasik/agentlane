@@ -44,4 +44,4 @@ class _BoundLimitToolsShim(DelegatingBoundShim):
         await super().prepare_turn(turn)
 
         names = self._names.union(tool.name for tool in before)
-        turn.tools = filter_tools(turn.tools, names=names)
+        turn.replace_tools(filter_tools(turn.tools, names=names))

@@ -255,8 +255,8 @@ async def test_compaction_shim_uses_reported_usage_when_it_exceeds_estimate() ->
         estimator=_token_estimator,
     )
     turn = _turn([{"role": "user", "content": "short history [t=3]"}])
-    turn.run_state.responses.append(_response_with_usage())
-    turn.history = [{"role": "user", "content": "local threshold [t=10]"}]
+    turn.run_state.add_response(_response_with_usage())
+    turn.replace_history([{"role": "user", "content": "local threshold [t=10]"}])
     bound = await _bound_shim(shim)
 
     await bound.prepare_turn(turn)
@@ -280,7 +280,7 @@ async def test_compaction_shim_does_not_trigger_from_reported_usage_alone() -> N
         {"role": "user", "content": "small child context [t=3]"}
     ]
     turn = _turn(history)
-    turn.run_state.responses.append(_response_with_usage())
+    turn.run_state.add_response(_response_with_usage())
     bound = await _bound_shim(shim)
 
     await bound.prepare_turn(turn)
@@ -312,7 +312,7 @@ async def test_compaction_shim_uses_local_estimate_when_reported_usage_is_lower(
         estimator=_token_estimator,
     )
     turn = _turn([{"role": "user", "content": "larger local estimate [t=20]"}])
-    turn.run_state.responses.append(_response_with_usage())
+    turn.run_state.add_response(_response_with_usage())
     bound = await _bound_shim(shim)
 
     await bound.prepare_turn(turn)

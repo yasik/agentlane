@@ -21,7 +21,7 @@ def _default_transient_state() -> RunContext[Any]:
 class PreparedTurn:
     """Draft of one model turn.
 
-    Shims change the draft: `instructions`, `history`, `tools`, and `model_args`.
+    Shims change the draft with the methods of the turn, and read its fields.
     The turn changes nothing in the conversation. When the request is complete,
     the run loop writes the draft to the conversation with `RunState.apply`. A
     draft that it does not write changes nothing, and a change to the draft after
@@ -35,24 +35,27 @@ class PreparedTurn:
     three values: its write replaces a direct change."""
 
     tools: Tools | None
-    """Effective visible tools for this turn."""
+    """Effective visible tools for this turn. Change them with `add_tools`,
+    `exclude_tools`, or `replace_tools`."""
 
     model_args: dict[str, object] | None
-    """Effective provider/model arguments for this turn."""
+    """Effective provider/model arguments for this turn. Change them with
+    `replace_model_args`."""
 
     transient_state: RunContext[Any] = field(default_factory=_default_transient_state)
     """Per-run transient state shared across shim callbacks.
 
     This state is intentionally ephemeral. It lives for the duration of one
     run, is shared across all turns in that run, and is discarded when the run
-    ends. Shims that need resumable state should write to
-    `PreparedTurn.run_state.shim_state` instead.
+    ends. For state that a resumed run needs, write to `run_state.shim_state`, or
+    call `set_shim_state` if the value is true only with this turn.
     """
 
     preserved_context: list[PreservedContext] = field(
         default_factory=list[PreservedContext]
     )
-    """Owner-supplied state for compaction; collect during `prepare_turn`."""
+    """Owner-supplied state for compaction. Add to it with
+    `add_preserved_context` during `prepare_turn`."""
 
     instructions: RunInstructions = field(init=False)
     """System instruction of this turn. Change it with `set_system_instruction` or
@@ -70,7 +73,8 @@ class PreparedTurn:
         default_factory=dict[str, object], init=False
     )
     """Values for the shim state of the conversation that are true only if the
-    conversation gets this turn, for example a read position."""
+    conversation gets this turn, for example a read position. Set a value with
+    `set_shim_state`."""
 
     _excluded_tool_names: set[str] = field(
         default_factory=set[str], init=False, repr=False
@@ -145,6 +149,32 @@ class PreparedTurn:
                 if tool.name not in self._excluded_tool_names
             ),
         )
+
+    def replace_tools(self, tools: Tools | None) -> None:
+        """Replace the tool configuration of this turn.
+
+        The change applies to the tools that the turn has at this step, and the
+        names get no collision check. To add tools, use `add_tools`. For a
+        removal that also applies to the tools of later shims, use
+        `exclude_tools`.
+        """
+        self.tools = tools
+
+    def replace_model_args(self, model_args: dict[str, object] | None) -> None:
+        """Replace the provider/model arguments of this turn."""
+        self.model_args = model_args
+
+    def add_preserved_context(self, context: PreservedContext) -> None:
+        """Add owner-supplied state for compaction, during `prepare_turn`."""
+        self.preserved_context.append(context)
+
+    def set_shim_state(self, key: str, value: object) -> None:
+        """Set a shim state value that is true only if the conversation gets this turn.
+
+        The run loop saves the value in `run_state.shim_state` when it writes the
+        turn to the conversation. A turn that it does not write drops the value.
+        """
+        self.shim_state_updates[key] = value
 
     def set_system_instruction(self, value: RunInstructions) -> None:
         """Replace the system instruction of this turn."""

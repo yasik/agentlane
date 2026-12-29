@@ -149,7 +149,7 @@ async def test_repeated_compaction_and_json_restore_keep_latest_human_request() 
             "role": "user",
             "content": f"Correction {index}: keep approval pending [t=2]",
         }
-        state.history.extend(
+        state.append_history_items(
             [
                 correction,
                 internal_message(
@@ -480,11 +480,13 @@ async def test_repeated_compactions_in_one_invocation_keep_captured_request() ->
     await manager.on_run_start(state, first.transient_state)
 
     for index in range(3):
-        state.history.extend(_evidence())
-        state.history.append(
-            internal_message(
-                {"role": "user", "content": f"Context {index}"}, origin="test"
-            )
+        state.append_history_items(_evidence())
+        state.append_history_items(
+            [
+                internal_message(
+                    {"role": "user", "content": f"Context {index}"}, origin="test"
+                )
+            ]
         )
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await manager.prepare_turn(turn)
@@ -767,7 +769,7 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
                 projections[0]["content"]
             )
 
-        state.history.extend(_evidence())
+        state.append_history_items(_evidence())
 
 
 @pytest.mark.asyncio

@@ -88,9 +88,7 @@ from ._run import (
     RunResult,
     RunState,
     copy_instructions,
-    copy_shim_state,
     durable_run_state,
-    without_ephemeral_messages,
 )
 from ._stream_base import BaseRunStream
 from ._task import Task
@@ -509,15 +507,17 @@ class RunLoop:
         # An automatic successor keeps the previous turn's tool handlers, and the
         # provider already has its request.
         if self.inherited_turn is not None:
-            turn.tools = self._inherited_tools(self.inherited_turn.tools, turn.tools)
+            turn.replace_tools(
+                self._inherited_tools(self.inherited_turn.tools, turn.tools)
+            )
         elif self.shims is not None:
             async with cancellation_scope(self.cancellation_token):
                 await self.shims.prepare_request(turn)
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
-            turn.tools = _limit_tools(
-                turn.tools, self.tool_call_counts, self.tool_round_trips
+            turn.replace_tools(
+                _limit_tools(turn.tools, self.tool_call_counts, self.tool_round_trips)
             )
 
         # Classify this task's delegation events against its final tool catalog.
@@ -645,7 +645,7 @@ class RunLoop:
         span: Span[Any],
     ) -> RunResult | None:
         # Retain the response and the tool catalog used by an automatic successor.
-        self.state.responses.append(response)
+        self.state.add_response(response)
         self.inherited_turn = (
             turn
             if completed.continuation == ModelContinuation.AUTOMATIC.value
@@ -717,8 +717,9 @@ class RunLoop:
         # Handoff transfers history itself. Other paths commit the response before
         # any steering input that follows it.
         if transition[0] is not _NextStep.HANDOFF:
-            self.state.history.append(response)
-            self.state.history.extend(completed.input_messages or [])
+            self.state.append_history_items(
+                [response, *(completed.input_messages or [])]
+            )
             self.unsaved_calls.clear()
             self.unsaved_input.clear()
 
@@ -863,13 +864,15 @@ class RunLoop:
             )
         except ModelBehaviorError as exc:
             self.tool_round_trips += 1
-            self.state.history.append(response)
-            self.state.history.append(
-                _tool_result_message(
-                    tool_call=call,
-                    tool_name=definition.name,
-                    content=f"Error: {exc}",
-                )
+            self.state.append_history_items(
+                [
+                    response,
+                    _tool_result_message(
+                        tool_call=call,
+                        tool_name=definition.name,
+                        content=f"Error: {exc}",
+                    ),
+                ]
             )
             return None
 
@@ -932,7 +935,7 @@ class RunLoop:
 
     def _save_tool_messages(self, messages: list[MessageDict]) -> None:
         """Add tool results to the history."""
-        self.state.history.extend(messages)
+        self.state.append_history_items(messages)
 
         # Some providers use a call ID again in a later turn.
         for message in messages:
@@ -947,25 +950,29 @@ class RunLoop:
 
         # Answer the calls of the saved responses first. A model also rejects a
         # response that follows a call without a result.
-        history = self.state.history
-        history.extend(map(self._result_for, _unanswered_tool_calls(history)))
+        state = self.state
+        state.append_history_items(
+            [self._result_for(call) for call in _unanswered_tool_calls(state.history)]
+        )
 
         # A stream can break after it started async tools and before its response.
         # Save their calls, so that the next run does not start the same work again.
         if self.unsaved_calls:
-            history.append(
-                {
-                    "role": MessageRole.ASSISTANT.value,
-                    "tool_calls": [
-                        call.model_dump(mode="json", exclude_none=True)
-                        for call in self.unsaved_calls
-                    ],
-                }
+            state.append_history_items(
+                [
+                    {
+                        "role": MessageRole.ASSISTANT.value,
+                        "tool_calls": [
+                            call.model_dump(mode="json", exclude_none=True)
+                            for call in self.unsaved_calls
+                        ],
+                    },
+                    *map(self._result_for, self.unsaved_calls),
+                ]
             )
-            history.extend(map(self._result_for, self.unsaved_calls))
 
         # The model got this steering input, so the next run must also have it.
-        history.extend(self.unsaved_input)
+        state.append_history_items(self.unsaved_input)
 
     def _result_for(self, call: ToolCall) -> MessageDict:
         """Return the kept result of one call, or a note that it did not finish."""
@@ -1052,7 +1059,7 @@ class RunLoop:
     ) -> None:
         # Remove run-scoped context, so end-of-run shims, events, and hooks see
         # the same history that the lifecycle commits.
-        self.state.history = without_ephemeral_messages(self.state.history)
+        self.state.drop_ephemeral_messages()
         if run_error is not None:
             self._save_unfinished_turn()
 
@@ -1205,8 +1212,9 @@ class RunLoop:
                 ):
                     # Queued steering precedes the tool outputs that resume the
                     # response.
-                    offset = _steering_offset(self.state.history)
-                    self.state.history[offset:offset] = event.input_messages
+                    self.state.insert_history_items(
+                        _steering_offset(self.state.history), event.input_messages
+                    )
 
                     # Keep the accepted projection in sync too. This response
                     # may start another automatic successor after queued input
@@ -1471,30 +1479,24 @@ class RunLoop:
                 target_name=handoff_descriptor.name,
             )
 
-        transferred_state = replace(
-            self.state,
-            history=list(self.state.history),
-            responses=list(self.state.responses),
-        )
-
         # Handoff is a control-transfer primitive. The downstream agent should
         # see why control moved, so we preserve the parent assistant tool-call
         # turn, add a synthetic tool acknowledgement, and then add the optional
         # user-side delegation message.
-        transferred_state.history.append(response)
-        transferred_state.history.append(
-            _tool_result_message(
-                tool_call=handoff_call,
-                tool_name=tool_definition.name,
-                content=default_handoff_tool_result(tool_definition.name),
-            )
-        )
-        transferred_state.history.append(
-            parsed_input.task or default_handoff_task_message()
-        )
-
-        transferred_state.instructions = copy_instructions(
-            handoff_descriptor.instructions
+        transferred_state = replace(
+            self.state,
+            instructions=copy_instructions(handoff_descriptor.instructions),
+            history=[
+                *self.state.history,
+                response,
+                _tool_result_message(
+                    tool_call=handoff_call,
+                    tool_name=tool_definition.name,
+                    content=default_handoff_tool_result(tool_definition.name),
+                ),
+                parsed_input.task or default_handoff_task_message(),
+            ],
+            responses=list(self.state.responses),
         )
 
         recipient = delegated_agent_id(
@@ -1527,14 +1529,14 @@ class RunLoop:
             # child can also finish before the delivery of its result fails.
             failure = child.run_failure
             child_state = failure.state if failure else child.run_state
-            self._adopt_state(child_state or transferred_state)
+            self.state.adopt(child_state or transferred_state)
             raise
         finally:
             del run_start_turns[recipient]
 
         # Parent cleanup must observe the final handoff outcome.
         if handoff_result.run_state is not None:
-            self._adopt_state(handoff_result.run_state)
+            self.state.adopt(handoff_result.run_state)
 
         if self.run_events is not None:
             self.run_events.handoff_end(
@@ -1549,14 +1551,6 @@ class RunLoop:
         )
 
         return handoff_result
-
-    def _adopt_state(self, child_state: RunState) -> None:
-        """Continue with the conversation of the agent that got control."""
-        self.state.instructions = copy_instructions(child_state.instructions)
-        self.state.history = list(child_state.history)
-        self.state.responses = list(child_state.responses)
-        self.state.shim_state = copy_shim_state(child_state.shim_state)
-        self.state.turn_count = child_state.turn_count
 
     async def _run_delegated_sub_agent(
         self,

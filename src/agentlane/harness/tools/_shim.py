@@ -104,7 +104,7 @@ class _BoundHarnessToolsShim(BoundShim):
         if snapshot is not None:
             # Only the last plan invocation can represent current state. After
             # compaction, an earlier equal update can survive a later correction.
-            turn.preserved_context.append(
+            turn.add_preserved_context(
                 PreservedContext(
                     origin=f"{self._shim_name}:plan",
                     content=(

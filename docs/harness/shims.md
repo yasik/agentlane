@@ -111,16 +111,17 @@ It gives a shim access to:
 
 Read the instructions, the history, and the turn number from the turn. During the
 preparation, `turn.run_state` does not have the changes of the shims, and its
-`turn_count` does not count this turn. Change the draft only through the turn:
-the run loop replaces a direct change to the instructions or the history of
-`turn.run_state`.
+`turn_count` does not count this turn. Change the draft only with the methods
+of the turn: do not assign a field of the turn, and do not change
+`turn.run_state`. The run loop replaces a direct change to the instructions or
+the history of `turn.run_state`.
 
 The draft is for the preparation. After `validate_request(...)`, a change to the
 turn has no effect. In `on_model_response(...)`, read the conversation from
 `turn.run_state`, which then has the turn and the input that arrived during the
 model call.
 
-The most important helpers are:
+The methods that change a turn are:
 
 1. `set_system_instruction(...)`
 2. `append_system_instruction(...)`
@@ -129,10 +130,14 @@ The most important helpers are:
 5. `replace_history(...)`
 6. `exclude_tools(...)`
 7. `add_tools(...)`
+8. `replace_tools(...)`
+9. `replace_model_args(...)`
+10. `add_preserved_context(...)`
+11. `set_shim_state(...)`
 
 Use them like this:
 
-1. change `tools` or `model_args` in `prepare_turn(...)`,
+1. change the tools or the model arguments in `prepare_turn(...)`,
 2. append to the persisted system instruction only when the run needs a
    bootstrap-time behavior change,
 3. append visible conversation items to the history in
@@ -142,7 +147,8 @@ Use them like this:
 5. write resumable shim-owned state to `RunState.shim_state`.
 
 Use `exclude_tools(...)` to remove names after all shims prepare the turn.
-Directly filtering `turn.tools` affects only the tools present at that step.
+A filtered configuration that you set with `replace_tools(...)` affects only
+the tools present at that step.
 Exclusions preserve the tool settings during preparation, including when no
 tools remain, so later contributions keep those settings.
 
@@ -157,8 +163,7 @@ source that requires unambiguous names, such as MCP, passes
 `require_unique_names=True`.
 A conflicting contribution then raises `ToolNameCollisionError` in either
 shim order, even if another shim filtered the earlier tool out of the current
-configuration. Custom shims that assign `turn.tools` directly bypass this
-registration check.
+configuration. `replace_tools(...)` does not make this registration check.
 
 The runner applies tool-call limits and round-trip limits after all shims
 prepare the turn. If no tools remain, the model receives no tool configuration,
@@ -220,12 +225,14 @@ class ViewContextShim(Shim):
         return "ui-view"
 
     async def on_run_start(self, state, transient_state) -> None:
-        state.history.append(
-            internal_message(
-                {"role": "user", "content": "The user views report.csv."},
-                origin="ui_view",
-                ephemeral=True,
-            )
+        state.append_history_items(
+            [
+                internal_message(
+                    {"role": "user", "content": "The user views report.csv."},
+                    origin="ui_view",
+                    ephemeral=True,
+                )
+            ]
         )
 ```
 
@@ -270,11 +277,11 @@ Use it when a shim needs state to survive:
 
 A write to `run_state.shim_state` is immediate, and a failed request does not undo
 it. If a value is true only when the conversation gets the turn, for example the
-position of the last message that a shim added, put it in
-`turn.shim_state_updates`:
+position of the last message that a shim added, set it with
+`turn.set_shim_state(...)`:
 
 ```python
-turn.shim_state_updates["inbox:position"] = position
+turn.set_shim_state("inbox:position", position)
 ```
 
 The run loop saves these values in `run_state.shim_state` when it writes the turn
@@ -399,8 +406,8 @@ model call and does not call `prepare_request(...)`, so a `CompactionShim` does
 not call its summarizer. Input that a shim adds in `prepare_request(...)` is too
 late to continue such a conversation.
 
-To supply current state for compaction, append a `PreservedContext` value to
-`turn.preserved_context` in `prepare_turn(...)`. Use a unique `origin` for your
+To supply current state for compaction, add a `PreservedContext` value with
+`turn.add_preserved_context(...)` in `prepare_turn(...)`. Use a unique `origin` for your
 state owner and complete model-facing `content`. The `origin` labels an entry
 inside the compaction context envelope. The compactor selects and budgets these
 projections before summary generation. Publishing a projection

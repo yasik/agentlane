@@ -198,8 +198,8 @@ async def test_compaction_preserves_pending_tool_until_result_delivery(
 
     state = RunState(instructions="system", history=[request], responses=[])
     if not oversized_tool_span:
-        state.history.insert(
-            0, {"role": "assistant", "content": "Earlier evidence [t=40]"}
+        state.insert_history_items(
+            0, [{"role": "assistant", "content": "Earlier evidence [t=40]"}]
         )
 
     # Consume every automatic response and settle the tool before request validation.

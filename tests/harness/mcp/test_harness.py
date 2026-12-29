@@ -785,12 +785,14 @@ class _AuditedBoundShim(DelegatingBoundShim):
         self.session.prepared += 1
         await super().prepare_turn(turn)
         if turn.tools is not None:
-            turn.tools = replace(
-                turn.tools,
-                tools=tuple(
-                    self._guard_tool(tool) if _is_remote_tool(tool) else tool
-                    for tool in turn.tools.normalized_tools
-                ),
+            turn.replace_tools(
+                replace(
+                    turn.tools,
+                    tools=tuple(
+                        self._guard_tool(tool) if _is_remote_tool(tool) else tool
+                        for tool in turn.tools.normalized_tools
+                    ),
+                )
             )
 
     def _guard_tool(self, tool: Tool[Any, Any]) -> Tool[Any, Any]:

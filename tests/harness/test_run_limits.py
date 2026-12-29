@@ -137,7 +137,7 @@ async def test_turn_limit_starts_again_for_a_resumed_state() -> None:
 
     # The limit must also start again when a different agent resumes the state.
     resumed = DefaultAgent(descriptor=descriptor, runner=Runner(max_turns=2))
-    first.run_state.history.append("second")
+    first.run_state.append_history_items(["second"])
     result = await resumed.run(first.run_state)
 
     assert result.final_output == "done"

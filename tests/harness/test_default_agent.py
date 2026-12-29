@@ -180,8 +180,8 @@ class _RecordingRunner(Runner):
         state.turn_count += 1
         reply_text = f"{agent.name}:{_last_user_input(state)}"
         response = make_assistant_response(reply_text)
-        state.responses.append(response)
-        state.history.append(response)
+        state.add_response(response)
+        state.append_history_items([response])
 
         return RunResult(
             final_output=reply_text,

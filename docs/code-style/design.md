@@ -20,6 +20,43 @@ fix into unrelated refactoring.
 - Give each mutable state value one authoritative owner. Pass required context
   explicitly instead of introducing ambient state to avoid a contract.
 
+## State changes
+
+- Change the state of an object only through a method of that object. Code that
+  uses the object does not assign its fields and does not change its
+  collections in place, for example with `append`, `extend`, or a slice
+  assignment.
+- A field can hold a state object that has its own methods. Change that object
+  through its methods. For example, a shim writes its keys to
+  `RunState.shim_state` with the methods of `ShimState`.
+- Give each method the name of one transition, for example `apply`, `commit`,
+  or `adopt`. Keep the full effect of the transition in the method. A
+  transition that changes more than one field is one method, so that no caller
+  can do a part of it.
+- A draft, an event, or a request is a container. It holds proposed values and
+  has no method that writes to a different object. The owner of the state
+  applies it.
+- Do not keep an alias of a mutable field of a state object and then change the
+  alias. A search for the writes of the state does not find such a change.
+- To make a different state object, use its constructor, a copy function, or
+  `dataclasses.replace`. That is construction, not a change of state.
+- Before the handoff, search outside the module of the type for an assignment
+  to one of its fields and for a change of one of its collections in place.
+  Search the tests also. Each result is a method that the type does not have.
+
+```python
+# Wrong: the caller does the transition, field by field.
+state.instructions = turn.instructions
+state.history = list(turn.history)
+state.turn_count = turn.turn_count
+
+# Wrong: the draft writes to the state of a different object.
+turn.accept()
+
+# Right: the owner of the state applies the draft.
+state.apply(turn)
+```
+
 ## Simplicity and client setup
 
 - Check the smallest realistic caller, including configuration and result

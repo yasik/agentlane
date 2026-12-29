@@ -165,7 +165,7 @@ def test_agent_snapshot_isolates_captured_state() -> None:
     state.shim_state["nested"] = ["original"]
     snapshot = _snapshot(state)
 
-    state.history.append({"role": "user", "content": "later"})
+    state.append_history_items([{"role": "user", "content": "later"}])
     nested = state.shim_state["nested"]
     assert isinstance(nested, list)
     cast(list[object], nested).append("later")
@@ -174,7 +174,7 @@ def test_agent_snapshot_isolates_captured_state() -> None:
     assert restored.history == [{"role": "user", "content": "original"}]
     assert restored.shim_state == {"nested": ["original"]}
 
-    restored.history.append({"role": "user", "content": "restored mutation"})
+    restored.append_history_items([{"role": "user", "content": "restored mutation"}])
     assert snapshot.to_run_state().history == [{"role": "user", "content": "original"}]
 
 

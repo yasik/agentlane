@@ -379,7 +379,8 @@ def _normalize_output_limits(turn: PreparedTurn, config: CompactionShimConfig) -
     # an allowance alone would leave the actual response size uncontrolled.
     if not has_limit and config.default_max_tokens is not None:
         args["max_tokens"] = config.default_max_tokens
-    turn.model_args = args or None
+
+    turn.replace_model_args(args or None)
 
 
 def _latest_reported_tokens(responses: Sequence[ModelResponse]) -> int | None:

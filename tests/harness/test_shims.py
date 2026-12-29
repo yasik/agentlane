@@ -190,7 +190,7 @@ class _AddEchoToolShim(Shim):
         return "add-echo-tool"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        turn.tools = merge_tools(turn.tools, (self._tool,))
+        turn.replace_tools(merge_tools(turn.tools, (self._tool,)))
 
 
 class _PersistCounterShim(Shim):

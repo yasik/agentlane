@@ -63,8 +63,8 @@ if self.shims is not None:
 
 # Remove exhausted tools before the next model request.
 if turn.tools is not None:
-    turn.tools = _limit_tools(
-        turn.tools, self.tool_call_counts, self.tool_round_trips
+    turn.replace_tools(
+        _limit_tools(turn.tools, self.tool_call_counts, self.tool_round_trips)
     )
 
 return turn
@@ -81,20 +81,21 @@ comments during simplification and update them when their code changes.
 
 ## Guiding principles
 
-- Prefer clear code over comments; comments do not excuse poor naming or structure.  
-- Focus comments on the **why** (intent, constraints, trade-offs), not the what (mechanics obvious from reading the code).  
-- Keep comments accurate and maintained; outdated comments are worse than none.  
-- Avoid noise: no comments for trivial operations or restating signatures.  
-- Use consistent prefixes for work notes: `TODO:`, `FIXME:`, `HACK:`, `NOTE:`.  
+- Prefer clear code over comments; comments do not excuse poor naming or structure.
+- Focus comments on the **why** (intent, constraints, trade-offs), not the what (mechanics obvious from reading the code).
+- Keep comments accurate and maintained; outdated comments are worse than none.
+- Avoid noise: no comments for trivial operations or restating signatures.
+- Use consistent prefixes for work notes: `TODO:`, `FIXME:`, `HACK:`, `NOTE:`.
 - Let structured comments feed tools (Sphinx, Javadoc, Go doc, etc.) so documentation stays close to code.
 
-A useful model:  
-- Module/package comments: “What is this area of the system for?”  
-- Class/type comments: “What abstraction does this represent?”  
-- Function/method comments: “What does this do for callers?”  
+A useful model:
+
+- Module/package comments: “What is this area of the system for?”
+- Class/type comments: “What abstraction does this represent?”
+- Function/method comments: “What does this do for callers?”
 - Inline comments: “Why is this line/branch written this way?”
 
-***
+---
 
 ## Module / package level comments
 
@@ -102,9 +103,9 @@ A useful model:
 
 ### Best practices
 
-- Place a brief, high-level description at the top of the file.  
-- Mention domain concepts, I/O and side effects, and important invariants or configuration expectations.  
-- For libraries, include a tiny usage example when helpful.  
+- Place a brief, high-level description at the top of the file.
+- Mention domain concepts, I/O and side effects, and important invariants or configuration expectations.
+- For libraries, include a tiny usage example when helpful.
 
 ### Python module example (Google-style)
 
@@ -137,7 +138,7 @@ Typical usage example:
 package accounts
 ```
 
-***
+---
 
 ## Class / type level comments
 
@@ -145,9 +146,9 @@ package accounts
 
 ### Best practices
 
-- Explain the conceptual model (“represents…”, “encapsulates…”), not just “Class that does X”.  
-- Document invariants, lifecycle expectations, and thread-safety.  
-- Call out extension points, required overrides, or important gotchas.  
+- Explain the conceptual model (“represents…”, “encapsulates…”), not just “Class that does X”.
+- Document invariants, lifecycle expectations, and thread-safety.
+- Call out extension points, required overrides, or important gotchas.
 
 ### Python class example (Google-style)
 
@@ -183,7 +184,7 @@ type RateLimiter struct {
 }
 ```
 
-***
+---
 
 ## Function / method level comments
 
@@ -191,9 +192,9 @@ type RateLimiter struct {
 
 ### Best practices
 
-- For public/exposed APIs, always have a concise, complete doc comment.  
-- Describe behavior at the level of the caller: what it does, not how it is implemented.  
-- Include preconditions, postconditions, error conditions, and note blocking, I/O, or retries.  
+- For public/exposed APIs, always have a concise, complete doc comment.
+- Describe behavior at the level of the caller: what it does, not how it is implemented.
+- Include preconditions, postconditions, error conditions, and note blocking, I/O, or retries.
 - Internal helpers only need comments when intent or invariants are not obvious from naming.
 
 ### Python function examples (Google-style)
@@ -268,7 +269,7 @@ func ParseConfig(path string) (*Config, error) {
 }
 ```
 
-***
+---
 
 ## Inline and block comments inside functions
 
@@ -276,10 +277,10 @@ func ParseConfig(path string) (*Config, error) {
 
 ### Best practices
 
-- Prefer full-line comments above the code they explain.  
-- Reserve end-of-line comments for very short, local clarifications.  
-- Explain why something is done, or which external constraint it satisfies (spec requirement, bug workaround, performance trade-off).  
-- Document tricky invariants, assumptions about inputs, or non-obvious algorithm steps.  
+- Prefer full-line comments above the code they explain.
+- Reserve end-of-line comments for very short, local clarifications.
+- Explain why something is done, or which external constraint it satisfies (spec requirement, bug workaround, performance trade-off).
+- Document tricky invariants, assumptions about inputs, or non-obvious algorithm steps.
 - Do not narrate each line or describe obvious control flow.
 - Follow the shared [logical block and comment rules](../README.md#logical-blocks-and-comments).
   Put a blank line before a block comment that introduces a new logical step.
@@ -358,19 +359,19 @@ func SendWithRetries(ctx context.Context, msg []byte, maxRetries int) error {
 }
 ```
 
-***
+---
 
 ## “Bad comment” patterns to avoid
 
-- Restating code: `// increment i` above `i++`.  
-- Commented-out code left in the repo instead of relying on version control.  
-- Stale comments that contradict actual behavior.  
-- Overly long “essays” that obscure code structure.  
-- Jokes, sarcasm, or unclear metaphors in core logic.  
+- Restating code: `// increment i` above `i++`.
+- Commented-out code left in the repo instead of relying on version control.
+- Stale comments that contradict actual behavior.
+- Overly long “essays” that obscure code structure.
+- Jokes, sarcasm, or unclear metaphors in core logic.
 
 Rule of thumb: if deleting a comment would not remove useful knowledge for a future maintainer, that comment probably should not exist.
 
-***
+---
 
 ## AgentLane contract documentation
 
@@ -420,14 +421,14 @@ task_id = entity.get("task_id")
 That comment documents an implicit architecture problem; the entity should be a
 well-defined type instead.
 
-***
+---
 
 ## Patterns summary
 
-| Area                | Common pattern in good repos                                                    |
-| ------------------- | ------------------------------------------------------------------------------- |
-| Public APIs         | Every exported symbol has a concise, accurate doc comment.                      |
-| Packages/modules    | Top-of-file comment describing purpose, often with a tiny usage example.        |
-| Internal helpers    | Emphasis on good naming; comments only for tricky logic or invariants.          |
-| Invariants          | Explicitly documented near the code that enforces them.                         |
-| TODOs / FIXMEs      | Tagged with owner/issue and short context, not used as a dumping ground.        |
+| Area             | Common pattern in good repos                                             |
+| ---------------- | ------------------------------------------------------------------------ |
+| Public APIs      | Every exported symbol has a concise, accurate doc comment.               |
+| Packages/modules | Top-of-file comment describing purpose, often with a tiny usage example. |
+| Internal helpers | Emphasis on good naming; comments only for tricky logic or invariants.   |
+| Invariants       | Explicitly documented near the code that enforces them.                  |
+| TODOs / FIXMEs   | Tagged with owner/issue and short context, not used as a dumping ground. |

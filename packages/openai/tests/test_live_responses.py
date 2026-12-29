@@ -930,7 +930,7 @@ async def test_automatic_successor_keeps_handler_and_checks_permissions(
 
         async def prepare_turn(self, turn: PreparedTurn) -> None:
             handler = original if turn.turn_count == 1 else replacement
-            turn.tools = Tools([Tool.from_function(handler, name="lookup")])
+            turn.replace_tools(Tools([Tool.from_function(handler, name="lookup")]))
             if exclude and turn.turn_count > 1:
                 turn.exclude_tools(frozenset({"lookup"}))
 
