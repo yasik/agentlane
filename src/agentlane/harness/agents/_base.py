@@ -168,19 +168,24 @@ async def _input_or_stop(
     if cancellation_token is None:
         return await next_input
 
-    # A cancellation of the caller also cancels the wait, but it is not a stop. The
-    # caller can have older cancellation requests, so count only the new ones.
-    caller = asyncio.current_task()
-    older_requests = caller.cancelling() if caller else 0
-
-    # The token must cancel only the wait, so the wait gets its own task.
+    # The wait ends when the input arrives or when the token is cancelled. A
+    # cancellation of the caller is not a stop: it raises here.
     wait = asyncio.ensure_future(next_input)
-    cancellation_token.link_future(wait)
+    stop = asyncio.ensure_future(cancellation_token.wait_cancelled())
     try:
-        return await wait
-    except asyncio.CancelledError:
-        is_caller_cancelled = caller and caller.cancelling() > older_requests
-        if is_caller_cancelled or not cancellation_token.is_cancelled:
-            raise
+        await asyncio.wait((wait, stop), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # End the two tasks, and let the wait finish its cleanup before the
+        # agent continues.
+        stop.cancel()
+        wait.cancel()
+        await asyncio.wait((wait, stop))
 
+    # The token decides. An input that arrives together with the stop is not
+    # used, because its run cannot start. An error of the wait still reaches the
+    # caller.
+    has_error = not wait.cancelled() and wait.exception() is not None
+    if cancellation_token.is_cancelled and not has_error:
         return None
+
+    return wait.result()

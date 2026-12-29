@@ -601,7 +601,8 @@ cancel it:
 - **During a run:** the run fails as in `run(...)`, and the `AgentRunError` keeps the
   conversation with the work of that run.
 - **While the agent is idle:** no run is open, so `run_until_stopped(...)` returns the
-  result of the last run, as it does after `None`.
+  result of the last run, as it does after `None`. An input that `next_input` returns
+  together with the stop, or after it, is not used.
 
 If you cancel the task that awaits `run_until_stopped(...)`, you get
 `asyncio.CancelledError`. An idle agent loses no work, because its conversation is

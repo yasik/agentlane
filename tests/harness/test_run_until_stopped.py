@@ -126,6 +126,92 @@ async def test_token_stops_an_idle_agent_with_its_last_result(
     assert len(model.calls) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("input_waits", [False, True])
+async def test_token_that_is_cancelled_before_the_wait_stops_the_agent(
+    input_waits: bool,
+) -> None:
+    model = _model("one", "two")
+    token = CancellationToken()
+
+    async def next_input(result: RunResult) -> str:
+        del result
+        token.cancel()
+        if input_waits:
+            await asyncio.sleep(10)
+
+        return "second"
+
+    result = await asyncio.wait_for(
+        _agent(model).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        ),
+        1,
+    )
+
+    # The input cannot start a run, so the agent stops with its last result.
+    assert result.final_output == "one"
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_input_that_arrives_together_with_the_stop_is_not_used() -> None:
+    model = _model("one", "two")
+    token = CancellationToken()
+
+    async def next_input(result: RunResult) -> str:
+        del result
+        loop = asyncio.get_running_loop()
+        arrived: asyncio.Future[str] = loop.create_future()
+
+        def arrive_and_stop() -> None:
+            arrived.set_result("second")
+            token.cancel()
+
+        loop.call_soon(arrive_and_stop)
+
+        return await arrived
+
+    result = await asyncio.wait_for(
+        _agent(model).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        ),
+        1,
+    )
+
+    assert result.final_output == "one"
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_input_that_arrives_after_the_stop_is_not_used() -> None:
+    model = _model("one", "two")
+    token = CancellationToken()
+    is_idle = asyncio.Event()
+
+    async def next_input(result: RunResult) -> str:
+        del result
+        is_idle.set()
+
+        # This function does not end when it is cancelled. It returns an input.
+        with suppress(asyncio.CancelledError):
+            await asyncio.sleep(10)
+
+        return "second"
+
+    running = asyncio.create_task(
+        _agent(model).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        )
+    )
+    await asyncio.wait_for(is_idle.wait(), 1)
+    token.cancel()
+    result = await asyncio.wait_for(running, 1)
+
+    assert result.final_output == "one"
+    assert len(model.calls) == 1
+
+
 class _StopInCall(SequenceModel):
     """Cancel the token during one model call, as a caller does while the agent works."""
 
@@ -243,3 +329,33 @@ async def test_error_of_next_input_reaches_the_caller_unchanged(
     assert caught.value is failure
     assert agent.run_state is not None
     assert agent.run_state.turn_count == 1
+
+
+@pytest.mark.asyncio
+async def test_error_of_next_input_during_a_stop_reaches_the_caller() -> None:
+    token = CancellationToken()
+    failure = LookupError("no cleanup")
+    is_idle = asyncio.Event()
+
+    async def next_input(result: RunResult) -> str | None:
+        del result
+        is_idle.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            raise failure from None
+
+        return None
+
+    running = asyncio.create_task(
+        _agent(_model("one")).run_until_stopped(
+            "first", next_input=next_input, cancellation_token=token
+        )
+    )
+    await asyncio.wait_for(is_idle.wait(), 1)
+    token.cancel()
+
+    with pytest.raises(LookupError) as caught:
+        await asyncio.wait_for(running, 1)
+
+    assert caught.value is failure
