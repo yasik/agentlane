@@ -58,12 +58,12 @@ Supported run-history items include:
 
 When you ask an agent for its current run state through
 [`Agent.run_state`](../../src/agentlane/harness/_agent.py), you get the
-committed state of the last successful run of that agent instance. This is the
+frozen state of the last successful run of that agent instance. This is the
 object that the agent keeps, not a copy. The result of the run holds the same
 object in `result.run_state`.
 
-A committed state does not change. `state.committed` is `True`, and each method
-that changes the state raises `RuntimeError`. A later run commits a new state
+A frozen state does not change. `state.frozen` is `True`, and each method
+that changes the state raises `RuntimeError`. A later run makes a new state
 and leaves the earlier one as it was. To continue a conversation yourself, pass
 the state as run input, or call `state.branch()` and change the branch:
 
@@ -95,7 +95,7 @@ result = await agent.run(["Summarize this file.", view])
 ```
 
 The model receives the message on each model call of that run. When the run
-ends, the agent commits the state without it. The persisted baseline never
+ends, the agent keeps the state without it. The persisted baseline never
 contains ephemeral messages. If you pass a `RunState` with ephemeral messages
 to the agent constructor, the baseline of the agent does not contain them, and
 your state does not change. A `RunState` that you pass as run input starts a

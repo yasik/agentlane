@@ -175,7 +175,6 @@ def test_serialize_result_preserves_prompts_history_and_shim_state(
         "items": list(range(1000)),
         "note": "x" * 6000,
     }
-    assert state["revision"] == 2
     assert run_result.run_state is not None
     assert isinstance(run_result.run_state.instructions, PromptSpec)
 

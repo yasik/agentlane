@@ -138,7 +138,7 @@ model resolution, tool policy, and sub-agent wiring.
 5. live streaming through `run_stream(...)`
 6. high-level lifecycle streaming through `run_events(...)`
 7. binding and reuse of any configured harness shims
-8. portable committed-state snapshots through `snapshot()`
+8. portable state snapshots through `snapshot()`
 9. atomic local persistence through `state_path=` or a custom `StateStore`
 
 It delegates the real orchestration to the existing runtime-facing harness
@@ -157,7 +157,7 @@ stack:
 1. `final_output` is the answer extracted from the terminal run turn
 2. `responses` is the raw `ModelResponse` list of the conversation, including this run
 3. `turn_count` is the number of model turns in the conversation, including this run
-4. `run_state` is the committed `RunState` of the run when available. It is the
+4. `run_state` is the frozen `RunState` of the run when available. It is the
    same object as `agent.run_state` after a primary run, not a copy, and it
    does not change. For more information, see
    [Agents](./agents.md).
@@ -210,7 +210,7 @@ One `DefaultAgent` instance also serializes concurrent `run(...)` calls on
 itself so its saved conversation state stays coherent.
 
 `run_stream(...)` follows that same saved conversation and the same
-serialization rule. A streamed run commits the updated `RunState` only after
+serialization rule. A streamed run saves the updated `RunState` only after
 the stream completes successfully.
 
 `run_events(...)` follows the same state and serialization rule while yielding
@@ -220,7 +220,7 @@ If the descriptor declares shims, `DefaultAgent` binds them once for that
 concrete agent instance and reuses those bound sessions across repeated runs.
 
 Ephemeral messages apply to one run only. A run sends them on each model call,
-and the committed `RunState` does not contain them. The next run does not
+and the `RunState` that the agent keeps does not contain them. The next run does not
 receive them. See [Ephemeral context](../models/overview.md#ephemeral-context).
 
 ## Persistent State Path
@@ -241,7 +241,7 @@ result = await agent.run("Review semiconductor exposure.")
 
 If the file exists, construction restores its agent address, instructions,
 conversation, responses, shim state, turn count, and revision. The new prompt
-continues that state. After a successful primary run, the next committed
+continues that state. After a successful primary run, the next
 revision atomically replaces the file. A missing file is created after the
 first successful run. File read, JSON parsing, and snapshot validation errors
 propagate to the caller.
@@ -293,11 +293,15 @@ methods must check `expected_revision`. When `expected_revision` is not `None`,
 stale or non-increasing state changes. Use `state_path=` when the built-in
 `JsonFileStateStore` is sufficient.
 
+The revision is the number of the saved conversation. The agent increases it
+after each successful primary run. It is a part of the snapshot, not of the
+`RunState`, so read it from `agent.snapshot().revision`.
+
 ## Portable Snapshots
 
 `DefaultAgent.snapshot()` returns an `AgentSnapshot` for the latest completed
 run. It returns `None` before the first run completes. A snapshot requested
-while a run is active contains the previous committed state.
+while a run is active contains the state of the previous run.
 
 ```python
 from agentlane.harness import AgentDescriptor, AgentSnapshot
@@ -349,7 +353,7 @@ The model receives `view` during this run only. The next snapshot does not
 contain it.
 
 The restoring process supplies the live descriptor, model, tools, and shims.
-The snapshot stores committed run state and logical identity. Use
+The snapshot stores the run state and the logical identity. Use
 `JsonFileStateStore` for the local default, implement `StateStore` for another
 storage system, or persist the value returned by `to_json()` in application-owned
 storage.
@@ -369,7 +373,7 @@ Important details:
 1. `ModelStreamEventKind.COMPLETED` is model-call completion, not whole-run completion
 2. one streamed harness run may emit more than one `COMPLETED` event because of
    tools or first-class handoff
-3. early close or cancellation does not commit partial `RunState`
+3. early close or cancellation does not save a partial `RunState`
 4. first-class handoff continues the outer stream because control transfers
 5. agent-as-tool stays internal in the current streaming contract
 
@@ -438,7 +442,7 @@ persisted primary conversation line.
 
 Simple current behavior:
 
-1. start from the committed baseline
+1. start from the saved conversation of the agent
 2. run the branch under a fresh runtime agent id
 3. return the branch `RunResult`
 4. keep `DefaultAgent.run_state` unchanged
@@ -461,9 +465,10 @@ After that call:
 
 That path is an explicit resume request. The agent does not combine the passed
 `RunState` with its already saved conversation state. It resumes from the
-provided state only, then stores the returned updated state afterward. When a
-state store is configured, the stored revision remains the durable revision
-baseline for that commit.
+provided state only, then stores the returned updated state afterward. The
+revision of the agent continues: the new conversation replaces the saved one as
+its next revision. A `RunState` has no revision, so to continue the revision of an
+`AgentSnapshot`, restore the agent with `snapshot=`.
 
 If the conversation already ends with the final answer of the model, and no shim
 [adds input](./shims.md#add-input), the run returns that answer and does not call the
@@ -519,7 +524,7 @@ The state depends on where the run failed:
 `fork(...)` failed, continue it with `fork(error.state)`.
 
 To change the state before you continue, call `error.state.branch()` and change the
-branch. After a failure that follows the final answer, `error.state` is a committed
+branch. After a failure that follows the final answer, `error.state` is a frozen
 state, which does not change.
 
 ### Limit the time of a run

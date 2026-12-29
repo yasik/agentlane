@@ -157,12 +157,18 @@ class DefaultAgent(AgentBase):
             else agent_id or _default_agent_id(self._descriptor)
         )
 
-        # A baseline is a committed state, so it holds no ephemeral context. A
-        # state that is not committed stays with the caller, unchanged.
+        # A baseline is a frozen state, so it holds no ephemeral context. A
+        # state that is not frozen stays with the caller, unchanged.
         if restored_snapshot is not None:
             run_state = restored_snapshot.to_run_state()
         self._run_state: RunState | None = (
-            run_state.as_committed() if run_state is not None else None
+            run_state.as_frozen() if run_state is not None else None
+        )
+
+        # The revision belongs to the saved conversation, not to the run state. A
+        # state store uses it to reject a save over the work of another agent.
+        self._revision = (
+            restored_snapshot.revision if restored_snapshot is not None else 0
         )
 
         # The agent persists one resumable state value and one stable runtime
@@ -266,19 +272,19 @@ class DefaultAgent(AgentBase):
 
     @property
     def run_state(self) -> RunState | None:
-        """Return the committed state of the last successful run.
+        """Return the frozen state of the last successful run.
 
         The state is the object that the agent keeps, not a copy. It does not
-        change: a later run commits a new state. To continue the conversation in
+        change: a later run keeps a new state. To continue the conversation in
         another place, pass it as run input or call `branch()`.
         """
         return self._run_state
 
     def snapshot(self) -> AgentSnapshot | None:
-        """Return the latest committed state as a portable snapshot.
+        """Return the state of the last successful run as a portable snapshot.
 
         An agent with no completed run has no state to snapshot. While a run is
-        active, this returns the prior committed baseline rather than the
+        active, this returns the prior baseline rather than the
         private working state. Snapshots never contain ephemeral messages.
         """
         if self._run_state is None:
@@ -286,6 +292,7 @@ class DefaultAgent(AgentBase):
         return AgentSnapshot.capture(
             agent_id=self._agent_id,
             run_state=self._run_state,
+            revision=self._revision,
         )
 
     async def run(
@@ -311,14 +318,14 @@ class DefaultAgent(AgentBase):
         """
         async with self._run_lock:
             effective_runner = self._resolved_runner()
-            run_input, initial_state = self._prepare_primary_run(input)
+            initial_state = self._baseline_for(input)
 
             if self._runtime is None:
                 async with single_threaded_runtime() as runtime:
                     result = await self._run_once(
                         runtime=runtime,
                         runner=effective_runner,
-                        input=run_input,
+                        input=input,
                         initial_state=initial_state,
                         agent_id=self._agent_id,
                         cancellation_token=cancellation_token,
@@ -328,7 +335,7 @@ class DefaultAgent(AgentBase):
                     result = await self._run_once(
                         runtime=runtime,
                         runner=effective_runner,
-                        input=run_input,
+                        input=input,
                         initial_state=initial_state,
                         agent_id=self._agent_id,
                         cancellation_token=cancellation_token,
@@ -345,7 +352,7 @@ class DefaultAgent(AgentBase):
     ) -> RunResult:
         """Run one branch without mutating the agent's persisted main state.
 
-        This method starts from the committed baseline, if any, runs the
+        This method starts from the baseline, if any, runs the
         branch under a fresh runtime agent id, and returns the branch result
         without storing it back onto internal run state.
 
@@ -367,7 +374,7 @@ class DefaultAgent(AgentBase):
             # released before the branch executes because forked runs do not
             # write back into the agent's primary conversation line.
             effective_runner = self._resolved_runner()
-            initial_state = None if isinstance(input, RunState) else self._run_state
+            initial_state = self._baseline_for(input)
 
         fork_agent_id = _fork_agent_id(self._agent_id)
 
@@ -406,10 +413,8 @@ class DefaultAgent(AgentBase):
             raise RuntimeError("Cannot reset while a primary run is active.")
 
         if self._state_store is not None:
-            expected_revision = (
-                self._run_state.revision if self._run_state is not None else None
-            )
-            self._state_store.delete(expected_revision=expected_revision)
+            self._state_store.delete(expected_revision=self._stored_revision())
+
         self._run_state = None
 
     async def run_stream(
@@ -497,10 +502,7 @@ class DefaultAgent(AgentBase):
             if failure is None:
                 # The runtime did not start the run, or it did not return the result.
                 state = runtime_agent.run_state
-                if state is None or (
-                    initial_state is not None
-                    and state.revision == initial_state.revision
-                ):
+                if state is None or state is initial_state:
                     state = next_run_state(
                         initial_state,
                         input,
@@ -534,14 +536,14 @@ class DefaultAgent(AgentBase):
         try:
             async with self._run_lock:
                 effective_runner = self._resolved_runner()
-                run_input, initial_state = self._prepare_primary_run(input)
+                initial_state = self._baseline_for(input)
 
                 if self._runtime is None:
                     async with single_threaded_runtime() as runtime:
                         result = await self._run_stream_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -552,7 +554,7 @@ class DefaultAgent(AgentBase):
                         result = await self._run_stream_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -580,14 +582,14 @@ class DefaultAgent(AgentBase):
         try:
             async with self._run_lock:
                 effective_runner = self._resolved_runner()
-                run_input, initial_state = self._prepare_primary_run(input)
+                initial_state = self._baseline_for(input)
 
                 if self._runtime is None:
                     async with single_threaded_runtime() as runtime:
                         result = await self._run_events_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -599,7 +601,7 @@ class DefaultAgent(AgentBase):
                         result = await self._run_events_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -667,48 +669,43 @@ class DefaultAgent(AgentBase):
         )
 
     def _commit_run_state(self, run_state: RunState | None) -> None:
-        """Keep and, when configured, durably save one committed state."""
-        if self._state_store is None or run_state is None:
-            self._run_state = run_state
-            return
+        """Keep and, when configured, durably save the state of one finished run."""
+        revision = self._revision + 1
 
-        expected_revision = (
-            self._run_state.revision if self._run_state is not None else None
-        )
-        try:
-            snapshot = AgentSnapshot.capture(
-                agent_id=self._agent_id,
-                run_state=run_state,
-            )
-            self._state_store.save(
-                snapshot,
-                expected_revision=expected_revision,
-            )
-        except Exception as exc:
-            # The run is complete, so the caller must not lose its conversation.
-            raise AgentRunError(
-                f"DefaultAgent could not save the conversation: {exc}",
-                cause=exc,
-                state=run_state,
-            ) from exc
+        # A runtime that rebuilds the result from its wire format returns a state
+        # that is not frozen.
+        if run_state is not None:
+            run_state = run_state.as_frozen()
+
+        if self._state_store is not None and run_state is not None:
+            try:
+                snapshot = AgentSnapshot.capture(
+                    agent_id=self._agent_id, run_state=run_state, revision=revision
+                )
+                self._state_store.save(
+                    snapshot, expected_revision=self._stored_revision()
+                )
+            except Exception as exc:
+                # The run is complete, so the caller must not lose its conversation.
+                raise AgentRunError(
+                    f"DefaultAgent could not save the conversation: {exc}",
+                    cause=exc,
+                    state=run_state,
+                ) from exc
 
         self._run_state = run_state
+        self._revision = revision
 
-    def _prepare_primary_run(
-        self,
-        run_input: RunInput,
-    ) -> tuple[RunInput, RunState | None]:
-        """Prepare one primary input against the durable revision baseline."""
-        if not isinstance(run_input, RunState):
-            return run_input, self._run_state
-        if self._state_store is None or self._run_state is None:
-            return run_input, None
+    def _stored_revision(self) -> int | None:
+        """Return the revision that the state store must have before a change."""
+        return self._revision if self._run_state is not None else None
 
-        # Use the persisted revision when a resumed run later saves its state. The
-        # lifecycle starts the run on a branch of this state.
-        resumed_state = replace(run_input, revision=self._run_state.revision)
+    def _baseline_for(self, run_input: RunInput) -> RunState | None:
+        """Return the conversation that this input continues.
 
-        return resumed_state, None
+        A `RunState` input brings its own conversation, so it has no baseline.
+        """
+        return None if isinstance(run_input, RunState) else self._run_state
 
     async def _run_events_once(
         self,

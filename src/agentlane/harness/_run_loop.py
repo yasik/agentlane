@@ -410,11 +410,11 @@ class RunLoop:
     async def run(self) -> RunResult:
         """Execute turns and close model and tool resources on every exit path."""
         # A run changes its state. Stop here, before the model session opens, so
-        # that a committed state does not fail in the cleanup of the run.
-        if self._state.committed:
+        # that a frozen state does not fail in the cleanup of the run.
+        if self._state.frozen:
             raise ValueError(
                 "A run needs a working run state. Pass `state.branch()` to "
-                "continue a committed state."
+                "continue a frozen state."
             )
 
         run_error: BaseException | None = None
@@ -1084,7 +1084,7 @@ class RunLoop:
         run_error: BaseException | None,
     ) -> None:
         # Remove run-scoped context, so end-of-run shims, events, and hooks see
-        # the same history that the lifecycle commits.
+        # the same history that the lifecycle keeps.
         self._state.drop_ephemeral_messages()
         if run_error is not None:
             self._save_unfinished_turn()
@@ -1575,7 +1575,7 @@ class RunLoop:
         )
 
         # The result of this run holds the state of this run, which now has the
-        # conversation of the child. The committed state of the child stays with
+        # conversation of the child. The frozen state of the child stays with
         # the child.
         return replace(handoff_result, run_state=self._state)
 

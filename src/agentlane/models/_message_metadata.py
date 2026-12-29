@@ -22,7 +22,7 @@ def internal_message(
         origin: Nonempty name of the runtime owner of the context.
         ephemeral: When `True`, the message is run-scoped context. The model
             receives it on each model call of the run that contains it. The
-            harness removes it from committed state, run results, and
+            harness removes it from the agent state, run results, and
             snapshots when the run ends.
 
     Returns:

@@ -1648,7 +1648,7 @@ def test_active_skill_reloads_on_demand_after_compaction_and_json_restore(
         shims = (shim, compaction) if skills_first else (compaction, shim)
 
         for cycle in range(2):
-            # A committed state does not change, so the test continues on a branch.
+            # A frozen state does not change, so the test continues on a branch.
             state = state.branch()
             state.append_history_items(
                 [{"role": "assistant", "content": "evidence " * 10_000}]

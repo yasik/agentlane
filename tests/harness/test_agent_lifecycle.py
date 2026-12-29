@@ -260,10 +260,8 @@ def test_agent_continues_existing_run_after_idle() -> None:
         assert agent.run_state.history[0] == "first"
         assert agent.run_state.turn_count == 2
         assert first_result.run_state is not None
-        assert first_result.run_state.revision == 1
-        assert second_result.run_state is not None
-        assert second_result.run_state.revision == 2
-        assert agent.run_state.revision == 2
+        assert first_result.run_state.turn_count == 1
+        assert second_result.run_state is agent.run_state
         assert len(agent.run_state.responses) == 2
 
     asyncio.run(scenario())
@@ -398,14 +396,14 @@ def test_agent_continues_from_preloaded_run_state() -> None:
         assert len(agent.run_state.responses) == 2
         assert recovered_state.turn_count == 1
 
-        # The agent and the result hold the same committed state, not two copies.
+        # The agent and the result hold the same frozen state, not two copies.
         assert agent.run_state is result.run_state
-        assert agent.run_state.committed
+        assert agent.run_state.frozen
 
     asyncio.run(scenario())
 
 
-def test_agent_baseline_is_a_committed_state_without_run_only_messages() -> None:
+def test_agent_baseline_is_a_frozen_state_without_run_only_messages() -> None:
     note = internal_message(
         {"role": "user", "content": "The user views report.csv."},
         origin="ui_view",
@@ -421,10 +419,10 @@ def test_agent_baseline_is_a_committed_state_without_run_only_messages() -> None
         run_state=preloaded,
     )
 
-    # The agent keeps a committed branch. The state of the caller does not change.
+    # The agent keeps a frozen branch. The state of the caller does not change.
     assert agent.run_state is not None
-    assert (agent.run_state.history, agent.run_state.committed) == (["before"], True)
-    assert (preloaded.history, preloaded.committed) == (["before", note], False)
+    assert (agent.run_state.history, agent.run_state.frozen) == (["before"], True)
+    assert (preloaded.history, preloaded.frozen) == (["before", note], False)
 
 
 def test_agent_accepts_run_state_as_runtime_input() -> None:

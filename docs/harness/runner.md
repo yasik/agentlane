@@ -219,7 +219,7 @@ Working history contains the
 [ephemeral messages](../models/overview.md#ephemeral-context) of the run, so
 `history_length` at `run_start`, `turn_prepared`, and `tool_round_end` counts
 them. The runner removes them before `run_end`, so `history_length` at
-`run_end` equals the length of the committed history.
+`run_end` equals the length of the history in the final state.
 
 ### Tool success and failure
 
@@ -305,8 +305,8 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 When a token cancels a `DefaultAgent` run, `run(...)` and both streams raise an
 `AgentRunError` with `asyncio.CancelledError` as its `cause`. When you close a
 stream or cancel the task that waits for `run(...)`, you get
-`asyncio.CancelledError` itself. Cancelled runs do not commit partial `RunState`.
-The `AgentRunError` and the `on_agent_error` hook have the working state instead;
+`asyncio.CancelledError` itself. The agent does not keep the `RunState` of a
+cancelled run. The `AgentRunError` and the `on_agent_error` hook have the working state instead;
 see [Failed runs](./default-agents.md#failed-runs). Token
 cancellation stops an awaited model call in streamed and terminal runs, also
 when the `Model` client does not read its token. A blocking call in a worker

@@ -181,7 +181,7 @@ class Agent(Task):
 
     @property
     def run_state(self) -> RunState | None:
-        """Return the committed state of the last successful run.
+        """Return the frozen state of the last successful run.
 
         The state is the object that the agent keeps, not a copy. It does not
         change. To continue the conversation in another place, pass it as run

@@ -211,7 +211,7 @@ in nested history and model requests. For details, see
 Use an ephemeral message (`internal_message(..., ephemeral=True)`) for context
 that is not correct after the run, such as the current UI view. The model
 receives it on each model call of the run. The harness removes it from the
-state that the run commits. See
+state when the run ends. See
 [Ephemeral context](../models/overview.md#ephemeral-context).
 
 A host can send the message after the user input in list input:
@@ -269,7 +269,7 @@ survive a resumed run.
 ### Persisted Resumable State
 
 `PreparedTurn.run_state.shim_state` is a part of the
-[`RunState`](../../src/agentlane/harness/_run.py) that the agent commits and saves.
+[`RunState`](../../src/agentlane/harness/_run.py) that the agent keeps and saves.
 
 It is typed as [`ShimState`](../../src/agentlane/harness/_run.py).
 

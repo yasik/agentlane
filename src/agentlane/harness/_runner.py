@@ -83,7 +83,7 @@ class Runner:
         """Execute the generic harness loop for the provided run state.
 
         The run owns `state` and changes it, so `state` must be a working
-        state: for a committed state, pass `state.branch()`. The lifecycle
+        state: for a frozen state, pass `state.branch()`. The lifecycle
         passes a branch of its baseline, so a failed run does not change the
         baseline. The result holds the same state object.
         """

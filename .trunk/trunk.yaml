@@ -56,6 +56,10 @@ lint:
           success_codes: [0, 1]
           stdin: false
   ignore:
+    # `native_fixtures.py` generates this file and sets its layout.
+    - linters: [prettier]
+      paths:
+        - packages/process_bridge/fixtures/protocol/events.json
     # Tests use plain assert statements (bandit B101) by design.
     - linters: [bandit]
       paths:

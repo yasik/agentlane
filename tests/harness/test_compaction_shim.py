@@ -827,7 +827,7 @@ async def test_default_compaction_keeps_ephemeral_context_for_the_active_run() -
     assert turn_two[1:3] == [{"role": "user", "content": "question [t=5]"}, note]
     assert turn_two[3]["content"] == "calling [t=10]"
 
-    # The committed state keeps the summary and tail, but not the note.
+    # The frozen state keeps the summary and tail, but not the note.
     assert result.final_output == "done"
     assert result.run_state is not None
     assert is_summary_item(result.run_state.history[0])

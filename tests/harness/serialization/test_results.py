@@ -28,7 +28,6 @@ def test_result_conversion_preserves_complete_state() -> None:
             "responses": [],
             "shim_state": {},
             "turn_count": 0,
-            "revision": 0,
         },
     }
 

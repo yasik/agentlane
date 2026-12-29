@@ -110,7 +110,7 @@ returns `True` only for an internal message whose flag is exactly `True`.
 
 The model receives an ephemeral message on each model call of the run that
 contains it, including tool rounds. When the run ends, the harness removes the
-message. `RunResult.run_state`, the committed agent state, `AgentSnapshot`
+message. `RunResult.run_state`, `Agent.run_state`, `AgentSnapshot`
 values, and state stores do not contain it. The next run does not receive it.
 For the harness rules, see
 [Input And Recovery](../harness/agents.md#input-and-recovery).

@@ -784,7 +784,12 @@ async def test_next_run_saves_an_answer_that_the_file_store_did_not_save(
     assert len(model.calls) == saved_runs + 1
     snapshot = store.load()
     assert snapshot is not None
+    assert snapshot.revision == saved_runs + 1
     assert snapshot.to_run_state().turn_count == saved_runs + 1
+
+    # The agent can also delete the conversation that it saved.
+    agent.reset()
+    assert store.load() is None
 
 
 def _finished_state() -> RunState:

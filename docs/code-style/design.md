@@ -29,7 +29,7 @@ fix into unrelated refactoring.
 - A field can hold a state object that has its own methods. Change that object
   through its methods. For example, a shim writes its keys to
   `RunState.shim_state` with the methods of `ShimState`.
-- Give each method the name of one transition, for example `apply`, `commit`,
+- Give each method the name of one transition, for example `apply`, `freeze`,
   or `adopt`. Keep the full effect of the transition in the method. A
   transition that changes more than one field is one method, so that no caller
   can do a part of it.
@@ -72,7 +72,7 @@ state.apply(turn)
   continues it, for example `state.branch()`. Thus a failed operation does not
   change the finished state, and no caller needs a defensive copy.
 - Let the object refuse a change that its phase does not permit. For example,
-  each change method of a committed `RunState` raises an error.
+  each change method of a frozen `RunState` raises an error.
 - Copy a value only where it enters from the application, one time.
 - A function, a view, or a filter of a state is a method of its type. A module
   function whose main argument is the state, such as `copy_state(state)` or
@@ -93,7 +93,7 @@ result.run_state = copy_run_state(working)
 
 # Right: one owner at a time, and one object.
 working = baseline.branch()
-working.commit(revision)
+working.freeze()
 result.run_state = working
 ```
 

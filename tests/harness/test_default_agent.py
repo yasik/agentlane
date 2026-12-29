@@ -469,10 +469,8 @@ def test_default_agent_stream_entry_points_persist_state(tmp_path: Path) -> None
         second_result = await event_stream.result()
 
         stored = JsonFileStateStore(state_path).load()
-        assert first_result.run_state is not None
-        assert first_result.run_state.revision == 1
-        assert second_result.run_state is not None
-        assert second_result.run_state.revision == 2
+        assert first_result.run_state is first.run_state
+        assert second_result.run_state is second.run_state
         assert stored is not None
         assert stored.revision == 2
         assert event_model.calls == [

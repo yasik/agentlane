@@ -113,11 +113,11 @@ class RunState:
     it with the methods of this class. Each method is one change of the
     conversation, so the code that uses a run state does not assign its fields.
 
-    When the run ends, the agent commits the state. A committed state does not
+    When the run ends, the agent freezes the state. A frozen state does not
     change: each change method raises an error. The agent, the result of the run,
     and the caller then use the same object, with no copy. To continue a
     conversation, a run works on `branch()`, so a failed run does not change the
-    committed state.
+    frozen state.
 
     An item does not change after it enters a conversation. Thus a branch shares
     the items of the state that it continues.
@@ -137,7 +137,7 @@ class RunState:
     `PreparedTurn.replace_history(...)`, and `apply(...)` writes the result.
 
     Working history can contain ephemeral messages for the active run. The
-    harness removes them before it commits the state.
+    harness removes them when it freezes the state.
     """
 
     responses: list[ModelResponse]
@@ -157,13 +157,10 @@ class RunState:
     `turn.turn_count == 1` to find the first turn.
     """
 
-    revision: int = 0
-    """Committed state generation, incremented after each successful run."""
-
-    committed: bool = field(
+    frozen: bool = field(
         default=False, init=False, compare=False, metadata=OMIT_FROM_RECORD
     )
-    """True after `commit(...)`. A committed state does not change.
+    """True after `freeze()`. A frozen state does not change.
 
     This is the phase of the object, not a part of the conversation. Thus it is
     not in a record or a snapshot, and two states with the same conversation are
@@ -203,17 +200,17 @@ class RunState:
             shim_state=self.shim_state.copy(),
         )
 
-    def as_committed(self) -> Self:
-        """Return this conversation as a committed state.
+    def as_frozen(self) -> Self:
+        """Return this conversation as a frozen state.
 
-        A committed state is returned as it is. For a working state, the result is
-        a committed branch with the same revision, and this state does not change.
+        A frozen state is returned as it is. For a working state, the result is a
+        frozen branch, and this state does not change.
         """
-        if self.committed:
+        if self.frozen:
             return self
 
         state = self.branch()
-        state.commit(self.revision)
+        state.freeze()
 
         return state
 
@@ -255,8 +252,7 @@ class RunState:
     def adopt(self, other: Self) -> None:
         """Continue with the conversation of `other`, for example after a handoff.
 
-        This state gets its own lists and its own shim state. Its revision does
-        not change.
+        This state gets its own lists and its own shim state.
         """
         self._require_working()
         self.instructions = other.instructions
@@ -265,21 +261,21 @@ class RunState:
         self.shim_state = other.shim_state.copy()
         self.turn_count = other.turn_count
 
-    def commit(self, revision: int) -> None:
-        """Make this the committed state of generation `revision`.
+    def freeze(self) -> None:
+        """End the changes to this state, because its run is complete.
 
-        Messages that are only for the active run end with the run, so the commit
-        removes them. After the commit, this state does not change.
+        Messages that are only for the active run end with the run, so this
+        removes them. The agent, the result, and the caller can then hold the
+        same object.
         """
         self.drop_ephemeral_messages()
-        self.revision = revision
-        self.committed = True
+        self.frozen = True
 
     def _require_working(self) -> None:
-        """Reject a change to a committed state."""
-        if self.committed:
+        """Reject a change to a frozen state."""
+        if self.frozen:
             raise RuntimeError(
-                "A committed run state does not change. "
+                "A frozen run state does not change. "
                 "Call `branch()` to continue the conversation."
             )
 
@@ -321,14 +317,14 @@ class RunResult:
     """
 
     run_state: RunState | None = None
-    """Committed state of this completed run when available.
+    """Frozen state of this completed run when available.
 
     After a run of an agent, this is the state object that the agent keeps, not a
     copy. It does not contain ephemeral messages, and it does not change. To
     continue the conversation, pass it as run input or call `branch()`.
 
     A direct call of a `Runner` returns the state that the caller gave, and
-    nothing commits it.
+    nothing freezes it.
     """
 
     def to_dict(self) -> RunResultRecord:

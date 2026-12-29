@@ -1,6 +1,7 @@
 """Tests for the changes that a run state makes to itself, and for its owner."""
 
 from collections.abc import Callable
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -10,15 +11,16 @@ from agentlane.harness import (
     AgentDescriptor,
     AgentRunError,
     Runner,
+    RunResult,
     RunState,
     ShimState,
 )
 from agentlane.harness._lifecycle import next_run_state
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn
-from agentlane.messaging import AgentId
+from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import PromptSpec, PromptTemplate, internal_message
-from agentlane.runtime import SingleThreadedRuntimeEngine
+from agentlane.runtime import SingleThreadedRuntimeEngine, single_threaded_runtime
 
 from .tools_test_utils import SequenceModel, make_assistant_response
 
@@ -32,7 +34,7 @@ def _view_note() -> dict[str, object]:
     )
 
 
-def test_adopt_takes_the_conversation_and_keeps_the_revision() -> None:
+def test_adopt_takes_the_conversation_with_its_own_lists() -> None:
     response = make_assistant_response("done")
     child = RunState(
         instructions="Child",
@@ -40,9 +42,8 @@ def test_adopt_takes_the_conversation_and_keeps_the_revision() -> None:
         responses=[response],
         shim_state=ShimState(context={"position": 3}),
         turn_count=2,
-        revision=9,
     )
-    state = RunState(instructions="Parent", history=["task"], responses=[], revision=4)
+    state = RunState(instructions="Parent", history=["task"], responses=[])
 
     state.adopt(child)
 
@@ -52,7 +53,6 @@ def test_adopt_takes_the_conversation_and_keeps_the_revision() -> None:
         responses=[response],
         shim_state=ShimState(context={"position": 3}),
         turn_count=2,
-        revision=4,
     )
     assert state.responses is not child.responses
 
@@ -63,18 +63,14 @@ def test_adopt_takes_the_conversation_and_keeps_the_revision() -> None:
     assert (state.history, state.shim_state["position"]) == (["task", response], 3)
 
 
-def test_commit_removes_run_only_messages_and_sets_the_revision() -> None:
+def test_freeze_removes_run_only_messages() -> None:
     state = RunState(
         instructions=None, history=["task", _view_note(), "answer"], responses=[]
     )
 
-    state.commit(revision=5)
+    state.freeze()
 
-    assert (state.history, state.revision, state.committed) == (
-        ["task", "answer"],
-        5,
-        True,
-    )
+    assert (state.history, state.frozen) == (["task", "answer"], True)
 
 
 class _Note(BaseModel):
@@ -90,22 +86,22 @@ _CHANGES: list[Callable[[RunState], None]] = [
     lambda state: state.drop_ephemeral_messages(),
     lambda state: state.adopt(RunState(None, ["other"], [])),
     lambda state: state.apply(PreparedTurn(state.branch(), None, None)),
-    lambda state: state.commit(revision=2),
+    lambda state: state.freeze(),
 ]
 """One call of each method that changes a run state."""
 
 
 @pytest.mark.parametrize("change", _CHANGES)
-def test_a_committed_state_refuses_each_change(
+def test_a_frozen_state_refuses_each_change(
     change: Callable[[RunState], None],
 ) -> None:
     state = RunState(instructions="System", history=["task"], responses=[])
-    state.commit(revision=1)
+    state.freeze()
 
-    with pytest.raises(RuntimeError, match="committed run state does not change"):
+    with pytest.raises(RuntimeError, match="frozen run state does not change"):
         change(state)
 
-    assert state == RunState("System", ["task"], [], revision=1)
+    assert state == RunState("System", ["task"], [])
 
 
 def test_branch_continues_the_conversation_and_leaves_the_state_unchanged() -> None:
@@ -118,14 +114,14 @@ def test_branch_continues_the_conversation_and_leaves_the_state_unchanged() -> N
         shim_state=ShimState(context={"skills": ["report"]}),
         turn_count=1,
     )
-    state.commit(revision=3)
+    state.freeze()
 
     branch = state.branch()
     branch.append_history_items(["next"])
     branch.add_response(make_assistant_response("more"))
     branch.shim_state["skills"].append("review")
 
-    assert (branch.revision, branch.turn_count, branch.committed) == (3, 1, False)
+    assert (branch.turn_count, branch.frozen) == (1, False)
     assert state.history == [message, response]
     assert state.responses == [response]
     assert state.shim_state == {"skills": ["report"]}
@@ -135,27 +131,21 @@ def test_branch_continues_the_conversation_and_leaves_the_state_unchanged() -> N
     assert branch.history[1] is response
 
 
-def test_as_committed_returns_a_committed_state_as_it_is() -> None:
+def test_as_frozen_returns_a_frozen_state_as_it_is() -> None:
     state = RunState(instructions=None, history=["task"], responses=[])
-    state.commit(revision=2)
+    state.freeze()
 
-    assert state.as_committed() is state
+    assert state.as_frozen() is state
 
 
-def test_as_committed_leaves_a_working_state_unchanged() -> None:
+def test_as_frozen_leaves_a_working_state_unchanged() -> None:
     note = _view_note()
-    state = RunState(
-        instructions=None, history=["task", note], responses=[], revision=4
-    )
+    state = RunState(instructions=None, history=["task", note], responses=[])
 
-    committed = state.as_committed()
+    frozen = state.as_frozen()
 
-    assert (committed.history, committed.revision, committed.committed) == (
-        ["task"],
-        4,
-        True,
-    )
-    assert (state.history, state.committed) == (["task", note], False)
+    assert (frozen.history, frozen.frozen) == (["task"], True)
+    assert (state.history, state.frozen) == (["task", note], False)
 
 
 def test_next_run_state_adds_copies_of_the_input_to_a_branch_of_the_state() -> None:
@@ -191,7 +181,7 @@ def test_next_run_state_shares_a_prompt_spec_of_the_input() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_agent_and_the_result_hold_the_same_committed_state() -> None:
+async def test_the_agent_and_the_result_hold_the_same_frozen_state() -> None:
     model = SequenceModel(
         [make_assistant_response("first"), make_assistant_response("second")]
     )
@@ -201,9 +191,9 @@ async def test_the_agent_and_the_result_hold_the_same_committed_state() -> None:
     first_state = first.run_state
     assert first_state is not None
     assert first_state is agent.run_state
-    assert (first_state.committed, first_state.revision) == (True, 1)
+    assert first_state.frozen
 
-    # The next run commits a new state. The state of the first result stays as it was.
+    # The next run keeps a new state. The state of the first result stays as it was.
     second = await agent.run("two")
 
     assert second.run_state is agent.run_state
@@ -224,7 +214,7 @@ async def test_a_change_of_the_state_of_a_result_raises() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_runner_refuses_a_committed_state_before_the_model_session() -> None:
+async def test_a_runner_refuses_a_frozen_state_before_the_model_session() -> None:
     runner = Runner()
     model = SequenceModel([make_assistant_response("answer")])
     agent = Agent(
@@ -234,7 +224,7 @@ async def test_a_runner_refuses_a_committed_state_before_the_model_session() -> 
         descriptor=AgentDescriptor(name="Assistant", model=model),
     )
     state = RunState(instructions=None, history=["question"], responses=[])
-    state.commit(revision=1)
+    state.freeze()
 
     with pytest.raises(ValueError, match=r"Pass `state.branch\(\)`"):
         await runner.run(agent, state)
@@ -244,7 +234,7 @@ async def test_a_runner_refuses_a_committed_state_before_the_model_session() -> 
 
 
 @pytest.mark.asyncio
-async def test_a_failed_run_leaves_the_committed_state_unchanged() -> None:
+async def test_a_failed_run_leaves_the_frozen_state_unchanged() -> None:
     model = SequenceModel([make_assistant_response("first")])
     agent = DefaultAgent(descriptor=AgentDescriptor(name="Assistant", model=model))
     first = await agent.run("one")
@@ -258,3 +248,31 @@ async def test_a_failed_run_leaves_the_committed_state_unchanged() -> None:
     assert len(first.run_state.history) == 2
     assert failure.value.state is not agent.run_state
     assert failure.value.state.history[2] == "two"
+
+
+class _RebuildingRuntime(SingleThreadedRuntimeEngine):
+    """Return a rebuilt run state, as a runtime with a wire format does."""
+
+    async def send_message(self, *args: Any, **kwargs: Any) -> DeliveryOutcome:
+        outcome = await super().send_message(*args, **kwargs)
+        result = outcome.response_payload
+        if isinstance(result, RunResult) and result.run_state is not None:
+            result.run_state = result.run_state.branch()
+
+        return outcome
+
+
+@pytest.mark.asyncio
+async def test_the_agent_freezes_a_state_that_the_runtime_rebuilt() -> None:
+    async with single_threaded_runtime(_RebuildingRuntime()) as runtime:
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="Assistant",
+                model=SequenceModel([make_assistant_response("first")]),
+            ),
+            runtime=runtime,
+        )
+        await agent.run("one")
+
+    assert agent.run_state is not None
+    assert agent.run_state.frozen

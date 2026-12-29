@@ -8,12 +8,12 @@ queued and drained in order after the active turn completes.
 Key invariants maintained here:
 
 - **Single-writer**: only one runner invocation per ``AgentId`` at a time.
-- **One owner**: the baseline is a committed `RunState`, which does not
+- **One owner**: the baseline is a frozen `RunState`, which does not
   change. Every runner turn works on a branch of it. After a successful
-  return, the lifecycle commits the state of that run, and it is the new
+  return, the lifecycle freezes the state of that run, and it is the new
   baseline.
 - **Durable baseline**: the baseline never contains ephemeral messages. Run
-  input can contain them; the lifecycle removes them when it commits a run.
+  input can contain them; the lifecycle removes them when it freezes the state.
 - **Fair drain**: queued inputs are processed one-at-a-time in FIFO order.
   The lifecycle never batches multiple inputs into a single runner call.
 """
@@ -343,7 +343,7 @@ class AgentLifecycle:
 
     The lifecycle coordinates two concerns:
 
-    1. **State ownership** — it holds the committed ``RunState`` baseline and
+    1. **State ownership** — it holds the frozen ``RunState`` baseline and
        runs each runner turn on a branch of it.
     2. **Queue drain** — when the agent is already running, new inputs are
        appended to an internal queue. The first enqueuer becomes the
@@ -361,9 +361,9 @@ class AgentLifecycle:
         self._descriptor = descriptor
         self._configured_hooks = hooks
 
-        # A baseline is a committed state, so it holds no ephemeral context. A
-        # state that is not committed stays with the caller, unchanged.
-        self._run_state = run_state.as_committed() if run_state is not None else None
+        # A baseline is a frozen state, so it holds no ephemeral context. A
+        # state that is not frozen stays with the caller, unchanged.
+        self._run_state = run_state.as_frozen() if run_state is not None else None
 
         self._run_failure: RunFailure | None = None
         self._pending_inputs: deque[_QueuedRunInput] = deque()
@@ -389,7 +389,7 @@ class AgentLifecycle:
 
     @property
     def run_state(self) -> RunState | None:
-        """Return the committed state of the last successful run."""
+        """Return the frozen state of the last successful run."""
         return self._run_state
 
     @property
@@ -560,7 +560,7 @@ class AgentLifecycle:
           1. Pop one input under the lock (minimal critical section).
           2. Build a private working ``RunState`` outside the lock.
           3. Invoke the runner for that single input.
-          4. On success, commit the working state as the new baseline.
+          4. On success, freeze the working state as the new baseline.
           5. Resolve or fail the caller's future.
 
         If a ``BaseException`` (e.g. ``KeyboardInterrupt``) escapes the
@@ -655,7 +655,7 @@ class AgentLifecycle:
                     # state.
                     self._fail_run(active_input, exc, working_state)
                 else:
-                    # Commit the working state only after success, ensuring
+                    # Keep the working state only after success, ensuring
                     # the baseline always reflects a completed turn. A runner
                     # can return a different final state than the branch that
                     # it got. The working state then takes that conversation,
@@ -665,10 +665,10 @@ class AgentLifecycle:
                     if final_state is not None and final_state is not working_state:
                         working_state.adopt(final_state)
 
-                    # Ephemeral context ends with the run, so the commit
+                    # Ephemeral context ends with the run, so `freeze()`
                     # removes it. The baseline and the result then hold the
-                    # same committed state.
-                    working_state.commit(working_state.revision + 1)
+                    # same frozen state.
+                    working_state.freeze()
                     self._run_state = working_state
                     result.run_state = working_state
                     _resolve_queued_input(active_input, result)

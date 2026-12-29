@@ -1,4 +1,4 @@
-"""Versioned JSON snapshots for committed harness agent state."""
+"""Versioned JSON snapshots for the state of one harness agent."""
 
 from datetime import UTC, datetime
 from typing import Literal, Self, cast
@@ -21,7 +21,7 @@ from ._run import RunHistoryItem, RunState, ShimState
 
 
 class _RunStatePayload(BaseModel):
-    """JSON representation of one committed harness run state."""
+    """JSON representation of one harness run state."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -45,7 +45,7 @@ class _RunStatePayload(BaseModel):
 
 
 class AgentSnapshot(BaseModel):
-    """Portable JSON value containing one agent's committed harness state."""
+    """Portable JSON value containing one agent's harness state."""
 
     model_config = ConfigDict(extra="ignore")
 
@@ -56,7 +56,8 @@ class AgentSnapshot(BaseModel):
     """Stable logical address that owns the state."""
 
     revision: NonNegativeInt = 0
-    """Committed state generation used to reject stale saves."""
+    """Number of the saved conversation. A state store uses it to reject a stale
+    save. `DefaultAgent` increases it after each successful primary run."""
 
     created_at: AwareDatetime
     """UTC timestamp for when the snapshot value was created."""
@@ -84,12 +85,14 @@ class AgentSnapshot(BaseModel):
         return created_at.astimezone(UTC)
 
     @classmethod
-    def capture(cls, *, agent_id: AgentId, run_state: RunState) -> Self:
+    def capture(
+        cls, *, agent_id: AgentId, run_state: RunState, revision: int = 0
+    ) -> Self:
         """Capture one live run state as a canonical snapshot value.
 
         The snapshot omits ephemeral messages, because they end with their run.
         """
-        run_state = run_state.as_committed()
+        run_state = run_state.as_frozen()
         instructions = run_state.instructions
         if instructions is not None and not isinstance(instructions, str):
             instructions = render_instruction_text(instructions)
@@ -97,7 +100,7 @@ class AgentSnapshot(BaseModel):
         return cls(
             schema_version=1,
             agent_id=agent_id,
-            revision=run_state.revision,
+            revision=revision,
             created_at=datetime.now(UTC),
             state=_RunStatePayload.model_validate(
                 {
@@ -119,7 +122,6 @@ class AgentSnapshot(BaseModel):
             responses=state.responses,
             shim_state=ShimState(context=state.shim_state),
             turn_count=state.turn_count,
-            revision=self.revision,
         )
 
     def to_json(self) -> dict[str, object]:

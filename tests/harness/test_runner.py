@@ -1585,7 +1585,7 @@ def test_runner_transfers_handoff_to_specialist_and_returns_child_result() -> No
         result = await runner.run(agent, state)
 
         # The result of the parent holds the state of the parent run, which has the
-        # conversation of the child. The committed state of the child stays with it.
+        # conversation of the child. The frozen state of the child stays with it.
         assert result.run_state is state
         assert result.final_output == "refund approved"
         assert len(result.responses) == 2

@@ -2,7 +2,7 @@
 
 This is the shortest path to an agent that survives process restarts. One JSON
 file owns the agent address, rendered instructions, conversation, harness
-state, and committed revision.
+state, and revision.
 
 Run the script twice with the same state path:
 

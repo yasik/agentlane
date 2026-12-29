@@ -404,7 +404,7 @@ async def test_ephemeral_context_reaches_each_call_of_its_run_only() -> None:
     assert not _contains(snapshot.to_json(), _VIEW_NOTE)
     assert _contains(snapshot.to_json(), "INVENTORY")
 
-    # The next run continues from the committed state without the note.
+    # The next run continues from the saved state without the note.
     await agent.run("next")
 
     assert not _contains(model.calls[2], _VIEW_NOTE)
@@ -473,19 +473,19 @@ async def test_stream_entry_points_commit_state_without_ephemeral_context() -> N
 
     # Working history holds the note until the run ends; run_end shows the commit.
     assert event_result.run_state is not None
-    committed_length = len(event_result.run_state.history)
+    final_length = len(event_result.run_state.history)
     snapshots = {
         event.boundary: event.snapshot.history_length
         for event in events
         if isinstance(event, RunStateSnapshotEvent)
     }
     assert snapshots[RunStateSnapshotBoundary.RUN_START] == 2
-    assert snapshots[RunStateSnapshotBoundary.RUN_END] == committed_length
+    assert snapshots[RunStateSnapshotBoundary.RUN_END] == final_length
     assert not _contains(event_result.run_state.history, _VIEW_NOTE)
 
 
 @pytest.mark.asyncio
-async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
+async def test_failed_and_closed_runs_keep_a_clean_baseline() -> None:
     model = _FailingModel([make_assistant_response("first answer")])
     agent = _agent(model)
     await agent.run("first")
@@ -518,7 +518,7 @@ async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ephemeral_steering_input_is_not_committed() -> None:
+async def test_ephemeral_steering_input_is_not_kept() -> None:
     model = _SteeringModel(
         [_tool_round(), make_assistant_response("done")], steering=[_view_note()]
     )
@@ -537,7 +537,7 @@ async def test_ephemeral_steering_input_is_not_committed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_shim_run_start_context_is_sent_once_per_run_and_not_committed() -> None:
+async def test_shim_run_start_context_is_sent_once_per_run_and_not_kept() -> None:
     model = SequenceModel(
         [_tool_round(), make_assistant_response("done"), make_assistant_response("2")]
     )
