@@ -240,7 +240,7 @@ async def _assert_cancelled(task: asyncio.Task[RunResult]) -> None:
     with pytest.raises(AgentRunError, match="canceled") as caught:
         await asyncio.wait_for(task, 1)
 
-    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+    assert isinstance(caught.value.cause, asyncio.CancelledError)
 
 
 async def _assert_no_task_leaks(before: set[asyncio.Task[Any]]) -> None:

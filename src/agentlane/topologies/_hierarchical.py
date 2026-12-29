@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from agentlane.harness import (
     INHERIT_TOOLS,
     AgentDescriptor,
+    AgentRunError,
     RunInput,
     RunnerHooks,
     RunResult,
@@ -355,7 +356,7 @@ class Hierarchy(_Manager):
                 result = await self._agents[args.role].run(args.task)
             except Exception as error:
                 # Other error text can contain private data, so give only the type.
-                cause = error.__cause__ or error
+                cause = error.cause if isinstance(error, AgentRunError) else error
                 return _failure(
                     f"Error: `{args.role}` did not complete the task.\n"
                     f"Error type: {type(cause).__name__}\n"

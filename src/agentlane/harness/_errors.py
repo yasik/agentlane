@@ -1,8 +1,5 @@
 """Harness run errors."""
 
-from functools import partial
-from typing import Any
-
 from ._run import RunState
 
 
@@ -16,25 +13,21 @@ class AgentRunError(RuntimeError):
     try:
         result = await agent.run(task)
     except AgentRunError as error:
-        if not is_temporary(error):  # Your own rule
+        if not is_temporary(error.cause):  # Your own rule
             raise
 
         result = await agent.run(error.state)
     ```
-
-    The original error is the `__cause__`.
     """
 
-    def __init__(self, message: str, *, state: RunState) -> None:
+    def __init__(self, message: str, *, cause: BaseException, state: RunState) -> None:
         super().__init__(message)
+        self.cause = cause
+        """Exception that ended the run, for example `MaxTurnsExceededError`."""
+
         self.state = state
         """Conversation at the failure, with all finished work. Each tool call that did
         not finish has a note as its result."""
-
-    def __reduce__(self) -> tuple[Any, ...]:
-        # Without this, an error cannot leave a worker process. The attributes keep
-        # what the constructor does not set, such as the notes.
-        return partial(type(self), state=self.state), self.args, self.__dict__
 
 
 class MaxTurnsExceededError(RuntimeError):

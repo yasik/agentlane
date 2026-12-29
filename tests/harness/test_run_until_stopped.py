@@ -162,7 +162,7 @@ async def test_token_stops_an_open_run_with_an_error_that_keeps_its_input(
             1,
         )
 
-    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+    assert isinstance(caught.value.cause, asyncio.CancelledError)
 
     # The state has the input of the stopped run after all earlier work.
     history = caught.value.state.history
@@ -211,7 +211,7 @@ async def test_failed_run_ends_the_wait_and_its_state_continues() -> None:
         await agent.run_until_stopped("first", next_input=inbox.next_input)
 
     # The agent does not wait again after a failure. It keeps its last completed run.
-    assert caught.value.__cause__ is failure
+    assert caught.value.cause is failure
     assert inbox.results == ["one"]
     assert agent.run_state is not None
     assert agent.run_state.turn_count == 1

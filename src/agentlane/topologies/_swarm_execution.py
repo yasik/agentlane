@@ -258,6 +258,6 @@ def _peer_result(capture: PeerCapture, raised: BaseException | None) -> PeerResu
     # error around it. `_run_peer` keeps the state of that run error, so a run
     # error that `on_failure` raised has a different state and does not change.
     if isinstance(failure, AgentRunError) and failure.state is capture.state:
-        failure = failure.__cause__ or failure
+        failure = failure.cause
 
     return PeerResult(output=capture.output, error=failure, state=capture.state)

@@ -686,6 +686,7 @@ class DefaultAgent(AgentBase):
             # The run is complete, so the caller must not lose its conversation.
             raise AgentRunError(
                 f"DefaultAgent could not save the conversation: {exc}",
+                cause=exc,
                 state=committed_state,
             ) from exc
 
@@ -830,7 +831,9 @@ def _agent_run_error(failure: RunFailure) -> AgentRunError:
     if isinstance(failure.error, asyncio.CancelledError):
         detail = "the run was canceled"
 
-    return AgentRunError(f"DefaultAgent run failed: {detail}", state=failure.state)
+    return AgentRunError(
+        f"DefaultAgent run failed: {detail}", cause=failure.error, state=failure.state
+    )
 
 
 @contextmanager

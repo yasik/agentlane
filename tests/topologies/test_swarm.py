@@ -578,7 +578,7 @@ async def test_caller_continues_one_failed_peer_and_loses_another(
 
     async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
         del name
-        if isinstance(error.__cause__, ConnectionError):
+        if isinstance(error.cause, ConnectionError):
             return error.state
 
         return None

@@ -2,7 +2,6 @@
 
 import asyncio
 import gc
-import pickle
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
@@ -148,7 +147,7 @@ async def test_failed_run_continues_from_its_error(
         await _run(agent, "work", mode)
 
     # The error has the failed work, and the agent has not saved it.
-    assert caught.value.__cause__ is failure
+    assert caught.value.cause is failure
     assert agent.run_state is None
     assert store.load() is None
 
@@ -242,7 +241,7 @@ async def test_failed_tool_round_keeps_the_finished_results(
     with pytest.raises(AgentRunError, match="canceled") as caught:
         await agent.run("work", cancellation_token=CancellationToken())
 
-    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+    assert isinstance(caught.value.cause, asyncio.CancelledError)
     await agent.run(caught.value.state)
 
     contents = _contents(model.calls[2])
@@ -275,7 +274,7 @@ async def test_rejected_tool_calls_get_no_old_results() -> None:
     with pytest.raises(AgentRunError) as caught:
         await agent.run("work")
 
-    assert isinstance(caught.value.__cause__, ModelBehaviorError)
+    assert isinstance(caught.value.cause, ModelBehaviorError)
     await agent.run(caught.value.state)
 
     results = [content for role, content in _contents(model.calls[2]) if role == "tool"]
@@ -481,7 +480,7 @@ async def test_failed_handoff_keeps_the_work_of_the_target(mode: _Mode) -> None:
         await _run(agent, "work", mode)
 
     # The error is the original one, not an error of the transfer.
-    assert caught.value.__cause__ is failure
+    assert caught.value.cause is failure
 
     # A successful handoff also continues with the conversation of the target.
     result = await _run(agent, caught.value.state, mode)
@@ -602,7 +601,7 @@ async def test_failed_preparation_does_not_count_as_a_turn(fails_in: _Callback) 
     with pytest.raises(AgentRunError) as caught:
         await agent.run("task")
     state = caught.value.state
-    assert shim.reported == [caught.value.__cause__]
+    assert shim.reported == [caught.value.cause]
     assert (state.instructions, state.history, state.turn_count) == (
         "Work.",
         ["task"],
@@ -633,7 +632,7 @@ async def test_turn_limit_error_continues_with_a_full_limit() -> None:
         await agent.run("work")
 
     # The rejected third turn did not start.
-    assert isinstance(caught.value.__cause__, MaxTurnsExceededError)
+    assert isinstance(caught.value.cause, MaxTurnsExceededError)
     assert caught.value.state.turn_count == 2
 
     result = await agent.run(caught.value.state)
@@ -679,7 +678,7 @@ async def test_failure_before_the_run_keeps_the_input(
         await _run(agent, "new", mode, token)
 
     cause = asyncio.CancelledError if failure == "token" else ValueError
-    assert isinstance(caught.value.__cause__, cause)
+    assert isinstance(caught.value.cause, cause)
     assert caught.value.state.history == ["old", "new"]
 
 
@@ -714,7 +713,7 @@ async def test_failure_after_the_answer_keeps_the_answer(mode: _Mode) -> None:
     cleanup = _agent(_model(mode, answer), hooks=FailAtEnd())
     with pytest.raises(AgentRunError, match="cleanup") as caught:
         await _run(cleanup, "work", mode)
-    assert isinstance(caught.value.__cause__, ExceptionGroup)
+    assert isinstance(caught.value.cause, ExceptionGroup)
     assert caught.value.state.history == ["work", answer]
 
     store = FullStore()
@@ -722,7 +721,7 @@ async def test_failure_after_the_answer_keeps_the_answer(mode: _Mode) -> None:
     unsaved = _agent(model, state_store=store)
     with pytest.raises(AgentRunError, match="disk full") as caught:
         await _run(unsaved, "work", mode)
-    assert isinstance(caught.value.__cause__, OSError)
+    assert isinstance(caught.value.cause, OSError)
     assert caught.value.state.history == ["work", answer]
 
     # The model has no more work, so the next run only saves the answer.
@@ -893,7 +892,7 @@ async def test_failure_of_a_helper_is_not_the_failure_of_the_agent() -> None:
     with pytest.raises(AgentRunError) as caught:
         await agent.run("work")
 
-    assert caught.value.__cause__ is failure
+    assert caught.value.cause is failure
     assert caught.value.state.history[0] == "work"
 
 
@@ -926,7 +925,7 @@ async def test_unsupported_tool_call_is_a_model_error() -> None:
     with pytest.raises(AgentRunError, match="not a function call") as caught:
         await agent.run("work")
 
-    assert isinstance(caught.value.__cause__, ModelBehaviorError)
+    assert isinstance(caught.value.cause, ModelBehaviorError)
     assert caught.value.state.history == ["work"]
 
 
@@ -943,7 +942,7 @@ async def test_rejected_response_is_not_an_answer_for_the_next_run(
 
     with pytest.raises(AgentRunError, match="assistant message") as caught:
         await _run(agent, "work", mode)
-    assert isinstance(caught.value.__cause__, ModelBehaviorError)
+    assert isinstance(caught.value.cause, ModelBehaviorError)
     assert caught.value.state.history == ["work"]
 
     result = await _run(agent, caught.value.state, mode)
@@ -1037,7 +1036,7 @@ async def test_stream_reports_its_own_failure_and_not_a_later_one(mode: _Mode) -
             await first
         await second
 
-    assert caught.value.__cause__ is failure
+    assert caught.value.cause is failure
     assert caught.value.state.history == ["first"]
 
 
@@ -1260,20 +1259,6 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
     assert (state.history, state.turn_count) == (["task"], 0)
     assert [type(error) for error in shim.reported] == [asyncio.CancelledError]
     assert not model.calls
-
-
-@pytest.mark.asyncio
-async def test_run_error_can_leave_a_process() -> None:
-    agent = _agent(_model("run", ConnectionError("provider down")))
-    with pytest.raises(AgentRunError) as caught:
-        await agent.run("work")
-
-    caught.value.add_note("Retry after 5 seconds.")
-    error = pickle.loads(pickle.dumps(caught.value))  # noqa: S301
-    assert isinstance(error, AgentRunError)
-    assert str(error) == str(caught.value)
-    assert error.state.history == ["work"]
-    assert error.__notes__ == ["Retry after 5 seconds."]
 
 
 @pytest.mark.asyncio

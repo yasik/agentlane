@@ -477,7 +477,7 @@ When a run fails, `run(...)`, `fork(...)`, and the streams of `run_stream(...)` 
 save the conversation of the failed run, so its `run_state` and its stored file do not
 change. The error keeps both parts of the failure:
 
-- **`__cause__`**: the original error, for example `MaxTurnsExceededError`.
+- **`cause`**: the original error, for example `MaxTurnsExceededError`.
 - **`state`**: the `RunState` at the failure, with the input and all finished work.
 
 Pass the state to `run(...)` to continue the work from the failure:
@@ -488,7 +488,7 @@ from agentlane.harness import AgentRunError
 try:
     result = await agent.run("Review semiconductor exposure.")
 except AgentRunError as error:
-    if not is_temporary(error):
+    if not is_temporary(error.cause):
         raise
 
     result = await agent.run(error.state)

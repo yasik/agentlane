@@ -261,7 +261,7 @@ The return value of the function sets the next step of the peer:
 | A text or a list | The peer starts a new run on its last saved conversation, which does not have the failed run. After a failure in the first run, the peer gets only this input, without the goal. |
 | `None`           | The peer is lost. Its `PeerResult` keeps the error and the conversation. The other peers continue.                                                                               |
 
-`error.__cause__` is the original error. Use it to continue a peer only after an error
+`error.cause` is the original error. Use it to continue a peer only after an error
 that can go away, such as a connection error of your model client.
 
 These rules apply:

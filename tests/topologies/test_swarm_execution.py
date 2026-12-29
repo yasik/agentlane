@@ -129,7 +129,7 @@ async def test_failed_peer_continues_from_its_failure() -> None:
     failures: list[tuple[str, BaseException | None]] = []
 
     async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
-        failures.append((name, error.__cause__))
+        failures.append((name, error.cause))
         return error.state
 
     down = ConnectionError("The provider is down.")
@@ -403,7 +403,7 @@ async def test_error_of_the_decision_stops_the_swarm_and_keeps_the_work() -> Non
     failed = result.peers["peer-1"]
     assert failed.error is bug
     assert isinstance(bug.__context__, AgentRunError)
-    assert isinstance(bug.__context__.__cause__, LookupError)
+    assert isinstance(bug.__context__.cause, LookupError)
 
     # The failed peer and the stopped peer keep their partial work.
     stopped = result.peers["peer-2"]
@@ -439,7 +439,7 @@ async def test_failed_agent_run_in_the_decision_is_the_error_of_the_swarm() -> N
     # The result has the run error of the helper, not the cause of that error.
     assert result.status is SwarmStatus.FAILED
     assert isinstance(result.error, AgentRunError)
-    assert isinstance(result.error.__cause__, ValueError)
+    assert isinstance(result.error.cause, ValueError)
     assert result.error is result.peers["peer-1"].error
 
 

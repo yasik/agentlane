@@ -300,7 +300,7 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 ## Stream Cancellation And Closure
 
 When a token cancels a `DefaultAgent` run, `run(...)` and both streams raise an
-`AgentRunError` with `asyncio.CancelledError` as its `__cause__`. When you close a
+`AgentRunError` with `asyncio.CancelledError` as its `cause`. When you close a
 stream or cancel the task that waits for `run(...)`, you get
 `asyncio.CancelledError` itself. Cancelled runs do not commit partial `RunState`.
 The `AgentRunError` and the `on_agent_error` hook have the working state instead;
@@ -623,7 +623,7 @@ With `Tools(tool_choice="required")`, the model must call a tool in each turn, s
 it cannot give a final answer. Set `max_tool_round_trips` too. At that limit, the
 model gets no more tools and answers.
 
-A `DefaultAgent` raises an `AgentRunError`, and its `__cause__` is one of these errors.
+A `DefaultAgent` raises an `AgentRunError`, and its `cause` is one of these errors.
 
 ### Model-call limit
 
