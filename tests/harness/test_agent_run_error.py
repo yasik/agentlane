@@ -1608,6 +1608,23 @@ async def test_interim_answer_does_not_end_a_run_with_an_active_async_tool() -> 
 
 
 @pytest.mark.asyncio
+async def test_cleanup_error_becomes_a_note_on_the_run_error() -> None:
+    class FailedCleanup(RunnerHooks):
+        async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
+            del task, result
+            raise ValueError("secret detail")
+
+    failure = ConnectionError("provider down")
+    agent = _agent(_model("run", failure), hooks=FailedCleanup())
+
+    with pytest.raises(AgentRunError) as caught:
+        await agent.run("work")
+
+    assert caught.value.cause is failure
+    assert failure.__notes__ == ["Run cleanup also failed: ValueError"]
+
+
+@pytest.mark.asyncio
 async def test_cancellation_in_the_success_report_keeps_the_turn() -> None:
     """A shim can remove input from its source when it gets the success report."""
 

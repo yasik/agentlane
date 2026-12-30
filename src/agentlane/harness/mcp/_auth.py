@@ -142,8 +142,6 @@ def product_bearer_auth(
                 return
 
             authorization.reject()
-            if operation is not None:
-                operation.retry_reason = "unauthorized"
 
             try:
                 await provider.invalidate_access_token(server, request_context, token)

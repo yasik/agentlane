@@ -20,7 +20,6 @@ class MCPOperation:
     )
     """Caller identity inherited by nested operations and SDK worker tasks."""
     http_status: int | None = None
-    retry_reason: str | None = None
     authorization_generation: int | None = None
     expected_authorization_generation: int | None = None
     """Authorization required before the first HTTP tool request is sent."""

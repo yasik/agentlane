@@ -5,10 +5,8 @@ import time
 from dataclasses import replace
 from typing import Any, cast
 
-import structlog
-
 from ._connection import MCPConnection
-from ._constants import AUTHORIZATION_CHANGED_DURING_DISCOVERY, STATUS_OK
+from ._constants import AUTHORIZATION_CHANGED_DURING_DISCOVERY
 from ._errors import MCPAuthorizationError, MCPDiscoveryError, MCPFailureKind
 from ._operation import MCPOperation, mcp_operation
 from ._redaction import contains_secret_key, redact_known_secrets
@@ -16,14 +14,11 @@ from ._sdk import exception_kind, load_mcp_dependencies, read_tool_page
 from ._tools import reject_normalized_collisions
 from ._types import MCPCatalog, MCPRemoteTool
 
-logger = structlog.get_logger(__name__)
-
 
 async def get_catalog(
     connection: MCPConnection, *, expected_authorization_generation: int
 ) -> MCPCatalog:
     """Get a shared fresh catalog; stale fallback belongs to each lease."""
-    started_at = time.monotonic()
     with mcp_operation() as operation:
         try:
             # Lock contention and all discovery attempts share one deadline.
@@ -60,14 +55,7 @@ async def get_catalog(
             raise
         finally:
             connection.secrets.update(operation.secrets)
-    logger.info(
-        "mcp_catalog_discovered",
-        server=connection.server.name,
-        tool_count=len(snapshot.tools),
-        duration=time.monotonic() - started_at,
-        protocol_version=connection.protocol_version,
-        status=STATUS_OK,
-    )
+
     return snapshot
 
 

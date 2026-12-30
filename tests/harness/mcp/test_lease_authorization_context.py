@@ -291,14 +291,12 @@ def test_nested_mcp_operations_inherit_only_authorization_context() -> None:
         outer.http_status = 401
         outer.authorization_generation = 7
         outer.expected_authorization_generation = 6
-        outer.retry_reason = "unauthorized"
         outer.secrets.add(_token("A"))
         with mcp_operation() as inner:
             assert inner.authorization_context is context
             assert inner.http_status is None
             assert inner.authorization_generation is None
             assert inner.expected_authorization_generation is None
-            assert inner.retry_reason is None
             assert inner.secrets == set()
         with mcp_operation(authorization_context=_context("B")) as explicit:
             assert explicit.authorization_context is not context

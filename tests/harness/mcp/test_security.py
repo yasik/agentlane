@@ -306,14 +306,14 @@ async def test_auth_failure_context_is_isolated_between_parallel_requests() -> N
         event_hooks={"response": [record_http_failure]},
     ) as client:
 
-        async def call(path: str) -> tuple[str | None, str | None]:
+        async def call(path: str) -> str | None:
             with mcp_operation() as operation:
                 await client.get(f"https://example.test/{path}")
-                return operation.failure_kind, operation.retry_reason
+                return operation.failure_kind
 
         denied, allowed = await asyncio.gather(call("denied"), call("allowed"))
-    assert denied == ("authorization", "unauthorized")
-    assert allowed == (None, None)
+    assert denied == "authorization"
+    assert allowed is None
     assert len(provider.invalidated) == 2
 
 
@@ -385,7 +385,6 @@ async def test_auth_retry_without_response_keeps_transport_failure_category(
                 operation.failure_kind or exception_kind(caught.value)
             ) == expected_kind
             assert operation.http_status is None
-            assert operation.retry_reason == "unauthorized"
     assert calls == 2
     assert len(provider.invalidated) == 1
 

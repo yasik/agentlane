@@ -6,10 +6,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import cast
 
-import structlog
-
 from ._auth import MCPAuthorizationState, product_bearer_auth, record_http_failure
-from ._constants import STARTUP_CANCELLED, STATUS_UNAVAILABLE
+from ._constants import STARTUP_CANCELLED
 from ._errors import (
     MCPAuthorizationError,
     MCPDependencyError,
@@ -32,8 +30,6 @@ from ._types import (
     MCPStreamableHTTPTransport,
 )
 from ._validation import validate_redirect
-
-logger = structlog.get_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -246,14 +242,10 @@ async def _listen_for_tool_changes(connection: MCPConnection) -> None:
                 async for _event in subscription:
                     connection.catalog_revision += 1
         except Exception as exc:
+            # Other errors, such as a server without notifications, end only the
+            # subscription. The catalog then refreshes when it expires.
             if exception_kind(exc) == MCPFailureKind.TRANSPORT.value:
                 connection.failed = True
-            elif type(exc).__name__ != "ListenNotSupportedError":
-                logger.debug(
-                    "mcp_subscription_ended",
-                    server=connection.server.name,
-                    status=STATUS_UNAVAILABLE,
-                )
         else:
             # Normal completion also requires a new notification stream.
             connection.failed = True

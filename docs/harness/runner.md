@@ -590,7 +590,8 @@ error as its result, so a later run can continue the state. The state is the one
 can keep it. To change it, call `state.branch()`. To continue a failed `DefaultAgent` run, you do not need a
 hook; see [Failed runs](./default-agents.md#failed-runs). A failed delegated run
 reaches this hook with the child task, so you can keep a failed helper's
-history. An error that the hook raises does not replace the run error.
+history. An error that the hook raises does not replace the run error. The run error
+gets a note with the type of each cleanup error.
 
 When a run starts more model turns than `max_turns` allows, the runner raises
 `MaxTurnsExceededError`, a `RuntimeError` subclass exported from

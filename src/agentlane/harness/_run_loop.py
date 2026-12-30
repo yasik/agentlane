@@ -9,7 +9,6 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Any, Literal, cast
 
-import structlog
 from pydantic import BaseModel, ValidationError
 from strenum import LowercaseStrEnum
 
@@ -84,9 +83,6 @@ from ._run import (
 from ._stream_base import BaseRunStream
 from ._tooling import ToolConfig, inherited_tool_names
 from .shims import PreparedTurn, Shim
-
-LOGGER = structlog.get_logger("agentlane.harness.runner")
-"""Used for diagnostic events emitted by the per-run execution loop."""
 
 
 class _AgentDelegationLimit(LowercaseStrEnum):
@@ -1077,10 +1073,8 @@ class RunLoop:
             if run_error is None:
                 raise_cleanup_errors("Run cleanup failed.", cleanup_errors)
 
-            LOGGER.warning(
-                "Run cleanup failed after a run error",
-                error_types=[type(error).__name__ for error in cleanup_errors],
-            )
+            names = ", ".join(type(error).__name__ for error in cleanup_errors)
+            run_error.add_note(f"Run cleanup also failed: {names}")
 
     async def _run_with_retry(
         self,

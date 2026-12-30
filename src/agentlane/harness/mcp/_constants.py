@@ -21,14 +21,5 @@ TOOL_CANCELLED = "MCP tool call was cancelled."
 SHUTDOWN_TIMED_OUT = "MCP shutdown timed out; connection cleanup is still in progress."
 """Used in timeout errors while owned connection cleanup continues."""
 
-STATUS_OK = "ok"
-"""Logged when MCP discovery or tool execution completes successfully."""
-
-STATUS_ERROR = "error"
-"""Logged when an MCP tool result reports a failure."""
-
 STATUS_STALE = "stale"
 """Logged when cached discovery data is used after a recoverable refresh failure."""
-
-STATUS_UNAVAILABLE = "unavailable"
-"""Logged when an unexpected error ends the MCP tool-change subscription."""

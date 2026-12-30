@@ -3,12 +3,10 @@
 import asyncio
 import hashlib
 import re
-import time
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import Any
 
-import structlog
 from pydantic import BaseModel, ConfigDict
 
 from agentlane.models import (
@@ -22,7 +20,7 @@ from agentlane.runtime import CancellationToken
 
 from ..filesystem import FileWriter
 from ._connection import MCPConnection
-from ._constants import CONNECTION_UNAVAILABLE, STATUS_ERROR, STATUS_OK, TOOL_CANCELLED
+from ._constants import CONNECTION_UNAVAILABLE, TOOL_CANCELLED
 from ._errors import (
     MCP_AUTHORIZATION_TOOL_ERROR_KIND,
     MCP_TRANSPORT_TOOL_ERROR_KIND,
@@ -34,8 +32,6 @@ from ._output import render_mcp_result_with_storage
 from ._result import render_mcp_result
 from ._sdk import exception_kind
 from ._types import MCPRemoteTool, MCPServer
-
-logger = structlog.get_logger(__name__)
 
 
 class _MCPArguments(BaseModel):
@@ -92,7 +88,6 @@ async def call_tool(
         return tool_failure(TOOL_CANCELLED, ToolErrorKind.CANCELLED.value)
     if is_closed() or connection.failed or connection.closing:
         return tool_failure(CONNECTION_UNAVAILABLE, MCP_TRANSPORT_TOOL_ERROR_KIND)
-    started_at = time.monotonic()
     with mcp_operation() as operation:
         operation.expected_authorization_generation = (
             connection.authorization.generation
@@ -127,15 +122,6 @@ async def call_tool(
                 connection.failed = True
             if failure_kind == MCPFailureKind.AUTHORIZATION.value:
                 connection.authorization.reject()
-            logger.warning(
-                "mcp_tool_failed",
-                server=connection.server.name,
-                tool=name,
-                duration=time.monotonic() - started_at,
-                status=failure_kind,
-                protocol_version=connection.protocol_version,
-                retry_reason=operation.retry_reason,
-            )
             kind = (
                 MCPFailureKind.TIMEOUT.value
                 if failure_kind == MCPFailureKind.TIMEOUT.value
@@ -193,15 +179,6 @@ async def call_tool(
                     CONNECTION_UNAVAILABLE, MCP_TRANSPORT_TOOL_ERROR_KIND
                 )
 
-        logger.info(
-            "mcp_tool_completed",
-            server=connection.server.name,
-            tool=name,
-            duration=time.monotonic() - started_at,
-            status=STATUS_ERROR if isinstance(rendered, ToolFailure) else STATUS_OK,
-            protocol_version=connection.protocol_version,
-            retry_reason=operation.retry_reason,
-        )
         return rendered
 
 
