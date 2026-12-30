@@ -323,6 +323,8 @@ async def test_http_rejects_invalid_input_without_committing(tmp_path: Path) -> 
             )
             for query in invalid_queries:
                 assert (await raw.get("/messages", params=query)).status_code == 400
+            invalid_position = await raw.get("/mentions", params={"after_message": "x"})
+            assert invalid_position.status_code == 400
 
         async with Client(server.url) as client:
             assert await client.read_messages(channel) == [committed]

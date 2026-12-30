@@ -289,6 +289,7 @@ async def test_agents_know_the_team_and_their_own_settings(client: Client) -> No
     for agent in (lead_model, statistics, review_model):
         assert tree in agent.system
         assert "channels:\n- findings: Verified results.\n- general\n\n" in agent.system
+        assert "An agent that finished its work does not reply." in agent.system
     assert lead_model.system.startswith("You are coordinator. You lead a team")
     assert statistics.system.startswith("You are statistics, one role in a team")
 

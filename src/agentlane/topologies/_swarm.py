@@ -1,19 +1,22 @@
 """Run equal peers on one goal with existing harness and channel primitives."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from agentlane.harness import (
     AgentDescriptor,
+    RunInput,
     RunnerHooks,
+    RunState,
     StateStore,
     coerce_runner_hooks,
 )
 from agentlane.harness.agents import DefaultAgent
 
 from ._prompt import render_peer_instructions
-from ._swarm_execution import OnFailure, PeerCapture, SwarmResult, run_peers
+from ._swarm_execution import OnFailure, Peer, SwarmResult, run_peers
 from ._team import create_channels, create_team_agent
 from .communication import CommunicationConfig
+from .communication._shim import read_mentioned
 
 
 async def run_swarm(
@@ -26,6 +29,7 @@ async def run_swarm(
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
     state_store_factory: Callable[[str], StateStore] | None = None,
     on_failure: OnFailure | None = None,
+    poll_interval: float = 1.0,
 ) -> SwarmResult:
     """Run equal peers on one goal at the same time and return their answers.
 
@@ -36,8 +40,7 @@ async def run_swarm(
     The call has two stages. The setup checks the arguments, builds all peers,
     and creates the channels on the server. If the setup fails, the call raises
     and no peer starts. Then all peers start with the goal, and each one works
-    in one run until it gives its final answer. No peer leads or starts other
-    peers:
+    until it gives its answer. No peer leads or starts other peers:
 
     ```python
     peers = [
@@ -62,11 +65,16 @@ async def run_swarm(
     its channels, and the names of new channels. Peers can open a channel for
     one issue and mention the peers that they need.
 
-    A peer that finishes early does not stop the others. By default, a peer
-    that fails stops all peers that still work. The timeout and a
+    A peer is idle after its answer: it makes no model call, and the other
+    peers continue. A message that mentions an idle peer starts it again. The
+    peer gets the new messages and gives a new answer, which replaces the
+    earlier one. An empty answer does not replace it. The call returns when all
+    peers are idle and no mention waits.
+
+    By default, a peer that fails stops all other peers. The timeout and a
     `ModelCallLimit` always stop them. These endings return a result with the
-    finished answers and the partial work. Cancellation of this call stops all
-    peers and propagates.
+    answers and the partial work. Cancellation of this call stops all peers and
+    propagates.
 
     To continue after a failed peer, give `on_failure`. The other peers then
     continue, and the function decides what the failed peer does next. This one
@@ -105,16 +113,18 @@ async def run_swarm(
         communication: Channel server and shared channels of the swarm. The setup
             creates the channels and subscribes all peers. A channel that already
             exists keeps its messages.
-        timeout: Maximum time in seconds that the peers work.
+        timeout: Maximum time in seconds that the peers work. The time that
+            peers are idle counts.
         max_turns: Maximum model turns of each agent in one run. The default is no
-            limit. A peer that reaches it stops the swarm.
+            limit. A peer that reaches it stops the swarm. A peer that starts
+            again counts its turns from zero.
         hooks: Runner hooks that all peers share, so one `ModelCallLimit` counts
             the calls of the full swarm. Put it before other hooks. Each
             callback receives the task that runs it, and
             `task.task_id.type.value` is the peer name.
         state_store_factory: Function that gets the name of a peer and returns the
             store for its conversation. Return a different store for each name.
-            Each peer saves its conversation after its final answer, and a later
+            Each peer saves its conversation after each answer, and a later
             swarm with the same peers and stores continues it with a new goal. A
             restored peer also keeps its saved instructions, so use new stores
             after you change the peers, the channels, or the instructions. Keep
@@ -131,42 +141,62 @@ async def run_swarm(
             The swarm does not call the function for a limit or the timeout. If
             the function raises, the swarm stops, and its error is the error of
             the result. The default stops the swarm at the first failed peer.
+        poll_interval: Seconds between two checks for mentions of idle peers. A
+            mentioned peer starts again up to this time later, and the call
+            returns up to this time after the last answer.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
 
     Raises:
         ValueError: If there are fewer than 2 peers, if two peers have the same
-            name, if a name is not a valid message author, or if `timeout` is not
-            positive.
+            name, if a name is not a valid message author, or if `timeout` or
+            `poll_interval` is not positive.
         agentlane.topologies.communication.Error: If the setup cannot create a
-            channel.
+            channel, or if the channel server refuses the request for mentions.
     """
     if not timeout > 0:
         raise ValueError("timeout must be positive")
+    if not poll_interval > 0:
+        raise ValueError("poll_interval must be positive")
     if len(peers) < 2:
         raise ValueError("a swarm needs at least 2 peers")
 
-    captures = {peer.name: PeerCapture() for peer in peers}
-    agents = {
-        peer.name: create_peer(
+    def create_agent(peer: AgentDescriptor, peer_hooks: RunnerHooks) -> DefaultAgent:
+        return _create_peer(
             peer,
             peers=peers,
             communication=communication,
             max_turns=max_turns,
-            hooks=coerce_runner_hooks(captures[peer.name], hooks),
+            hooks=coerce_runner_hooks(peer_hooks, hooks),
             state_store=(
                 state_store_factory(peer.name) if state_store_factory else None
             ),
+            mention_starts_agents=True,
         )
-        for peer in peers
-    }
 
     # Finish the setup before the first model call.
-    await create_channels(communication, subscribers=list(agents))
+    swarm_peers = [Peer(peer, create_agent) for peer in peers]
+    await create_channels(communication, subscribers=[peer.name for peer in peers])
+
+    async def new_inputs(
+        idle: Mapping[str, RunState],
+    ) -> Mapping[str, RunInput] | None:
+        mentioned = await read_mentioned(communication.client, idle)
+        if mentioned is None:
+            return None
+
+        # The shim of a peer adds the new messages to its run, so the input of
+        # that run is empty.
+        return {name: [] for name in mentioned}
 
     return await run_peers(
-        goal, agents, captures, timeout=timeout, on_failure=on_failure
+        goal,
+        swarm_peers,
+        timeout=timeout,
+        on_failure=on_failure,
+        new_inputs=new_inputs,
+        poll_interval=poll_interval,
     )
 
 
@@ -183,8 +213,8 @@ def create_peer(
 
     Use this function only when each peer runs in its own process, container, or
     host. The channel server is then the only connection between the peers. In
-    all other cases, use `run_swarm`, which calls this function for each peer.
-    Do not use both for the same swarm.
+    all other cases, use `run_swarm`, which creates its own peers. Do not use
+    both for the same swarm.
 
     This function creates only the agent. It does not create channels or contact
     the server, because no single peer can do the setup for the others. The
@@ -251,6 +281,29 @@ def create_peer(
             name, if `peers` does not include this peer, if the peer has its own
             `CommunicationShim`, or if the name is not a valid message author.
     """
+    return _create_peer(
+        peer,
+        peers=peers,
+        communication=communication,
+        max_turns=max_turns,
+        hooks=hooks,
+        state_store=state_store,
+        # The peer ends after its answer, because no process starts it again.
+        mention_starts_agents=False,
+    )
+
+
+def _create_peer(
+    peer: AgentDescriptor,
+    *,
+    peers: Sequence[AgentDescriptor],
+    communication: CommunicationConfig,
+    max_turns: int | None,
+    hooks: RunnerHooks | Sequence[RunnerHooks] | None,
+    state_store: StateStore | None,
+    mention_starts_agents: bool,
+) -> DefaultAgent:
+    """Create one peer, and tell it whether a mention starts a peer again."""
     names = [other.name for other in peers]
     if len(names) < 2:
         raise ValueError("a swarm needs at least 2 peers")
@@ -260,7 +313,10 @@ def create_peer(
         raise ValueError("peers must include the peer itself")
 
     instructions = render_peer_instructions(
-        peer, peers=peers, channels=communication.channels
+        peer,
+        peers=peers,
+        channels=communication.channels,
+        mention_starts_agents=mention_starts_agents,
     )
 
     return create_team_agent(

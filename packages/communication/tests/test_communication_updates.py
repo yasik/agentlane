@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from agentlane_comms import Server
+from pydantic import ValidationError
 
 from agentlane.topologies.communication import (
     Client,
@@ -59,6 +60,31 @@ async def test_update_selects_what_concerns_the_agent(client: Client) -> None:
     await client.post_message("findings", author="peer-1", body="Later")
     following = await client.read_update("peer-2", after=update.position)
     assert _bodies(following) == ["Later"]
+
+
+@pytest.mark.asyncio
+async def test_last_mentions_answer_for_all_agents_in_one_request(
+    client: Client,
+) -> None:
+    await client.create_channel("findings", subscribers=["peer-1"])
+    assert await client.read_last_mentions() == {}
+
+    await client.post_message(
+        "findings", author="peer-1", body="First", mentions=["peer-2", "peer-3"]
+    )
+    await client.post_message("findings", author="peer-3", body="No mention")
+    await client.post_message(
+        "findings", author="peer-2", body="Own name", mentions=["peer-2", "peer-3"]
+    )
+
+    # A mention of the author does not count. A subscription is not a mention.
+    assert await client.read_last_mentions() == {"peer-2": 1, "peer-3": 3}
+
+    # Only the messages after the given number count.
+    assert await client.read_last_mentions(after=1) == {"peer-3": 3}
+    assert await client.read_last_mentions(after=3) == {}
+    with pytest.raises(ValidationError):
+        await client.read_last_mentions(after=-1)
 
 
 @pytest.mark.asyncio

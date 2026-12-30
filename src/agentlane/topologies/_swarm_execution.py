@@ -1,16 +1,18 @@
 """Run the peers of a swarm until all of them stop.
 
-This module knows which peers work, finished, or failed, and when the swarm ends.
+This module knows which peers work, are idle, or failed, and when the swarm ends.
 It does not know how the peers communicate.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import Enum, auto
 
 from strenum import LowercaseStrEnum
 
 from agentlane.harness import (
+    AgentDescriptor,
     AgentRunError,
     MaxTurnsExceededError,
     ModelCallLimitError,
@@ -21,6 +23,23 @@ from agentlane.harness import (
     Task,
 )
 from agentlane.harness.agents import DefaultAgent
+
+type NewInputs = Callable[
+    [Mapping[str, RunState]], Awaitable[Mapping[str, RunInput] | None]
+]
+"""Find the new input of idle peers.
+
+A peer is idle after its answer: it is alive, has no open run, and makes no model
+call. The swarm calls the function at each check with the conversation of each
+idle peer. The function returns the input of the next run of each peer that has
+something new. A peer that it does not return stays idle.
+
+The function returns `None` if it cannot tell. The swarm then stops no idle peer
+at this check.
+"""
+
+type CreateAgent = Callable[[AgentDescriptor, RunnerHooks], DefaultAgent]
+"""Create the agent of one peer. The agent must use the given hooks."""
 
 type OnFailure = Callable[[str, AgentRunError], Awaitable[RunInput | None]]
 """Decide what a failed peer does next.
@@ -38,7 +57,8 @@ class SwarmStatus(LowercaseStrEnum):
     """Reasons why a swarm run ended."""
 
     COMPLETED = "completed"
-    """Every peer gave its final answer or was lost, and one or more gave an answer."""
+    """All peers were idle or lost, nothing new waited for them, and one or more
+    gave an answer."""
 
     LIMIT_REACHED = "limit_reached"
     """The timeout, `max_turns`, or a `ModelCallLimit` hook stopped the peers."""
@@ -51,16 +71,25 @@ class SwarmStatus(LowercaseStrEnum):
 class PeerResult:
     """Outcome of one peer.
 
-    A peer that the swarm stopped during its work has no `output` and no `error`.
+    A peer that the swarm stopped during its first run has no `output` and no
+    `error`.
     """
 
     output: object | None
-    """Final answer, or `None` when the peer did not finish or gave an empty one."""
+    """Last answer that is not empty, or `None` when the peer gave no such answer.
+
+    Only a run that completed gives an answer. If a run failed after its answer,
+    for example because its conversation was not saved, only `state` has the answer.
+
+    A peer that started again after an answer can have an answer and partial
+    work, when the swarm stopped its later run.
+    """
 
     error: BaseException | None
     """Exception that ended the peer's own run, if it failed.
 
-    A peer has an answer and an error when its cleanup failed after the answer.
+    A peer has an answer and an error when a later run failed after an earlier
+    answer.
     """
 
     state: RunState | None
@@ -91,172 +120,255 @@ class SwarmResult:
     """
 
 
-class PeerCapture(RunnerHooks):
-    """Keep the outcome of one peer, also when the swarm stops it.
-
-    Agents that the peer starts also use these hooks. Only the peer itself has
-    no parent task.
-    """
+class _Swarm:
+    """One swarm run. It ends one time, and only `end` ends it."""
 
     def __init__(self) -> None:
-        self.output: object | None = None
-        self.state: RunState | None = None
-        self.limit_reached = False
+        self._ending: asyncio.Future[tuple[SwarmStatus, BaseException | None]] = (
+            asyncio.get_running_loop().create_future()
+        )
 
-        # Failure that waits for `on_failure`, or that lost the peer.
-        self.failure: AgentRunError | None = None
+    @property
+    def has_ended(self) -> bool:
+        """Return whether the run has a reason to stop its peers."""
+        return self._ending.done()
+
+    @property
+    def ending(self) -> tuple[SwarmStatus, BaseException | None]:
+        """Return the reason and the error of the ended run."""
+        return self._ending.result()
+
+    def end(self, status: SwarmStatus, error: BaseException | None = None) -> None:
+        """End the run. The first reason is the reason of the run."""
+        if not self.has_ended:
+            self._ending.set_result((status, error))
+
+    async def wait_for_end(self, seconds: float) -> bool:
+        """Wait for the end of the run, and return whether it came in this time."""
+        await asyncio.wait({self._ending}, timeout=seconds)
+        return self.has_ended
+
+
+class _Phase(Enum):
+    """Phase of one peer."""
+
+    WORKING = auto()
+    """A run is open, or `on_failure` decides the next run."""
+
+    IDLE = auto()
+    """The last run gave an answer, and the peer waits for its next input."""
+
+    ENDED = auto()
+    """The peer has no next run: it failed, the caller lost it, or the swarm ended."""
+
+
+class Peer(RunnerHooks):
+    """One peer of a swarm: its agent, its phase, and the outcome of its runs."""
+
+    def __init__(self, descriptor: AgentDescriptor, create_agent: CreateAgent) -> None:
+        self._name = descriptor.name
+        self._agent = create_agent(descriptor, self)
+        self._phase = _Phase.WORKING
+
+        # An idle peer waits here for the input of its next run.
+        self._inbox: asyncio.Queue[RunInput] = asyncio.Queue()
+
+        # These values become the `PeerResult`.
+        self._output: object | None = None
+        self._error: BaseException | None = None
+        self._state: RunState | None = None
+
+    @property
+    def name(self) -> str:
+        """Return the name of the peer."""
+        return self._name
+
+    @property
+    def is_working(self) -> bool:
+        """Return whether the peer has an open run or waits for a decision."""
+        return self._phase is _Phase.WORKING
+
+    @property
+    def is_idle(self) -> bool:
+        """Return whether the peer gave its answer and waits for new input."""
+        return self._phase is _Phase.IDLE
+
+    def result(self) -> PeerResult:
+        """Return the outcome of the peer at this time."""
+        return PeerResult(output=self._output, error=self._error, state=self._state)
+
+    def wake(self, run_input: RunInput) -> None:
+        """Start the next run of an idle peer."""
+        self._phase = _Phase.WORKING
+        self._inbox.put_nowait(run_input)
+
+    async def run(
+        self, goal: RunInput, on_failure: OnFailure | None, swarm: _Swarm
+    ) -> None:
+        """Run the peer until it has no next run. The swarm cancels the task to stop it."""
+        run_input: RunInput | None = goal
+        try:
+            while run_input is not None and not swarm.has_ended:
+                self._error = None
+                run_input = await self._run_until_failure(run_input, on_failure, swarm)
+        except Exception as error:
+            # `on_failure` raised, or the agent failed outside a run. An error after
+            # the end of the swarm is only the result of the stop.
+            if not swarm.has_ended:
+                self._error = error
+                swarm.end(SwarmStatus.FAILED, error)
+        finally:
+            self._phase = _Phase.ENDED
+
+    async def _run_until_failure(
+        self, run_input: RunInput, on_failure: OnFailure | None, swarm: _Swarm
+    ) -> RunInput | None:
+        """Run the peer until a run fails, and return the input of the run after it."""
+        try:
+            await self._agent.run_until_stopped(
+                run_input, next_input=self._wait_for_input
+            )
+            return None
+        except AgentRunError as failure:
+            # The swarm can end during the decision, so keep the failure first.
+            self._state = failure.state
+            self._error = failure.cause
+
+            # At a limit, and without the function, the failure ends the swarm.
+            if isinstance(failure.cause, (MaxTurnsExceededError, ModelCallLimitError)):
+                swarm.end(SwarmStatus.LIMIT_REACHED, failure.cause)
+                return None
+            if on_failure is None:
+                swarm.end(SwarmStatus.FAILED, failure.cause)
+                return None
+
+            return await on_failure(self._name, failure)
+
+    async def _wait_for_input(self, result: RunResult) -> RunInput:
+        """Keep the outcome of a completed run, and wait for the next input."""
+        # An empty answer does not replace an earlier answer.
+        if result.final_output not in (None, ""):
+            self._output = result.final_output
+
+        self._state = result.run_state
+        self._phase = _Phase.IDLE
+
+        return await self._inbox.get()
+
+    # A run that the swarm stops raises no `AgentRunError` and has no result, so only
+    # these hooks get its conversation. Agents that the peer starts also use the
+    # hooks, and only they have a parent.
 
     async def on_agent_error(
         self, task: Task, state: RunState, error: BaseException
     ) -> None:
-        # A sub-agent's turn limit fails only that sub-agent. A shared call limit
-        # also rejects the peer's own next call.
-        if task.parent_task_id is not None:
-            return
-
-        self.limit_reached = isinstance(
-            error, (MaxTurnsExceededError, ModelCallLimitError)
-        )
-        self.state = state
+        if task.parent_task_id is None:
+            self._state = state
 
     async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
-        if result is None or task.parent_task_id is not None:
-            return
-
-        # The run can still fail after this answer, during its cleanup.
-        self.output = result.final_output
-        self.state = result.run_state
+        # The swarm can still stop the peer during the cleanup of this run.
+        if task.parent_task_id is None and result is not None:
+            self._state = result.run_state
 
 
 async def run_peers(
     goal: RunInput,
-    agents: Mapping[str, DefaultAgent],
-    captures: Mapping[str, PeerCapture],
+    peers: Sequence[Peer],
     *,
     timeout: float,
     on_failure: OnFailure | None,
+    new_inputs: NewInputs,
+    poll_interval: float,
 ) -> SwarmResult:
     """Run all peers on one goal at the same time, and stop them when the swarm ends.
 
+    A peer is idle after each answer. The swarm ends when all peers are idle or
+    lost and `new_inputs` finds nothing for them.
+
     Args:
         goal: Input of the first run of each peer.
-        agents: Peers by name.
-        captures: Hook of each peer by name. The agent must already use it.
-        timeout: Maximum time in seconds that the peers work.
+        peers: Peers with unique names. A peer runs in one swarm only.
+        timeout: Maximum time in seconds that the peers work or are idle.
         on_failure: Function that decides what a failed peer does next. `None`
             lets the first failure stop the swarm.
+        new_inputs: Function that finds the new input of idle peers.
+        poll_interval: Seconds between two calls of `new_inputs`.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
     """
-    # Wait until all peers stop, one failure stops the swarm, or the time is over.
-    runs = {
-        name: asyncio.create_task(
-            _run_peer(name, agent, captures[name], goal, on_failure)
-        )
-        for name, agent in agents.items()
-    }
+    swarm = _Swarm()
+    work = asyncio.create_task(_run_until_all_end(swarm, peers, goal, on_failure))
     try:
-        settled, active = await asyncio.wait(
-            runs.values(),
-            timeout=timeout,
-            return_when=asyncio.FIRST_EXCEPTION,
+        async with asyncio.timeout(timeout):
+            await _wake_idle_peers(swarm, peers, new_inputs, poll_interval)
+    except TimeoutError:
+        swarm.end(
+            SwarmStatus.LIMIT_REACHED,
+            TimeoutError(f"The swarm reached its timeout of {timeout} seconds."),
         )
     finally:
         # A peer owns its runtime, so its task ends only after its cleanup.
-        for run in runs.values():
-            run.cancel()
-        await asyncio.gather(*runs.values(), return_exceptions=True)
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
 
-    # A task raises only the failure that stops the swarm. An error of a peer that
-    # the swarm stopped is only the result of that stop.
-    raised = {
-        name: failure
-        for name, run in runs.items()
-        if run in settled
-        and not run.cancelled()
-        and (failure := run.exception()) is not None
-    }
-    results = {
-        name: _peer_result(capture, raised.get(name))
-        for name, capture in captures.items()
-    }
+    status, error = swarm.ending
 
-    # A failure explains why other peers were still active. If peers failed for
-    # different reasons, the cap is the least informative one.
-    error: BaseException | None = None
-    if raised:
-        cause = min(raised, key=lambda name: captures[name].limit_reached)
-        error = results[cause].error
-        status = (
-            SwarmStatus.LIMIT_REACHED
-            if captures[cause].limit_reached
-            else SwarmStatus.FAILED
-        )
-    elif active:
-        error = TimeoutError(f"The swarm reached its timeout of {timeout} seconds.")
-        status = SwarmStatus.LIMIT_REACHED
-    elif all(capture.failure is not None for capture in captures.values()):
-        # Each peer is lost. The error of the first peer is the error of the run.
-        error = next(iter(results.values())).error
-        status = SwarmStatus.FAILED
-    else:
-        status = SwarmStatus.COMPLETED
-
-    return SwarmResult(status=status, peers=results, error=error)
+    return SwarmResult(
+        status=status,
+        peers={peer.name: peer.result() for peer in peers},
+        error=error,
+    )
 
 
-async def _run_peer(
-    name: str,
-    agent: DefaultAgent,
-    capture: PeerCapture,
+async def _run_until_all_end(
+    swarm: _Swarm,
+    peers: Sequence[Peer],
     goal: RunInput,
     on_failure: OnFailure | None,
 ) -> None:
-    """Run one peer until it gives its answer or the caller loses it.
+    """Run all peers. An idle peer does not end, so they all end only as lost peers."""
+    # At a stop, this argument lets `gather` wait for the cleanup of each peer.
+    await asyncio.gather(
+        *(peer.run(goal, on_failure, swarm) for peer in peers), return_exceptions=True
+    )
 
-    The task raises only the failure that must stop the swarm.
+    # The error of the first peer is the error of the run.
+    swarm.end(SwarmStatus.FAILED, peers[0].result().error)
+
+
+async def _wake_idle_peers(
+    swarm: _Swarm,
+    peers: Sequence[Peer],
+    new_inputs: NewInputs,
+    poll_interval: float,
+) -> None:
+    """Give idle peers their new input until the swarm ends.
+
+    No peer can decide alone that the swarm has no more work, because another
+    peer can still make input for it. This loop decides it for all peers.
     """
-    run_input = goal
-    while True:
-        try:
-            await agent.run(run_input)
-            return
-        except AgentRunError as error:
-            # No hook gets a failure before the run starts or after the answer,
-            # so the run error is the source of the conversation.
-            capture.state = error.state
+    # The fixed time between two checks also limits how frequently a peer can
+    # start a run that gets no input and makes no model call.
+    while not await swarm.wait_for_end(poll_interval):
+        # Only a peer that works can make new input. Read who works before the
+        # check, so that the next check finds the input of a peer that stops
+        # during this one.
+        is_working = any(peer.is_working for peer in peers)
+        idle = {peer.name: peer for peer in peers if peer.is_idle}
+        new = await new_inputs(
+            {
+                name: state
+                for name, peer in idle.items()
+                if (state := peer.result().state) is not None
+            }
+        )
+        if new is None:
+            continue
 
-            # Without the function, and at a limit, the failure stops the swarm.
-            if on_failure is None or capture.limit_reached:
-                raise
+        for name, run_input in new.items():
+            idle[name].wake(run_input)
 
-            # The swarm can stop during the decision, so keep the failure first.
-            capture.failure = error
-            new_input = await on_failure(name, error)
-
-            # The peer is lost. The other peers continue.
-            if new_input is None:
-                return
-
-            capture.failure = None
-
-            # Only `error.state` has the answer of a run that failed after it.
-            # Another input starts a run on a conversation without that answer.
-            if not isinstance(new_input, RunState):
-                capture.output = None
-
-            run_input = new_input
-
-
-def _peer_result(capture: PeerCapture, raised: BaseException | None) -> PeerResult:
-    """Describe one ended peer; `raised` is the failure that stopped the swarm."""
-    failure = raised or capture.failure
-
-    # The result names the original error of the peer's run, not the delivery
-    # error around it. `_run_peer` keeps the state of that run error, so a run
-    # error that `on_failure` raised has a different state and does not change.
-    if isinstance(failure, AgentRunError) and failure.state is capture.state:
-        failure = failure.cause
-
-    return PeerResult(output=capture.output, error=failure, state=capture.state)
+        # No peer works and nothing is new, so no more input can come.
+        if not is_working and not new:
+            swarm.end(SwarmStatus.COMPLETED)

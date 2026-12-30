@@ -5,9 +5,11 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from agentlane_comms import Server
 from harness.tools_test_utils import (
@@ -62,6 +64,9 @@ from agentlane.topologies.communication import (
 )
 from agentlane.tracing import Span
 
+_run_swarm = partial(run_swarm, poll_interval=0.01)
+"""Run a swarm that checks its idle peers frequently, so that a test ends fast."""
+
 _CHANNELS = [
     Channel(name="findings", description="Verified results."),
     Channel(name="general"),
@@ -113,6 +118,12 @@ class _PeerModel(Model[ModelResponse]):
             {tool.name for tool in tools.normalized_tools} if tools else set()
         )
         return await self._scripts[name](len(requests) - 1)
+
+    def board(self, name: str) -> str:
+        """Return all updates that a peer has at its current step."""
+        contents = [str(item.get("content")) for item in self.requests[name][-1]]
+
+        return "\n".join(text for text in contents if text.startswith("<board_update>"))
 
 
 def _call(name: str, /, **arguments: object) -> ModelResponse:
@@ -205,7 +216,7 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     ]
 
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Explain the conflict.",
             peers,
             communication=_communication(client),
@@ -240,17 +251,15 @@ async def test_peers_work_at_the_same_time_and_share_messages(client: Client) ->
     assert "you get a <board_update> when there is something new" in system
     assert "No agent leads the others or sees their final answers." in system
     assert "Publish in out/peer-2." in system
+
+    # A mention starts a peer of this swarm again, so the text does not deny it.
+    assert "does not reply" not in system
     assert {"echo", "comms_post_message"} <= model.tool_names["peer-2"]
     assert DEFAULT_AGENT_TOOL_NAME not in model.tool_names["peer-2"]
 
 
 @pytest.mark.asyncio
 async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> None:
-    def board(name: str) -> str:
-        """Return all updates that a peer has at its current step."""
-        contents = [str(item.get("content")) for item in model.requests[name][-1]]
-        return "\n".join(text for text in contents if text.startswith("<board_update>"))
-
     async def peer_1(call: int) -> ModelResponse:
         # Open a channel for the issue, and ask one peer for help.
         if call == 0:
@@ -266,7 +275,7 @@ async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> No
             )
 
         # Work until the reply arrives, then tell the result to all peers.
-        if "B is in ug." not in board("peer-1"):
+        if "B is in ug." not in model.board("peer-1"):
             return _echo("other work")
         if "Conclusion" not in str(model.requests["peer-1"][-1]):
             return _call(
@@ -276,7 +285,7 @@ async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> No
 
     async def peer_2(call: int) -> ModelResponse:
         del call
-        updates = board("peer-2")
+        updates = model.board("peer-2")
         if "Conclusion: ug." in updates:
             return make_assistant_response("ug")
         if "Can you check B?" in updates and "B is in ug." not in str(
@@ -287,12 +296,12 @@ async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> No
 
     async def peer_3(call: int) -> ModelResponse:
         del call
-        if "Conclusion: ug." in board("peer-3"):
+        if "Conclusion: ug." in model.board("peer-3"):
             return make_assistant_response("ug")
         return _echo("other work")
 
     model = _PeerModel({"peer-1": peer_1, "peer-2": peer_2, "peer-3": peer_3})
-    result = await run_swarm(
+    result = await _run_swarm(
         "Compare the sources.",
         _peers(model, count=3),
         communication=_communication(client),
@@ -302,16 +311,229 @@ async def test_peers_discuss_an_issue_in_their_own_channel(client: Client) -> No
     assert [peer.output for peer in result.peers.values()] == ["ug"] * 3
 
     # The mention reached a peer that does not subscribe to the new channel.
-    asked = board("peer-2")
+    asked = model.board("peer-2")
     assert "<mentions>" in asked
     assert asked.count("Can you check B?") == 1
 
     # The third peer learned that the channel exists, but got no text from it.
     # The conclusion reached it through a channel of the setup.
-    informed = board("peer-3")
+    informed = model.board("peer-3")
     assert '<channel name="units" creator="peer-1">Is B in mg?</channel>' in informed
     assert "check B" not in informed and "B is in ug." not in informed
     assert "<subscribed_channels>" in informed
+
+
+@pytest.mark.asyncio
+async def test_mention_starts_an_idle_peer_again(client: Client) -> None:
+    async def knows_the_key(call: int) -> ModelResponse:
+        # The first answer comes before the question, and the second after it.
+        if call == 0:
+            return make_assistant_response("Part A is done.")
+        if call == 1:
+            return _call(
+                "comms_post_message",
+                channel="general",
+                body="The key is 7.",
+                mentions=["peer-2"],
+            )
+        return make_assistant_response("Part A is done. I gave the key to peer-2.")
+
+    async def asks_for_the_key(call: int) -> ModelResponse:
+        if call == 0:
+            # Ask only after the other peers gave their answers.
+            while not (model.requests["peer-1"] and model.requests["peer-3"]):
+                await asyncio.sleep(0)
+            return _call(
+                "comms_post_message",
+                channel="general",
+                body="What is the key?",
+                mentions=["peer-1"],
+            )
+        if "The key is 7." in model.board("peer-2"):
+            return make_assistant_response("The key is 7.")
+        return make_assistant_response("I wait for the key.")
+
+    model = _PeerModel(
+        {
+            "peer-1": knows_the_key,
+            "peer-2": asks_for_the_key,
+            "peer-3": _answer_at_once,
+        }
+    )
+    result = await _run_swarm(
+        "Find the key.",
+        _peers(model, count=3),
+        communication=_communication(client),
+        timeout=10,
+    )
+
+    # Each mentioned peer started again and gave a new answer.
+    assert result.status is SwarmStatus.COMPLETED
+    assert {name: peer.output for name, peer in result.peers.items()} == {
+        "peer-1": "Part A is done. I gave the key to peer-2.",
+        "peer-2": "The key is 7.",
+        "peer-3": "Early answer.",
+    }
+
+    # The new run continued the conversation, and got the question one time.
+    asked = model.requests["peer-1"][1]
+    assert asked[-2]["content"] == "Part A is done."
+    assert "<mentions>" in str(asked[-1]["content"])
+    assert str(asked).count("What is the key?") == 1
+
+    # The third peer follows the channel, but no message mentions it.
+    assert len(model.requests["peer-3"]) == 1
+
+
+class _FailMentionChecks(httpx.AsyncHTTPTransport):
+    """Lose the connection for 3 mention checks after the first posted message."""
+
+    posted = False
+    failures = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mentions" and self.posted and self.failures < 3:
+            self.failures += 1
+            raise httpx.ConnectError("private details", request=request)
+
+        self.posted = self.posted or request.url.path == "/messages"
+        return await super().handle_async_request(request)
+
+
+def _question_after_the_answer(peer_1: _Script) -> _PeerModel:
+    """Make two peers. The second one asks the first one after its first answer."""
+
+    async def asks(call: int) -> ModelResponse:
+        if call == 0:
+            while not model.requests["peer-1"]:
+                await asyncio.sleep(0)
+            return _call(
+                "comms_post_message",
+                channel="general",
+                body="What is the key?",
+                mentions=["peer-1"],
+            )
+        return make_assistant_response("Asked.")
+
+    model = _PeerModel({"peer-1": peer_1, "peer-2": asks})
+
+    return model
+
+
+async def _answers_the_question(call: int) -> ModelResponse:
+    return make_assistant_response(["Part A is done.", "The key is 7."][call])
+
+
+@pytest.mark.asyncio
+async def test_idle_peers_wait_when_the_server_does_not_answer(tmp_path: Path) -> None:
+    transport = _FailMentionChecks()
+    model = _question_after_the_answer(_answers_the_question)
+    async with Server(tmp_path / "failure.sqlite") as server:
+        async with Client(server.url, transport=transport) as client:
+            result = await _run_swarm(
+                "Find the key.",
+                _peers(model),
+                communication=_communication(client),
+                timeout=10,
+            )
+
+    # A check without an answer does not end the swarm. The mention arrives later.
+    assert transport.failures == 3
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.peers["peer-1"].output == "The key is 7."
+
+
+class _NoMentionRequest(httpx.AsyncHTTPTransport):
+    """Answer as a channel server that does not have the request for mentions."""
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mentions":
+            return httpx.Response(404)
+
+        return await super().handle_async_request(request)
+
+
+@pytest.mark.asyncio
+async def test_refused_mention_check_raises_its_error(tmp_path: Path) -> None:
+    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+    async with Server(tmp_path / "refused.sqlite") as server:
+        async with Client(server.url, transport=_NoMentionRequest()) as client:
+            with pytest.raises(Error) as raised:
+                await _run_swarm(
+                    "Find the key.",
+                    _peers(model),
+                    communication=_communication(client),
+                    timeout=10,
+                )
+
+    assert raised.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_peer_that_starts_again_counts_its_turns_from_zero(
+    client: Client,
+) -> None:
+    async def reads_and_answers(call: int) -> ModelResponse:
+        if call == 1:
+            return _call("comms_read_messages", channel="general")
+        return make_assistant_response("Part A is done." if call == 0 else "7.")
+
+    model = _question_after_the_answer(reads_and_answers)
+    result = await _run_swarm(
+        "Find the key.",
+        _peers(model),
+        communication=_communication(client),
+        max_turns=2,
+        timeout=10,
+    )
+
+    # The first run of the peer has 1 turn, and its later run has 2 turns.
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.peers["peer-1"].output == "7."
+
+
+@pytest.mark.asyncio
+async def test_call_limit_counts_all_runs_of_a_peer(client: Client) -> None:
+    model = _question_after_the_answer(_answers_the_question)
+    result = await _run_swarm(
+        "Find the key.",
+        _peers(model),
+        communication=_communication(client),
+        hooks=ModelCallLimit(3),
+        timeout=10,
+    )
+
+    # The peers need 4 calls, and one of them is in the later run of a peer.
+    assert result.status is SwarmStatus.LIMIT_REACHED
+    assert result.peers["peer-1"].output is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["continue", "new run"])
+async def test_mention_arrives_one_time_after_a_failed_later_run(
+    client: Client, decision: str
+) -> None:
+    async def fails_one_time(call: int) -> ModelResponse:
+        if call == 1:
+            raise RuntimeError("model down")
+        return make_assistant_response("Part A is done." if call == 0 else "7.")
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        del name
+        return error.state if decision == "continue" else "Try again."
+
+    model = _question_after_the_answer(fails_one_time)
+    result = await _run_swarm(
+        "Find the key.",
+        _peers(model),
+        communication=_communication(client),
+        on_failure=on_failure,
+        timeout=10,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.peers["peer-1"].output == "7."
+    assert str(model.requests["peer-1"][2]).count("What is the key?") == 1
 
 
 @pytest.mark.asyncio
@@ -324,7 +546,7 @@ async def test_mention_needs_the_name_of_a_peer(client: Client) -> None:
         return make_assistant_response("Done.")
 
     model = _PeerModel({"peer-1": mention_nobody, "peer-2": _answer_at_once})
-    await run_swarm("Answer.", _peers(model), communication=_communication(client))
+    await _run_swarm("Answer.", _peers(model), communication=_communication(client))
 
     assert "Known agents: peer-1, peer-2" in str(model.requests["peer-1"][1])
     assert await client.read_messages("general") == []
@@ -336,7 +558,7 @@ async def test_swarm_limits_the_size_of_an_update(client: Client) -> None:
     await client.post_message("general", author="peer-9", body="A long backlog.")
 
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
-    await run_swarm(
+    await _run_swarm(
         "Answer.",
         _peers(model),
         communication=_communication(client, max_update_chars=1),
@@ -365,7 +587,7 @@ async def test_shim_of_the_caller_sees_the_update(client: Client) -> None:
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
     peers = _peers(model)
     peers[0].shims = (ReadHistory(),)
-    await run_swarm("Answer.", peers, communication=_communication(client))
+    await _run_swarm("Answer.", peers, communication=_communication(client))
 
     # A compaction shim must count the update that the next request contains.
     assert "Sensor 4 lies." in seen[0]
@@ -379,7 +601,7 @@ async def test_long_peer_run_keeps_its_tools(client: Client) -> None:
         return make_assistant_response("Long answer.")
 
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": long_work})
-    result = await run_swarm(
+    result = await _run_swarm(
         "Work for a long time.", _peers(model), communication=_communication(client)
     )
 
@@ -400,7 +622,7 @@ async def test_model_call_cap_stops_the_swarm(client: Client) -> None:
 
     limit = ModelCallLimit(3)
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Use every call.",
             peers,
             communication=_communication(client),
@@ -429,7 +651,7 @@ async def test_turn_limit_stops_the_swarm(client: Client) -> None:
         return _echo(f"step {call}")
 
     model = _PeerModel({"peer-1": keep_working, "peer-2": keep_working})
-    result = await run_swarm(
+    result = await _run_swarm(
         "Work for a long time.",
         _peers(model),
         communication=_communication(client),
@@ -476,7 +698,7 @@ async def test_limit_of_a_handoff_target_stops_the_swarm(
             name="router", model=SequenceModel([_call("worker")]), handoffs=(target,)
         )
 
-    result = await run_swarm(
+    result = await _run_swarm(
         "Work for a long time.",
         _peers_with_handoff(target),
         communication=_communication(client),
@@ -513,7 +735,7 @@ async def test_turn_limit_of_a_sub_agent_is_not_the_limit_of_the_swarm(
     if not handoff:
         peers[0] = replace(worker, name="peer-1")
 
-    result = await run_swarm(
+    result = await _run_swarm(
         "Work with a helper.",
         peers,
         communication=_communication(client),
@@ -543,7 +765,7 @@ async def test_failed_peer_stops_the_others(client: Client) -> None:
 
     model = _PeerModel({"peer-1": fail, "peer-2": work_then_wait})
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Work together.", _peers(model), communication=_communication(client)
         ),
         timeout=10,
@@ -585,7 +807,7 @@ async def test_caller_continues_one_failed_peer_and_loses_another(
 
     model = _PeerModel({"peer-1": fail_one_time, "peer-2": fail})
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Work together.",
             _peers(model),
             communication=_communication(client),
@@ -660,7 +882,7 @@ async def test_provider_failure_is_not_reported_as_the_cap(client: Client) -> No
         )
     )
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Work together.",
             peers,
             communication=_communication(client),
@@ -675,7 +897,9 @@ async def test_provider_failure_is_not_reported_as_the_cap(client: Client) -> No
 
 
 @pytest.mark.asyncio
-async def test_failed_cleanup_keeps_the_answer(client: Client) -> None:
+async def test_answer_of_a_run_with_a_failed_cleanup_is_in_the_conversation(
+    client: Client,
+) -> None:
     class BrokenCleanup(Shim):
         @property
         def name(self) -> str:
@@ -689,15 +913,16 @@ async def test_failed_cleanup_keeps_the_answer(client: Client) -> None:
 
     peers = _peers(_PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once}))
     peers[0].shims = (BrokenCleanup(),)
-    result = await run_swarm("Answer.", peers, communication=_communication(client))
+    result = await _run_swarm("Answer.", peers, communication=_communication(client))
 
-    # The peer has an answer and an error, so neither can hide the other.
+    # Only a run that completed gives an answer.
     broken = result.peers["peer-1"]
     assert result.status is SwarmStatus.FAILED
     assert result.error is broken.error
     assert isinstance(broken.error, ExceptionGroup)
-    assert broken.output == "Early answer."
+    assert broken.output is None
     assert broken.state is not None
+    assert "Early answer." in str(broken.state.history)
 
 
 @pytest.mark.asyncio
@@ -731,7 +956,7 @@ async def test_failure_outside_the_run_has_the_original_error(
         peers[0].shims = (NoServer(),)
 
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Answer.",
             peers,
             communication=_communication(client),
@@ -754,7 +979,7 @@ async def test_new_swarm_continues_the_conversations(
 ) -> None:
     async def run(goal: str) -> _PeerModel:
         model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
-        result = await run_swarm(
+        result = await _run_swarm(
             goal,
             _peers(model),
             communication=_communication(client),
@@ -782,7 +1007,7 @@ async def test_peer_keeps_its_own_instructions(client: Client) -> None:
     peers = _peers(model)
     peers[0].instructions = "Keep {{ name }} as text."
     peers[1].instructions = PromptSpec(template=template, values={"source": "logs"})
-    await run_swarm("Answer.", peers, communication=_communication(client))
+    await _run_swarm("Answer.", peers, communication=_communication(client))
 
     # The caller's text follows the guide that names the peer.
     prompts = [str(model.requests[peer.name][0][0]["content"]) for peer in peers]
@@ -803,7 +1028,7 @@ async def test_timeout_keeps_answers_and_partial_work(client: Client) -> None:
 
     model = _PeerModel({"peer-1": _answer_at_once, "peer-2": work_then_wait})
     result = await asyncio.wait_for(
-        run_swarm(
+        _run_swarm(
             "Work together.",
             _peers(model),
             communication=_communication(client),
@@ -842,7 +1067,9 @@ async def test_caller_cancellation_stops_every_peer(client: Client) -> None:
     model = _PeerModel({name: hold(name) for name in ("peer-1", "peer-2")})
 
     run = asyncio.create_task(
-        run_swarm("Work together.", _peers(model), communication=_communication(client))
+        _run_swarm(
+            "Work together.", _peers(model), communication=_communication(client)
+        )
     )
     await asyncio.wait_for(all_active.wait(), timeout=10)
     run.cancel()
@@ -867,7 +1094,7 @@ async def test_channels_exist_before_the_first_model_call(client: Client) -> Non
         return await _answer_at_once(call)
 
     model = _PeerModel({"peer-1": look_for_channels, "peer-2": look_for_channels})
-    await run_swarm("Answer.", _peers(model), communication=_communication(client))
+    await _run_swarm("Answer.", _peers(model), communication=_communication(client))
 
     assert found == [_CHANNELS, _CHANNELS]
 
@@ -880,7 +1107,7 @@ async def test_failed_setup_starts_no_peer(tmp_path: Path) -> None:
 
     async with Client(url) as client:
         with pytest.raises(Error):
-            await run_swarm(
+            await _run_swarm(
                 "Answer.", _peers(model), communication=_communication(client)
             )
 
@@ -893,16 +1120,20 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
     peers = _peers(_PeerModel({}))
 
     with pytest.raises(ValueError, match="at least 2 peers"):
-        await run_swarm("Answer.", peers[:1], communication=_communication(client))
+        await _run_swarm("Answer.", peers[:1], communication=_communication(client))
     with pytest.raises(ValueError, match="unique"):
-        await run_swarm(
+        await _run_swarm(
             "Answer.", [peers[0], peers[0]], communication=_communication(client)
         )
     with pytest.raises(ValueError, match="at least 1 channel"):
         CommunicationConfig(client=client, channels=[])
     with pytest.raises(ValueError, match="timeout"):
-        await run_swarm(
+        await _run_swarm(
             "Answer.", peers, communication=_communication(client), timeout=0
+        )
+    with pytest.raises(ValueError, match="poll_interval"):
+        await run_swarm(
+            "Answer.", peers, communication=_communication(client), poll_interval=0
         )
     with pytest.raises(ValueError, match="at least 2 peers"):
         create_peer(peers[0], peers=peers[:1], communication=_communication(client))
@@ -924,6 +1155,9 @@ async def test_swarm_rejects_invalid_arguments(client: Client) -> None:
             peers=peers,
             communication=_communication(client),
         )
+
+    # The checks come before the channels, so the server has none.
+    assert await client.list_channels() == []
 
 
 @pytest.mark.asyncio
@@ -1005,6 +1239,7 @@ async def test_separate_peers_share_only_the_channel_server(tmp_path: Path) -> N
     assert (limit_1.calls, limit_2.calls) == (2, 14)
     system = str(model_2.requests["peer-2"][0][0]["content"])
     assert "- findings: Verified results.\n" in system
+    assert "An agent that finished its work does not reply." in system
     assert "Sensor 4 lies" in json.dumps(model_2.requests["peer-2"][-1])
 
 

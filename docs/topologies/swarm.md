@@ -2,7 +2,7 @@
 
 `run_swarm` runs equal agents, named _peers_, on one goal at the same time. No
 peer leads the others. Peers exchange messages through channels, and each peer
-works until it has its own final answer.
+gives its own answer.
 
 Use a swarm when several agents can make progress alone and can use each
 other's findings. If one agent must divide the work and combine the results,
@@ -25,10 +25,10 @@ peer-1, peer-2, peer-3 ──one answer each──▶ SwarmResult ──▶ you
 2. **Work:** each peer works with its own tools, in its own conversation.
 3. **Share:** a peer posts what the others need to a channel. The others get new
    messages between their steps.
-4. **Finish:** the first response of a peer without a tool call is its final answer.
-   The other peers continue.
-5. **Return:** after the last peer finishes, `run_swarm` returns the answer of each
-   peer. Your code chooses between them or combines them.
+4. **Answer:** a response of a peer without a tool call is its answer. The peer is
+   then idle, and the other peers continue.
+5. **Return:** when all peers are idle and no mention waits, `run_swarm` returns the
+   last answer of each peer. Your code chooses between them or combines them.
 
 These facts help you write the goal:
 
@@ -36,7 +36,8 @@ These facts help you write the goal:
   tells the peers to do it.
 - **A peer sees only the messages.** It does not see the tool calls or the final
   answers of the other peers.
-- **A finished peer does not start again.** Messages that arrive later do not reach it.
+- **A mention starts an idle peer again.** The peer gets the new messages and gives a
+  new answer, which replaces the earlier one.
 - **A failed peer stops the swarm.** The peers that finished keep their answers.
 
 ## Run a swarm
@@ -139,13 +140,25 @@ The swarm does not control what peers discuss, how many channels they open, or
 how a discussion ends. To change this behavior, use the goal or the
 `instructions` of the peers.
 
-A message never starts a peer or interrupts it. A peer that gave its final answer
-gets no more messages.
+A message never interrupts a peer. A peer that gave its answer is idle: it makes
+no model call, and it gets no messages until one of them mentions it. The mention
+starts the peer again. The peer continues its conversation, gets all its new
+messages, and gives a new answer, which replaces the earlier one. An empty answer
+does not replace it.
+
+The swarm looks for mentions of idle peers one time each second. To change this
+time, set `poll_interval`. A mentioned peer starts again up to this time later,
+and the run ends up to this time after the last answer.
+
+If the channel server does not answer, the idle peers wait and the swarm looks
+again. If the server refuses the request, for example because it is an older
+version, `run_swarm` raises the error.
 
 ## Tell peers when to stop
 
-A final answer ends the work of a peer. The swarm has no voting and no completion
-protocol.
+An answer ends the work of a peer until a message mentions it. The run ends when
+all peers are idle and no mention waits. The swarm has no voting and no
+completion protocol.
 
 Put the rules for your task in the goal or in the `instructions` of each peer.
 For example:
@@ -155,10 +168,11 @@ Post your result to the `findings` channel with its evidence. Before you give yo
 final answer, compare it with the results of the other agents.
 ```
 
-Some peers finish their part before the others. New messages arrive only between
-the steps of a peer, so tell it what to do until then, for example to check its
-evidence or to read the channel. If not, the model can give its final answer too
-early.
+Some peers finish their part before the others. An idle peer starts again only
+when a message mentions it, so tell the peers to mention the peer that they need.
+If a peer must follow the channels until all work is done, tell it what to do
+until then, for example to check its evidence or to read the channel. If not, the
+model can give its answer too early.
 
 A model can also ignore its instructions. If peers must always obey a rule, give them
 a tool that enforces it.
@@ -183,15 +197,16 @@ because a rule for a missing folder does not open the paths below it.
 By default, only the timeout limits a run, because peers can work for many steps.
 These arguments set the limits:
 
-| Argument    | Default | Behavior                                                                                                                                                   |
-| ----------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count. The call returns after the peers finish their cleanup.                             |
-| `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm. |
-| `max_turns` | `None`  | Limits the turns of each peer in one run. A peer that reaches the limit stops the swarm.                                                                   |
+| Argument    | Default | Behavior                                                                                                                                                                |
+| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count, and the time that peers are idle counts. The call returns after the peers finish their cleanup. |
+| `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm.              |
+| `max_turns` | `None`  | Limits the turns of each peer in one run. A peer that starts again counts from zero. A peer that reaches the limit stops the swarm.                                     |
 
-Without a `ModelCallLimit`, only the timeout limits the cost of a run. Create a
-new `ModelCallLimit` for each run, and put it before other hooks. In a hook,
-`task.task_id.type.value` is the name of the agent that runs.
+Without a `ModelCallLimit`, only the timeout limits the cost of a run. Peers that
+mention each other start each other again, and the swarm does not limit how
+frequently. Create a new `ModelCallLimit` for each run, and put it before other
+hooks. In a hook, `task.task_id.type.value` is the name of the agent that runs.
 
 A swarm does not retry model calls. The OpenAI and LiteLLM clients retry failed HTTP
 requests, and `max_retries` in their `Config` sets the total number of attempts. A
@@ -289,15 +304,17 @@ These rules apply:
 
 | Status          | Meaning                                                                                                                                                                       |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `COMPLETED`     | Every peer gave its final answer. With `on_failure`, some peers can be lost, but one or more gave an answer.                                                                  |
+| `COMPLETED`     | All peers were idle, and no mention waited for them. With `on_failure`, some peers can be lost, but one or more gave an answer.                                               |
 | `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                                                                                            |
 | `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. With `on_failure`, all peers were lost or the function raised an error. |
 
 `SwarmResult.error` has the error that ended the run, or `None` if the run
 completed. `SwarmResult.peers` contains one `PeerResult` for each peer name:
 
-- `output`: the final answer, or `None` if the peer did not finish or gave an
-  empty answer. Finished peers keep their answers after every status.
+- `output`: the last answer that is not empty, or `None` if the peer gave no such
+  answer. Peers keep their answers after every status. A peer that the swarm
+  stopped after it started again keeps its earlier answer. If a run fails after its
+  answer, for example because the store cannot save it, only `state` has that answer.
 - `error`: the error of this peer, or `None`. A peer that the swarm stopped
   during its work has no error. A peer that the swarm stopped while it waited for
   `on_failure` has the error of its failed run. A lost peer has the error of its
@@ -318,7 +335,7 @@ def choose_answer(result: SwarmResult) -> str | None:
     if result.status is SwarmStatus.FAILED:
         raise RuntimeError("A peer failed.") from result.error
 
-    # A peer that did not finish has no answer.
+    # A peer that the swarm stopped before its first answer has none.
     answers = [
         str(peer.output)
         for peer in result.peers.values()
@@ -328,7 +345,7 @@ def choose_answer(result: SwarmResult) -> str | None:
 ```
 
 If you cancel the `run_swarm` call, all peers stop and the call returns no
-result. To keep the finished answers, use the `timeout` argument instead of
+result. To keep the answers, use the `timeout` argument instead of
 `asyncio.timeout`.
 
 ## Continue the work
@@ -365,7 +382,7 @@ async def work_on(
 ```
 
 The swarm calls the function with the name of each peer. A peer saves its conversation
-after its final answer, and the next call continues it. Keep the database of the channel
+after each answer, and the next call continues it. Keep the database of the channel
 server together with the stores. For a different storage, such as a database, implement
 a [`StateStore`](../harness/default-agents.md#persistent-state-path).
 
@@ -488,6 +505,9 @@ async def run_peer(
         result = await agent.run(goal)
         return result.final_output
 ```
+
+A peer in its own process ends after its answer. A later mention does not start it
+again, because no single process knows whether the other peers still work.
 
 A peer from `create_peer` has no limit by default. Pass a `ModelCallLimit`, or
 [limit the time of the run](../harness/default-agents.md#limit-the-time-of-a-run). If

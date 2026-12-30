@@ -1,7 +1,8 @@
 """Connect one agent to the board of its task."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
+from agentlane.harness import RunState
 from agentlane.harness.shims import (
     BoundShim,
     DelegatingBoundShim,
@@ -87,8 +88,62 @@ class CommunicationShim(Shim):
             client=self._client,
             agent=self._agent,
             max_update_chars=self._max_update_chars,
-            position_key=f"{self.name}:{self._agent}:position",
+            position_key=_position_key(self._agent),
         )
+
+
+async def read_mentioned(
+    client: Client, states: Mapping[str, RunState]
+) -> set[str] | None:
+    """Return the agents that a message mentions after their last update.
+
+    The position of the last update comes from the conversation of each agent,
+    where its `CommunicationShim` keeps it. This function does not move it, so
+    the shim adds the same messages to the next run of the agent. One request
+    answers for all agents.
+
+    Args:
+        client: Open client for the channel server.
+        states: Conversation of each agent by name, after its last run.
+
+    Returns:
+        The names of the agents with a new mention, or `None` if the server did
+        not answer or failed.
+
+    Raises:
+        Error: If the server refuses the request.
+    """
+    seen = {
+        agent: _read_position(state, _position_key(agent)).message
+        for agent, state in states.items()
+    }
+    if not seen:
+        return set()
+
+    try:
+        last = await client.read_last_mentions(after=min(seen.values()))
+    except Error as error:
+        # A server that refuses the request also refuses it the next time. Only a
+        # request without an answer, or a failure of the server, can end later.
+        if error.status_code is not None and error.status_code < 500:
+            raise
+
+        return None
+
+    return {agent for agent, number in seen.items() if last.get(agent, 0) > number}
+
+
+def _read_position(state: RunState, key: str) -> Position:
+    """Read the position of the last update from the state of a run."""
+    # The run state holds only JSON values.
+    stored = state.shim_state.get(key, {})
+
+    return Position.model_validate(stored)
+
+
+def _position_key(agent: str) -> str:
+    """Name the place of an agent's position in the state of its run."""
+    return f"communication:{agent}:position"
 
 
 class _BoundCommunicationShim(DelegatingBoundShim):
@@ -113,9 +168,7 @@ class _BoundCommunicationShim(DelegatingBoundShim):
         """Add what is new to the end of the conversation."""
         await super().prepare_input(turn)
 
-        # The run state holds only JSON values.
-        stored = turn.run_state.shim_state.get(self._position_key, {})
-        position = Position.model_validate(stored)
+        position = _read_position(turn.run_state, self._position_key)
 
         # A board problem must not end the work of the agent. The position does
         # not move, so the next request asks for the same messages again.
