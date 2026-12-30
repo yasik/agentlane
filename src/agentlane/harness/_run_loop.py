@@ -378,21 +378,11 @@ class RunLoop:
         run_error: BaseException | None = None
         result: RunResult | None = None
 
-        # Open the model session before binding controls or starting the run.
+        # The cleanup also closes a session whose start did not finish.
         model_scope = AsyncExitStack()
         try:
             async with cancellation_scope(self._cancellation_token):
-                model = await model_scope.enter_async_context(self._model.open_run())
-
-            if self._stream is not None:
-                self._stream.bind_steering(model.steer)
-
-            # Notify hooks and shims before the first prepared turn.
-            await self._hooks.on_agent_start(self._agent, self._state)
-            if self._shims is not None:
-                async with cancellation_scope(self._cancellation_token):
-                    await self._shims.on_run_start(self._state, self._transient_state)
-            self._emit_snapshot(RunStateSnapshotBoundary.RUN_START)
+                model = await self._start(model_scope)
 
             # Join background tools before model and shim cleanup on every exit path.
             with agent_span(
@@ -420,6 +410,20 @@ class RunLoop:
         finally:
             await self._finish_run(model_scope, result, run_error)
 
+    async def _start(self, model_scope: AsyncExitStack) -> Model[ModelResponse]:
+        # Open the model session before binding controls or starting the run.
+        model = await model_scope.enter_async_context(self._model.open_run())
+        if self._stream is not None:
+            self._stream.bind_steering(model.steer)
+
+        # Notify hooks and shims before the first prepared turn.
+        await self._hooks.on_agent_start(self._agent, self._state)
+        if self._shims is not None:
+            await self._shims.on_run_start(self._state, self._transient_state)
+        self._emit_snapshot(RunStateSnapshotBoundary.RUN_START)
+
+        return model
+
     def _emit_snapshot(self, boundary: RunStateSnapshotBoundary) -> None:
         for emitter in self._event_emitters:
             emitter.state_snapshot(self._agent, boundary, self._state)
@@ -427,38 +431,37 @@ class RunLoop:
     async def _run_turns(
         self, model: Model[ModelResponse], span: Span[Any]
     ) -> RunResult:
-        turn = await self._prepare_turn()
-
-        # A run can fail after its answer, for example in its cleanup. If no shim added
-        # input, the next run returns that answer: the model has no more work, and many
-        # models reject a conversation that ends with their own answer. The check is
-        # before the request preparation, which can call a model to compact the history.
-        answer = _final_answer(self._state.responses, turn.history)
-        if answer is not None:
-            return self._result(answer.content)
-
         while True:
-            await self._prepare_request(turn)
+            # The token interrupts a turn until its response is complete. After
+            # that, tools and child agents get the token and stop by themselves,
+            # so that the run keeps the results that they return.
+            async with cancellation_scope(self._cancellation_token):
+                turn = await self._prepare_turn()
 
-            # Time the model call and keep its span as the parent for later tools.
-            model_span = generation_span(
-                parent=span, disabled=model.tracing.is_disabled()
-            )
-            response, completed = await self._call_model(model, turn, model_span)
+                # A run can fail after its answer, for example in its cleanup. If
+                # no shim added input, the next run returns that answer: the model
+                # has no more work, and many models reject a conversation that ends
+                # with their own answer. The check is before the request
+                # preparation, which can call a model to compact the history. An async
+                # tool that still runs can change the answer.
+                if self._inherited_turn is None and not self._has_pending_results():
+                    answer = _final_answer(self._state.responses, turn.history)
+                    if answer is not None:
+                        return self._result(answer.content)
+
+                await self._prepare_request(turn)
+
+                # Time the model call and keep its span as the parent for later tools.
+                model_span = generation_span(
+                    parent=span, disabled=model.tracing.is_disabled()
+                )
+                response, completed = await self._call_model(model, turn, model_span)
+
             result = await self._finish_turn(turn, response, completed, model_span)
             if result is not None:
                 return result
 
-            turn = await self._prepare_turn()
-
     async def _prepare_turn(self) -> PreparedTurn:
-        # A cancelled run must not prepare a turn.
-        if (
-            self._cancellation_token is not None
-            and self._cancellation_token.is_cancelled
-        ):
-            raise asyncio.CancelledError
-
         if (
             self._config.max_turns is not None
             and self._state.turn_count - self._run_start_turn >= self._config.max_turns
@@ -478,10 +481,9 @@ class RunLoop:
 
         # Let shims adjust the turn and add input to it.
         if self._shims is not None:
-            async with cancellation_scope(self._cancellation_token):
-                await self._shims.prepare_turn(
-                    turn, is_successor=self._inherited_turn is not None
-                )
+            await self._shims.prepare_turn(
+                turn, is_successor=self._inherited_turn is not None
+            )
 
         return turn
 
@@ -493,8 +495,7 @@ class RunLoop:
                 self._inherited_tools(self._inherited_turn.tools, turn.tools)
             )
         elif self._shims is not None:
-            async with cancellation_scope(self._cancellation_token):
-                await self._shims.prepare_request(turn)
+            await self._shims.prepare_request(turn)
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
@@ -544,31 +545,28 @@ class RunLoop:
         turn: PreparedTurn,
         model_span: Span[GenerationSpanData],
     ) -> tuple[ModelResponse, ModelStreamEvent]:
-        # One scope covers the request, the write of the turn, and the report. A
-        # cancellation before the write drops the turn. After the write, it keeps
-        # the turn and can only interrupt a report that waits.
-        async with cancellation_scope(self._cancellation_token):
-            # A successor already uses the accepted projection, including context
-            # that transforms added without persisting it. Do not rewrite or validate
-            # that input as if this were another request to the provider.
-            if self._inherited_turn is not None:
-                messages = self._request_messages
-            else:
-                messages = render_request_messages(turn.instructions, turn.history)
-                if self._shims is not None:
-                    messages = await self._shims.transform_messages(turn, messages)
-                self._request_messages = messages
+        # A successor already uses the accepted projection, including context
+        # that transforms added without persisting it. Do not rewrite or validate
+        # that input as if this were another request to the provider.
+        if self._inherited_turn is not None:
+            messages = self._request_messages
+        else:
+            messages = render_request_messages(turn.instructions, turn.history)
+            if self._shims is not None:
+                messages = await self._shims.transform_messages(turn, messages)
+            self._request_messages = messages
 
-            # The request is complete. This is the one place that writes a turn to
-            # the conversation.
-            self._state.apply(turn)
+        # The request is complete. This is the one place that writes a turn to
+        # the conversation, and a cancelled run must not write one.
+        self._raise_if_cancelled()
+        self._state.apply(turn)
 
-            self._emit_snapshot(RunStateSnapshotBoundary.TURN_PREPARED)
+        self._emit_snapshot(RunStateSnapshotBoundary.TURN_PREPARED)
 
-            # Shims learn of a prepared request only after the conversation has it,
-            # so a shim can then remove the input from its source.
-            if self._shims is not None and self._inherited_turn is None:
-                await self._shims.notify_request_prepared(turn, messages, None)
+        # Shims learn of a prepared request only after the conversation has it,
+        # so a shim can then remove the input from its source.
+        if self._shims is not None and self._inherited_turn is None:
+            await self._shims.notify_request_prepared(turn, messages, None)
 
         # Record the model round separately from the agent's tools and other work.
         with model_span:
@@ -621,6 +619,9 @@ class RunLoop:
         completed: ModelStreamEvent,
         span: Span[Any],
     ) -> RunResult | None:
+        # The model call is complete here, so an error of the hook cannot repeat it.
+        await self._hooks.on_llm_end(self._agent, response)
+
         # Retain the response and the tool catalog used by an automatic successor.
         self._state.add_response(response)
         self._inherited_turn = (
@@ -745,13 +746,9 @@ class RunLoop:
 
             case _NextStep.WAIT_FOR_TOOLS, _:
                 # Deliver outstanding results before accepting a final answer.
-                async with cancellation_scope(self._cancellation_token):
-                    messages = await _ready_tool_messages(
-                        self._pending_calls,
-                        completed.required_tool_call_ids,
-                    )
-
-                self._save_tool_messages(messages)
+                self._save_tool_messages(
+                    await self._wait_for_results(completed.required_tool_call_ids)
+                )
 
             case _NextStep.FINISH, _:
                 return self._result(message.content)
@@ -893,18 +890,23 @@ class RunLoop:
 
         # Wait for required results. With no outputs to send, wait for the next
         # tool result; otherwise collect only results that are already ready.
-        async with cancellation_scope(self._cancellation_token):
-            messages.extend(
-                await _ready_tool_messages(
-                    self._pending_calls,
-                    completed.required_tool_call_ids,
-                    wait=not messages,
-                )
+        messages.extend(
+            await self._wait_for_results(
+                completed.required_tool_call_ids, wait=not messages
             )
+        )
 
         # Commit tool outputs together before reporting the end of the round.
         self._save_tool_messages(messages)
         self._emit_snapshot(RunStateSnapshotBoundary.TOOL_ROUND_END)
+
+    async def _wait_for_results(
+        self, required_ids: tuple[str, ...], *, wait: bool = True
+    ) -> list[MessageDict]:
+        async with cancellation_scope(self._cancellation_token):
+            return await _ready_tool_messages(
+                self._pending_calls, required_ids, wait=wait
+            )
 
     def _keep_result(self, message: MessageDict) -> None:
         """Keep one tool result until its round is in the history."""
@@ -1070,8 +1072,7 @@ class RunLoop:
         except BaseException as exc:
             cleanup_errors.append(exc)
 
-        # Keep the run failure primary; raise cleanup errors only after a successful
-        # run.
+        # Keep the run failure primary. Only a successful run raises cleanup errors.
         if cleanup_errors:
             if run_error is None:
                 raise_cleanup_errors("Run cleanup failed.", cleanup_errors)
@@ -1123,23 +1124,28 @@ class RunLoop:
     ) -> ModelResponse:
         """Execute one single model attempt (no retry logic here)."""
 
+        await self._start_model_call(messages)
+
+        return await model(
+            provider_messages(messages),
+            extra_call_args=model_args,
+            schema=self._agent.schema,
+            tools=tools,
+            cancellation_token=self._cancellation_token,
+            parent_span=parent_span,
+        )
+
+    async def _start_model_call(self, messages: list[MessageDict]) -> None:
         await self._hooks.on_llm_start(self._agent, messages)
 
-        # Stop the call on token cancellation, also for a model that ignores
-        # the token it receives.
-        async with cancellation_scope(self._cancellation_token):
-            response = await model(
-                provider_messages(messages),
-                extra_call_args=model_args,
-                schema=self._agent.schema,
-                tools=tools,
-                cancellation_token=self._cancellation_token,
-                parent_span=parent_span,
-            )
+        # A scope cancels its work only one time, and a retry or a callback can
+        # catch that. A cancelled run must not call the model again.
+        self._raise_if_cancelled()
 
-        await self._hooks.on_llm_end(self._agent, response)
-
-        return response
+    def _raise_if_cancelled(self) -> None:
+        token = self._cancellation_token
+        if token is not None and token.is_cancelled:
+            raise asyncio.CancelledError
 
     async def _stream_model_call(
         self,
@@ -1159,11 +1165,8 @@ class RunLoop:
         """
         completed_event: ModelStreamEvent | None = None
 
-        await self._hooks.on_llm_start(self._agent, messages)
-        async with (
-            cancellation_scope(self._cancellation_token),
-            AsyncExitStack() as scope,
-        ):
+        await self._start_model_call(messages)
+        async with AsyncExitStack() as scope:
             stream = model.stream_response(
                 provider_messages(messages),
                 extra_call_args=model_args,
@@ -1226,10 +1229,7 @@ class RunLoop:
                 raw_response=None,
             )
 
-        response = completed_event.response
-        await self._hooks.on_llm_end(self._agent, response)
-
-        return response, completed_event
+        return completed_event.response, completed_event
 
     async def _execute_tool_calls(
         self,

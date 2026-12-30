@@ -308,11 +308,20 @@ When a token cancels a `DefaultAgent` run, `run(...)` and both streams raise an
 stream or cancel the task that waits for `run(...)`, you get
 `asyncio.CancelledError` itself. The agent does not keep the `RunState` of a
 cancelled run. The `AgentRunError` and the `on_agent_error` hook have the working state instead;
-see [Failed runs](./default-agents.md#failed-runs). Token
-cancellation stops an awaited model call in streamed and terminal runs, also
-when the `Model` client does not read its token. A blocking call in a worker
-thread is the exception; see
+see [Failed runs](./default-agents.md#failed-runs).
+
+The token interrupts the start of a run and each turn until the model response is
+complete. This includes the `on_agent_start` and `on_llm_start` hooks, the shims, and
+an awaited model call, also when the `Model` client does not read its token. A
+blocking call in a worker thread is the exception; see
 [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+
+After the response, the token does not interrupt the tools or the child agents of
+the turn. They get the token and stop by themselves, so the run keeps the results
+that they return. A tool that ignores the token delays the end of the run. The
+exception is an [async tool](../models/overview.md#steering-and-async-tools): the run
+cancels an async tool that is still active.
+
 Cancelling a run on a shared runtime leaves that runtime available for later
 runs. Shim cleanup finishes before the next delivery for the same agent starts.
 

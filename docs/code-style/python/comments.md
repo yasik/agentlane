@@ -58,8 +58,7 @@ turn = PreparedTurn(
 
 # Let shims adjust the turn before applying tool restrictions.
 if self._shims is not None:
-    async with cancellation_scope(self._cancellation_token):
-        await self._shims.prepare_turn(turn)
+    await self._shims.prepare_turn(turn)
 
 # Remove exhausted tools before the next model request.
 if turn.tools is not None:

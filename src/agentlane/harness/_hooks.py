@@ -87,6 +87,10 @@ class RunnerHooks:
     ) -> None:
         """Handle the end of one LLM request.
 
+        The harness calls this hook one time for each complete response. An
+        error of the hook ends the run and does not repeat the model call. The
+        cancellation token does not interrupt the hook.
+
         Args:
             task: Harness task or agent being executed.
             response: Canonical OpenAI-shaped model response.

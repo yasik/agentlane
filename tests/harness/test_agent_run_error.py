@@ -5,7 +5,7 @@ import gc
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -1292,6 +1292,67 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
     assert not model.calls
 
 
+def _stoppable_tool(entered: asyncio.Event) -> Tool[EchoArgs, str]:
+    """Return a tool that waits for the token and then returns what it has."""
+
+    async def wait(
+        args: EchoArgs,
+        cancellation_token: CancellationToken,
+        context: ToolExecutionContext,
+    ) -> str:
+        del args, context
+        entered.set()
+        await cancellation_token.wait_cancelled()
+        await asyncio.sleep(0)
+
+        return "partial output"
+
+    return Tool(name="slow", description="Slow.", args_model=EchoArgs, handler=wait)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_keeps_the_result_that_a_tool_returns() -> None:
+    entered = asyncio.Event()
+    model = _model("run", _call("slow"), make_assistant_response("must not run"))
+    tools = Tools(tools=[_stoppable_tool(entered)])
+    agent = DefaultAgent(descriptor=AgentDescriptor(name="w", model=model, tools=tools))
+
+    error = await _cancel_when_blocked(agent, entered)
+
+    result = cast(MessageDict, error.state.history[-1])
+    assert result["content"] == "partial output"
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "delegation"), [("run", "tool"), ("run", "handoff"), ("stream", "handoff")]
+)
+async def test_cancellation_reaches_the_tools_of_a_child(
+    mode: _Mode, delegation: str
+) -> None:
+    entered = asyncio.Event()
+    child_model = _model("run" if delegation == "tool" else mode, _call("slow"))
+    child = AgentDescriptor(
+        name="child", model=child_model, tools=Tools(tools=[_stoppable_tool(entered)])
+    )
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=_model(mode, _call("child")),
+            tools=Tools(tools=[child.as_tool()]) if delegation == "tool" else None,
+            handoffs=(child,) if delegation == "handoff" else None,
+        )
+    )
+
+    error = await _cancel_when_blocked(agent, entered, mode)
+
+    # The run has the conversation of a handoff target, but not of a helper.
+    if delegation == "handoff":
+        result = cast(MessageDict, error.state.history[-1])
+        assert result["content"] == "partial output"
+
+
 @pytest.mark.asyncio
 async def test_stream_controls_the_child_after_a_handoff() -> None:
     """Steering goes to the child, and the close of the stream stops its tools."""
@@ -1346,6 +1407,204 @@ async def test_stream_controls_the_child_after_a_handoff() -> None:
     await asyncio.wait_for(stopped.wait(), 1)
     with pytest.raises(asyncio.CancelledError):
         await stream.result()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_ends_the_wait_for_an_async_tool() -> None:
+    """The run waits for the result of an async tool that ignores the token."""
+
+    class AsyncCallModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent(
+                kind=ModelStreamEventKind.PROVIDER, async_tool_call=call
+            )
+            async for event in super().stream_response(messages, *args, **kwargs):
+                yield event
+
+    class BlockedTool(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: ToolCall) -> None:
+            del task, tool_call
+            entered.set()
+            await asyncio.Event().wait()
+
+    entered = asyncio.Event()
+    call = make_tool_call(tool_id="slow", name="echo", arguments='{"text":"x"}')
+    model = AsyncCallModel([make_assistant_response(None, tool_calls=[call])])
+    agent = _agent(model, hooks=BlockedTool())
+
+    error = await _cancel_when_blocked(agent, entered, "stream")
+
+    # The response is complete, and the call has an error as its result.
+    assert len(error.state.responses) == 1
+    assert _MISSING in str(error.state.history[-1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_in", ["on_agent_start", "on_llm_start"])
+async def test_cancellation_interrupts_a_hook_before_the_response(
+    blocked_in: str,
+) -> None:
+    class BlockedHook(RunnerHooks):
+        async def on_agent_start(self, task: Task, state: RunState) -> None:
+            del task, state
+            await self.block("on_agent_start")
+
+        async def on_llm_start(self, task: Task, messages: list[MessageDict]) -> None:
+            del task, messages
+            await self.block("on_llm_start")
+
+        async def block(self, callback: str) -> None:
+            if callback == blocked_in:
+                entered.set()
+                await asyncio.Event().wait()
+
+    entered = asyncio.Event()
+    model = _model("run", make_assistant_response("must not run"))
+
+    await _cancel_when_blocked(_agent(model, hooks=BlockedHook()), entered)
+
+    assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_cancellation_in_on_llm_end_keeps_the_response() -> None:
+    class CancellingHook(RunnerHooks):
+        async def on_llm_end(self, task: Task, response: ModelResponse) -> None:
+            del task, response
+            token.cancel()
+
+            # An open cancellation scope would interrupt this wait.
+            await asyncio.sleep(0.01)
+
+    token = CancellationToken()
+    model = _model("run", _call("echo"), make_assistant_response("must not run"))
+    agent = _agent(model, hooks=CancellingHook())
+
+    with pytest.raises(AgentRunError) as caught:
+        await _run(agent, "work", token=token)
+
+    assert len(caught.value.state.responses) == 1
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@_ALL_MODES
+async def test_error_in_on_llm_end_does_not_repeat_the_model_call(mode: _Mode) -> None:
+    class FailedHook(RunnerHooks):
+        async def on_llm_end(self, task: Task, response: ModelResponse) -> None:
+            del task, response
+            raise failure
+
+    failure = ConnectionError("audit log is down")
+    done = make_assistant_response("done")
+    model = _model(mode, done, done)
+    runner = Runner(max_attempts=2, is_retryable=lambda error: error is failure)
+
+    with pytest.raises(AgentRunError) as caught:
+        await _run(_agent(model, runner=runner, hooks=FailedHook()), "work", mode)
+
+    assert caught.value.cause is failure
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelled_run_does_not_retry_the_model_call() -> None:
+    """A client can report a cancelled request as an error that permits a retry."""
+
+    class ConvertingModel(SequenceModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            response = await super().get_response(*args, **kwargs)
+            if len(self.calls) == 1:
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    raise ConnectionError("request ended") from None
+
+            return response
+
+    entered = asyncio.Event()
+    model = ConvertingModel([make_assistant_response("must not return")] * 2)
+    runner = Runner(
+        max_attempts=2, is_retryable=lambda error: isinstance(error, ConnectionError)
+    )
+
+    # The limit includes the delay before a second attempt.
+    error = await _cancel_when_blocked(
+        _agent(model, runner=runner), entered, limit_seconds=10
+    )
+
+    assert isinstance(error.cause, asyncio.CancelledError)
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@_ALL_MODES
+async def test_hook_that_cancels_the_token_prevents_the_model_call(mode: _Mode) -> None:
+    class BudgetHook(RunnerHooks):
+        async def on_llm_start(self, task: Task, messages: list[MessageDict]) -> None:
+            del task, messages
+            token.cancel()
+
+    token = CancellationToken()
+    model = _model(mode, make_assistant_response("must not run"))
+
+    with pytest.raises(AgentRunError) as caught:
+        await _run(_agent(model, hooks=BudgetHook()), "work", mode, token)
+
+    assert isinstance(caught.value.cause, asyncio.CancelledError)
+    assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_interim_answer_does_not_end_a_run_with_an_active_async_tool() -> None:
+    """A provider can continue with a result that it already has."""
+
+    class InterimModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            if not self.calls:
+                for call in calls:
+                    yield ModelStreamEvent(
+                        kind=ModelStreamEventKind.PROVIDER, async_tool_call=call
+                    )
+            async for event in super().stream_response(messages, *args, **kwargs):
+                # The second answer needs only the result that the model has.
+                if len(self.calls) == 2:
+                    event.required_tool_call_ids = ("fast",)
+                if len(self.calls) == 3:
+                    release.set()
+                yield event
+
+    class HoldSlowTool(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: ToolCall) -> None:
+            del task
+            if tool_call.id == "slow":
+                await release.wait()
+
+    release = asyncio.Event()
+    calls = [
+        make_tool_call(tool_id=name, name="echo", arguments=f'{{"text":"{name}"}}')
+        for name in ("fast", "slow")
+    ]
+    model = InterimModel(
+        [
+            make_assistant_response(None, tool_calls=calls),
+            make_assistant_response("not ready"),
+            make_assistant_response("still not ready"),
+            make_assistant_response("ready"),
+        ]
+    )
+
+    result = await asyncio.wait_for(
+        _run(_agent(model, hooks=HoldSlowTool()), "work", "stream"), 2
+    )
+
+    assert result.final_output == "ready"
+    assert ("tool", "slow") in _contents(model.calls[3])
 
 
 @pytest.mark.asyncio
