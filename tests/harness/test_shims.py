@@ -559,7 +559,7 @@ async def test_bound_shim_manager_tracks_started_sessions_per_run_and_validates_
             ended.append(id(transient_state))
 
     with pytest.raises(ValueError, match="same length"):
-        BoundShimManager((BoundShim(),))
+        BoundShimManager((BoundShim(),), ())
 
     engine = SingleThreadedRuntimeEngine()
     agent = Agent(

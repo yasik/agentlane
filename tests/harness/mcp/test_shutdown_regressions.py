@@ -249,19 +249,17 @@ async def test_cancelled_run_cleanup_starts_every_shared_lease_release(
             RunState(instructions=None, history=[], responses=[]), context
         )
         leases = tuple(source.lease for source in bound.sources)
-        with pytest.raises(BaseExceptionGroup) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.create_task(cancel_at_cleanup_start())
-        assert len(caught.value.exceptions) == 1
-        assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
         assert bound.sources == ()
         for lease in leases:
             assert lease is not None
-            task = lease._release_task  # pyright: ignore[reportPrivateUsage]
             async with asyncio.timeout(0.5):
-                while task is None:
+                while not lease._released:  # pyright: ignore[reportPrivateUsage]
                     await asyncio.sleep(0)
-                    task = lease._release_task  # pyright: ignore[reportPrivateUsage]
-            await asyncio.wait_for(task, timeout=0.5)
+            task = lease._release_task  # pyright: ignore[reportPrivateUsage]
+            if task is not None:
+                await asyncio.wait_for(task, timeout=0.5)
             assert lease._released  # pyright: ignore[reportPrivateUsage]
             assert lease._entry.leases == 0  # pyright: ignore[reportPrivateUsage]
         assert not manager.closed

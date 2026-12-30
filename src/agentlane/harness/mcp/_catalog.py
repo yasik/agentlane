@@ -29,16 +29,24 @@ async def get_catalog(
                 if catalog is None:
                     catalog = await _discover_catalog(connection, operation)
                     connection.adopt_catalog(catalog)
+        except MCPAuthorizationError:
+            # Preserve authorization errors (including clean credential rotation)
+            # without rejecting a newer valid credential generation.
+            raise
         except Exception as exc:
             failure_kind = operation.failure_kind or exception_kind(exc)
-            if failure_kind == MCPFailureKind.AUTHORIZATION.value:
-                connection.authorization.reject()
+            if failure_kind is MCPFailureKind.AUTHORIZATION:
+                connection.authorization.reject(
+                    expected_generation=expected_authorization_generation
+                )
                 raise MCPAuthorizationError(
                     f"Authorization failed for MCP server {connection.server.name!r}."
                 ) from None
-            if failure_kind == MCPFailureKind.TRANSPORT.value:
+
+            if failure_kind is MCPFailureKind.TRANSPORT:
                 connection.fail()
                 raise ConnectionError("MCP discovery transport failed.") from None
+
             raise
 
     return catalog
@@ -59,18 +67,21 @@ async def _discover_catalog(
             tools, expires_at, generation = await _list_all_tools(connection, operation)
         except _AuthorizationChanged:
             continue
+
         filtered = tuple(
             item.redacted(connection.authorization.secrets)
             for item in tools
             if connection.server.tools.allows(item.name)
         )
         reject_normalized_collisions(connection.server.name, filtered)
+
         return MCPCatalog(
             tools=filtered,
             revision=revision,
             expires_at=expires_at,
             authorization_generation=generation,
         )
+
     raise MCPAuthorizationError(AUTHORIZATION_CHANGED_DURING_DISCOVERY)
 
 
@@ -85,6 +96,7 @@ async def _list_all_tools(
     uses_cache_hints = (
         connection.protocol_version in load_mcp_dependencies().modern_protocol_versions
     )
+
     while True:
         request_generation = connection.authorization.generation
         operation.begin_page()
@@ -93,6 +105,7 @@ async def _list_all_tools(
         )
         if operation.authorization_generation is not None:
             request_generation = operation.authorization_generation
+
         # The first page establishes the credentials actually sent. A provider
         # may select a new token between preflight and that first HTTP request.
         if connection.authorization.generation != request_generation or (
@@ -100,10 +113,12 @@ async def _list_all_tools(
             and request_generation != authorization_generation
         ):
             raise _AuthorizationChanged
+
         authorization_generation = request_generation
         ttl = connection.server.catalog_ttl_seconds
         if uses_cache_hints and result.ttl_ms is not None:
             ttl = min(ttl, max(0, result.ttl_ms) / 1000, 24 * 60 * 60)
+
         # Each page ages from receipt, including time spent waiting for later
         # pages. All catalogs stay private, even if a page permits public reuse.
         expires_at = min(expires_at, time.monotonic() + ttl)
@@ -111,8 +126,10 @@ async def _list_all_tools(
         cursor = result.next_cursor
         if cursor is None:
             return tuple(tools), expires_at, authorization_generation
+
         if cursor in seen_cursors:
             raise MCPDiscoveryError(
                 "MCP tool discovery returned a repeated page cursor."
             )
+
         seen_cursors.add(cursor)

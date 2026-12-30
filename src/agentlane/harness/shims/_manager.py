@@ -40,9 +40,9 @@ class BoundShimManager:
     def __init__(
         self,
         sessions: tuple[BoundShim, ...],
-        definitions: tuple[Shim, ...] = (),
+        definitions: tuple[Shim, ...] | None = None,
     ) -> None:
-        if len(sessions) != len(definitions):
+        if definitions is not None and len(sessions) != len(definitions):
             raise ValueError("`sessions` and `definitions` must have the same length.")
 
         self._sessions = sessions
@@ -239,6 +239,13 @@ class BoundShimManager:
                 all. A name can be in `allowed` but not in `names`, because the
                 parent used all its calls to that tool.
         """
+        if self._definitions is None:
+            if not self._sessions:
+                return ()
+            raise RuntimeError(
+                "BoundShimManager requires shim definitions to derive child shims."
+            )
+
         if allowed is not None:
             names &= allowed
 

@@ -74,7 +74,9 @@ async def test_http_discovery_lock_wait_times_out_without_cancelling_first_reque
             # Give the waiter a shorter budget after the first request starts.
             # Its timeout must not depend on the first request's deadline.
             monkeypatch.setattr(
-                connection, "server", replace(server, discovery_timeout_seconds=0.05)
+                connection,
+                "_server",
+                replace(server, discovery_timeout_seconds=0.05),
             )
             second = asyncio.create_task(lease.tools())
             try:
@@ -93,7 +95,7 @@ async def test_http_discovery_lock_wait_times_out_without_cancelling_first_reque
             finally:
                 second.cancel()
                 await asyncio.gather(second, return_exceptions=True)
-                monkeypatch.setattr(connection, "server", server)
+                monkeypatch.setattr(connection, "_server", server)
         finally:
             release.set()
             await asyncio.wait_for(
