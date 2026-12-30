@@ -2,12 +2,12 @@
 
 The lifecycle owns the per-agent run state and input queue. Its core
 responsibility is sequencing: when multiple inputs arrive for the same
-``AgentId``, only one run executes at a time. Each input runs in the task of its
+`AgentId`, only one run executes at a time. Each input runs in the task of its
 own caller or stream, so the end of one input does not affect the others.
 
 Key invariants maintained here:
 
-- **Single-writer**: only one runner invocation per ``AgentId`` at a time.
+- **Single-writer**: only one runner invocation per `AgentId` at a time.
 - **One owner**: the baseline is a frozen `RunState`, which does not
   change. Every runner turn works on a branch of it. After a successful
   return, the lifecycle freezes the state of that run, and it is the new
@@ -23,7 +23,7 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Protocol, Self, cast
+from typing import TYPE_CHECKING, Any, Protocol, Self
 
 from faker import Faker
 from pydantic import BaseModel
@@ -56,12 +56,10 @@ from ._handoff import (
 from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._run import (
     RunFailure,
-    RunHistoryItem,
     RunInput,
     RunInstructions,
     RunResult,
     RunState,
-    ShimState,
 )
 from ._stream import RunStream
 from ._task import Task
@@ -78,6 +76,7 @@ class _EmptyAgentToolArgs(BaseModel):
 
 
 _AGENT_NAME_FAKER = Faker()
+"""Shared Faker instance used to generate fallback adjective-noun agent names."""
 
 
 def _generated_agent_name() -> str:
@@ -255,15 +254,20 @@ class AgentTool(ToolSpec[Any]):
             description=tool_description,
             args_model=args_model,
         )
-        self.descriptor = descriptor
+        self._descriptor = descriptor
+
+    @property
+    def descriptor(self) -> AgentDescriptor:
+        """Return the delegated child agent descriptor."""
+        return self._descriptor
 
 
 class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
     """Declarative tool schema for one generic spawned helper agent.
 
-    The model sees one normal tool, typically named ``agent``. Its arguments
+    The model sees one normal tool, typically named `agent`. Its arguments
     define the delegated helper's name and task instruction. The runner
-    parses those arguments into ``DefaultAgentToolInput`` and sends the task
+    parses those arguments into `DefaultAgentToolInput` and sends the task
     instruction to the spawned child agent.
     """
 
@@ -283,16 +287,41 @@ class DefaultAgentTool(ToolSpec[DefaultAgentToolInput]):
             description=description,
             args_model=DefaultAgentToolInput,
         )
-        self.instructions = instructions
-        self.model = model
-        self.model_args = model_args
-        self.output_schema = output_schema
-        self.tools = tools
+        self._instructions = instructions
+        self._model = model
+        self._model_args = model_args
+        self._output_schema = output_schema
+        self._tools = tools
+
+    @property
+    def instructions(self) -> str | None:
+        """Return optional explicit helper instructions."""
+        return self._instructions
+
+    @property
+    def model(self) -> Model[ModelResponse] | None:
+        """Return optional explicit helper model."""
+        return self._model
+
+    @property
+    def model_args(self) -> dict[str, Any] | None:
+        """Return optional explicit helper model arguments."""
+        return self._model_args
+
+    @property
+    def output_schema(self) -> type[BaseModel] | OutputSchema[Any] | None:
+        """Return optional explicit helper output schema."""
+        return self._output_schema
+
+    @property
+    def tools(self) -> ToolConfig:
+        """Return the tool policy for spawned helpers."""
+        return self._tools
 
     def resolved_instructions(self) -> str:
         """Return instructions for one spawned helper invocation."""
-        if self.instructions is not None:
-            return self.instructions
+        if self._instructions is not None:
+            return self._instructions
 
         return default_agent_tool_instructions()
 
@@ -309,7 +338,12 @@ class HandoffTool(ToolSpec[DelegatedTaskInput]):
             ),
             args_model=DelegatedTaskInput,
         )
-        self.descriptor = descriptor
+        self._descriptor = descriptor
+
+    @property
+    def descriptor(self) -> AgentDescriptor:
+        """Return the handoff target descriptor."""
+        return self._descriptor
 
 
 class DefaultHandoffTool(ToolSpec[DelegatedTaskInput]):
@@ -321,7 +355,12 @@ class DefaultHandoffTool(ToolSpec[DelegatedTaskInput]):
             description=config.description,
             args_model=DelegatedTaskInput,
         )
-        self.config = config
+        self._config = config
+
+    @property
+    def config(self) -> DefaultHandoff:
+        """Return the generic handoff configuration."""
+        return self._config
 
 
 class LifecycleRunner[AgentT: Task](Protocol):
@@ -361,7 +400,7 @@ class AgentLifecycle[AgentT: Task]:
 
     The lifecycle coordinates two concerns:
 
-    1. **State ownership** — it holds the frozen ``RunState`` baseline and
+    1. **State ownership** — it holds the frozen `RunState` baseline and
        runs each runner turn on a branch of it.
     2. **Queueing** — while the agent runs, new inputs wait in FIFO order.
     """
@@ -398,7 +437,7 @@ class AgentLifecycle[AgentT: Task]:
     @property
     def pending_input_count(self) -> int:
         """Return the number of queued run inputs not yet started."""
-        return self._input_count - self._run_lock.locked()
+        return self._input_count - (1 if self._run_lock.locked() else 0)
 
     @property
     def run_state(self) -> RunState | None:
@@ -602,90 +641,8 @@ class AgentLifecycle[AgentT: Task]:
 
     def _next_state(self, run_input: RunInput) -> RunState:
         """Build the private working state for one input."""
-        return next_run_state(
+        return RunState.for_input(
             self._run_state,
             run_input,
             initial_instructions=self._descriptor.instructions,
         )
-
-
-def next_run_state(
-    current_state: RunState | None,
-    run_input: RunInput,
-    *,
-    initial_instructions: RunInstructions,
-) -> RunState:
-    """Build the next working state for one queued input.
-
-    The working state is a branch, so the run changes neither the baseline nor a
-    state of the caller.
-
-    Three cases:
-      1. ``RunState`` input + no baseline → resume from the provided state.
-      2. Plain input + no baseline → start a brand-new conversation.
-      3. Plain input + existing baseline → continue with new user input
-         appended to ``history``.
-
-    Resuming into an agent that already has a baseline is an error — the
-    caller should create a fresh agent instance instead.
-    """
-
-    # Case 1: resume from a serialized RunState
-    if isinstance(run_input, RunState):
-        if current_state is not None:
-            raise ValueError(
-                "Cannot resume a `RunState` when the agent already has persisted run state."
-            )
-
-        return run_input.branch()
-
-    # Case 2: first input — initialize a new conversation
-    if current_state is None:
-        return RunState(
-            instructions=initial_instructions,
-            history=_copied_run_input_items(run_input),
-            responses=[],
-            shim_state=ShimState(),
-        )
-
-    # Case 3: continuation — branch from the current baseline
-    next_state = current_state.branch()
-    next_state.append_history_items(_copied_run_input_items(run_input))
-
-    return next_state
-
-
-def _copied_run_input_items(
-    run_input: str | list[RunHistoryItem],
-) -> list[RunHistoryItem]:
-    """Return the items of one raw run input for a history.
-
-    A string is one item. This is the place where items enter a conversation
-    from the application, so each item of a list is copied. The application can
-    then use its own objects again.
-    """
-    if isinstance(run_input, str):
-        return [run_input]
-
-    return [cast(RunHistoryItem, _copied_input_value(item)) for item in run_input]
-
-
-def _copied_input_value(value: object) -> object:
-    """Copy the lists, mappings, and models of one input value.
-
-    Other values are shared. `copy.deepcopy` is not possible here, because an
-    item can be a `PromptSpec`, and a prompt template cannot be deep-copied.
-    """
-    if isinstance(value, list):
-        return [_copied_input_value(item) for item in cast(list[object], value)]
-
-    if isinstance(value, dict):
-        return {
-            key: _copied_input_value(item)
-            for key, item in cast(dict[str, object], value).items()
-        }
-
-    if isinstance(value, BaseModel):
-        return value.model_copy(deep=True)
-
-    return value

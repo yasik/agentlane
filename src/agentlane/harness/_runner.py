@@ -41,14 +41,14 @@ class Runner:
                 Each run of a conversation starts a new count. Agents that hand
                 off to each other in one run share its count.
             agent_max_depth: Inclusive process-local recursive depth cap for
-                generic spawned ``agent`` tool calls. A direct child has depth
+                generic spawned `agent` tool calls. A direct child has depth
                 1.
             agent_max_threads: Process-local live-agent cap for generic
-                spawned ``agent`` tool calls. When all slots are busy, a call
+                spawned `agent` tool calls. When all slots are busy, a call
                 from an agent that holds no slot waits for a free slot. A call
                 from a spawned agent returns a thread-limit result at once.
             is_retryable: Optional predicate for retry eligibility. Defaults
-                to the standard HTTP-status-code check in ``retry_on_errors``.
+                to the standard HTTP-status-code check in `retry_on_errors`.
         """
         if max_attempts < 1:
             raise ValueError("Runner.max_attempts must be at least 1.")

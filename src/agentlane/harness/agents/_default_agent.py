@@ -26,7 +26,7 @@ from .._errors import AgentRunError
 from .._events import RunEventStream
 from .._hooks import RunnerHooks
 from .._json_file_state_store import JsonFileStateStore
-from .._lifecycle import AgentDescriptor, next_run_state
+from .._lifecycle import AgentDescriptor
 from .._run import (
     RunFailure,
     RunInput,
@@ -500,7 +500,7 @@ class DefaultAgent(AgentBase):
                 # The runtime did not start the run, or it did not return the result.
                 state = runtime_agent.run_state
                 if state is None or state is initial_state:
-                    state = next_run_state(
+                    state = RunState.for_input(
                         initial_state,
                         input,
                         initial_instructions=self._descriptor.instructions,

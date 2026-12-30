@@ -92,11 +92,22 @@ class ModelStreamEventKind(enum.StrEnum):
     """Normalized event kinds emitted by streaming model clients."""
 
     PROVIDER = "provider"
+    """Provider-specific raw event carrying optional steering or async tool calls."""
+
     TEXT_DELTA = "text_delta"
+    """Incremental assistant text chunk."""
+
     TOOL_CALL_ARGUMENTS_DELTA = "tool_call_arguments_delta"
+    """Incremental JSON argument chunk for a streamed tool call."""
+
     REASONING = "reasoning"
+    """Incremental reasoning or thinking output from the model."""
+
     COMPLETED = "completed"
+    """Terminal stream event carrying the final `ModelResponse`."""
+
     ERROR = "error"
+    """Terminal error event emitted when the model stream fails."""
 
 
 def _serialize_stream_value(value: object) -> object:

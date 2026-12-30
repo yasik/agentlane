@@ -117,14 +117,17 @@ class PreparedTurn:
         added: set[str] = set()
         for tool in tools:
             if tool.name in self._unique_tool_names or (
-                require_unique_names and tool.name in existing | added
+                require_unique_names and (tool.name in existing or tool.name in added)
             ):
                 raise ToolNameCollisionError(
                     f"Tool name {tool.name!r} collides with another tool contribution."
                 )
             added.add(tool.name)
+
         self.tools = merge_tools(self.tools, tools)
-        self._contributed_tool_names.update(existing | added)
+
+        self._contributed_tool_names.update(existing)
+        self._contributed_tool_names.update(added)
         if require_unique_names:
             self._unique_tool_names.update(added)
 

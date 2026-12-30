@@ -1,6 +1,7 @@
 """Private shim-session manager for one bound harness agent."""
 
 from collections.abc import Sequence
+from contextlib import suppress
 from typing import Any, Self
 
 from agentlane.models import MessageDict, ModelResponse
@@ -167,10 +168,8 @@ class BoundShimManager:
 
         # These observers cannot change whether validation accepted the request.
         for session in self._sessions:
-            try:
+            with suppress(Exception):
                 await session.on_request_prepared(turn, messages, error)
-            except Exception as observer_error:
-                _ = observer_error
 
     async def on_model_response(
         self,

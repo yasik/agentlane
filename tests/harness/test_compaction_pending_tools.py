@@ -8,7 +8,12 @@ from typing import Any, cast
 
 import pytest
 
-from agentlane.harness import AgentDescriptor, AgentRunError, RunState
+from agentlane.harness import (
+    AgentDescriptor,
+    AgentRunError,
+    RunHistoryItem,
+    RunState,
+)
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
     CompactionReport,
@@ -196,11 +201,12 @@ async def test_compaction_preserves_pending_tool_until_result_delivery(
         "content": [{"type": "text", "text": "Keep this exact request. [t=2]"}],
     }
 
-    state = RunState(instructions="system", history=[request], responses=[])
-    if not oversized_tool_span:
-        state.insert_history_items(
-            0, [{"role": "assistant", "content": "Earlier evidence [t=40]"}]
-        )
+    initial_history: list[RunHistoryItem] = (
+        [request]
+        if oversized_tool_span
+        else [{"role": "assistant", "content": "Earlier evidence [t=40]"}, request]
+    )
+    state = RunState(instructions="system", history=initial_history, responses=[])
 
     # Consume every automatic response and settle the tool before request validation.
     try:

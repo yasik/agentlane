@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -66,7 +66,13 @@ from ._lifecycle import (
     HandoffTool,
 )
 from ._render import render_request_messages
-from ._run import RunHistoryItem, RunInput, RunResult, RunState
+from ._run import (
+    RunHistoryItem,
+    RunInput,
+    RunResult,
+    RunState,
+    steering_insert_offset,
+)
 from ._stream_base import BaseRunStream
 from .shims import PreparedTurn
 
@@ -204,19 +210,6 @@ class RunConfig:
 
     delegation: AgentDelegationState
     """Slots for spawned agents and the turn counts of handoffs."""
-
-
-def _steering_offset(history: Sequence[RunHistoryItem]) -> int:
-    """Place delivered steering before the tool results that resume a response."""
-    offset = len(history)
-    while (
-        offset
-        and isinstance(history[offset - 1], dict)
-        and cast(MessageDict, history[offset - 1]).get("role") == MessageRole.TOOL.value
-    ):
-        offset -= 1
-
-    return offset
 
 
 class RunLoop:
@@ -962,14 +955,12 @@ class RunLoop:
                 ):
                     # Queued steering precedes the tool outputs that resume the
                     # response.
-                    self._state.insert_history_items(
-                        _steering_offset(self._state.history), event.input_messages
-                    )
+                    self._state.insert_steering_messages(event.input_messages)
 
                     # Keep the accepted projection in sync too. This response
                     # may start another automatic successor after queued input
                     # was delivered on its explicit tool continuation.
-                    offset = _steering_offset(self._request_messages)
+                    offset = steering_insert_offset(self._request_messages)
                     self._request_messages = [
                         *self._request_messages[:offset],
                         *render_request_messages(None, event.input_messages),

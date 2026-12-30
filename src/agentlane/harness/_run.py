@@ -13,6 +13,7 @@ from pydantic import BaseModel, JsonValue
 
 from agentlane.models import (
     MessageDict,
+    MessageRole,
     ModelResponse,
     PromptSpec,
     is_ephemeral_message,
@@ -32,6 +33,7 @@ reaching for a private key. The value must be a list of strings.
 """
 
 
+@dataclass
 class ShimState(DefaultRunContext):
     """Persisted shim-owned state stored in one harness `RunState`.
 
@@ -44,6 +46,17 @@ class ShimState(DefaultRunContext):
     of each value, so do not keep a reference to a value and change it later.
     """
 
+    _frozen: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def frozen(self) -> bool:
+        """Return whether this shim state is frozen against further writes."""
+        return self._frozen
+
+    def freeze(self) -> None:
+        """Prevent further writes to this shim state."""
+        self._frozen = True
+
     def __eq__(self, other: object) -> bool:
         """Compare shim state by stored mapping contents."""
         if isinstance(other, DefaultRunContext):
@@ -53,9 +66,54 @@ class ShimState(DefaultRunContext):
             return self.context == dict(other_mapping)
         return NotImplemented
 
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._require_working()
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        self._require_working()
+        super().__delitem__(key)
+
+    def clear(self) -> None:
+        self._require_working()
+        super().clear()
+
+    async def increment(self, key: str, default: int = 0) -> int:
+        self._require_working()
+        return await super().increment(key, default)
+
+    async def set(self, key: str, value: Any) -> None:
+        self._require_working()
+        await super().set(key, value)
+
+    async def append_to_list(self, key: str, value: Any) -> list[Any]:
+        self._require_working()
+        return await super().append_to_list(key, value)
+
+    async def extend_list(self, key: str, values: list[Any]) -> list[Any]:
+        self._require_working()
+        return await super().extend_list(key, values)
+
+    async def append_if_unique(
+        self,
+        key: str,
+        value: Any,
+        key_fn: Callable[[Any], Any],
+    ) -> bool:
+        self._require_working()
+        return await super().append_if_unique(key, value, key_fn)
+
     def copy(self) -> Self:
-        """Return a shim state with its own copy of each value."""
+        """Return a working shim state with its own copy of each value."""
         return type(self)(context=deepcopy(self.context))
+
+    def _require_working(self) -> None:
+        """Reject writes to a frozen shim state."""
+        if self._frozen:
+            raise RuntimeError(
+                "A frozen run state does not change. "
+                "Call `branch()` to continue the conversation."
+            )
 
 
 def _empty_shim_state() -> ShimState:
@@ -82,6 +140,16 @@ The harness accepts a small set of structured item kinds:
 2. prior model responses,
 3. prompt specs,
 4. user-side content values that can be normalized into message content.
+"""
+
+
+type RunInput = str | list[RunHistoryItem] | RunState
+"""Public input accepted by the default harness agent.
+
+A plain `str` starts or continues a conversation with a single user
+message. A `list[RunHistoryItem]` provides a richer multi-item payload (e.g.
+a `PromptSpec` mixed with prior `ModelResponse` objects). A
+`RunState` resumes a previously persisted conversation wholesale.
 """
 
 
@@ -157,15 +225,63 @@ class RunState:
     `turn.turn_count == 1` to find the first turn.
     """
 
-    frozen: bool = field(
-        default=False, init=False, compare=False, metadata=OMIT_FROM_RECORD
+    _frozen: bool = field(
+        default=False, init=False, compare=False, repr=False, metadata=OMIT_FROM_RECORD
     )
-    """True after `freeze()`. A frozen state does not change.
+    """Internal phase flag; exposed read-only via `frozen`."""
 
-    This is the phase of the object, not a part of the conversation. Thus it is
-    not in a record or a snapshot, and two states with the same conversation are
-    equal.
-    """
+    @property
+    def frozen(self) -> bool:
+        """True after `freeze()`. A frozen state does not change.
+
+        This is the phase of the object, not a part of the conversation. Thus it
+        is not in a record or a snapshot, and two states with the same
+        conversation are equal.
+        """
+        return self._frozen
+
+    @classmethod
+    def for_input(
+        cls,
+        current_state: Self | None,
+        run_input: RunInput,
+        *,
+        initial_instructions: RunInstructions,
+    ) -> Self:
+        """Build the next working state for one queued input.
+
+        The working state is a branch, so the run changes neither the baseline
+        nor a state owned by the caller.
+
+        Three cases:
+          1. `RunState` input + no baseline -> resume from a branch of that state.
+          2. Plain input + no baseline -> start a brand-new conversation.
+          3. Plain input + existing baseline -> branch and append copied input.
+
+        Raises:
+            ValueError: If resuming a `RunState` when `current_state` is already set.
+        """
+        if isinstance(run_input, RunState):
+            if current_state is not None:
+                raise ValueError(
+                    "Cannot resume a `RunState` when the agent already has "
+                    "persisted run state."
+                )
+
+            return cast(Self, run_input.branch())
+
+        if current_state is None:
+            return cls(
+                instructions=initial_instructions,
+                history=_copied_run_input_items(run_input),
+                responses=[],
+                shim_state=ShimState(),
+            )
+
+        next_state = current_state.branch()
+        next_state.append_history_items(_copied_run_input_items(run_input))
+
+        return next_state
 
     @property
     def active_skill_names(self) -> tuple[str, ...]:
@@ -216,7 +332,7 @@ class RunState:
         A frozen state is returned as it is. For a working state, the result is a
         frozen branch, and this state does not change.
         """
-        if self.frozen:
+        if self._frozen:
             return self
 
         state = self.branch()
@@ -235,7 +351,8 @@ class RunState:
         self.instructions = turn.instructions
         self.history = list(turn.history)
         self.turn_count = turn.turn_count
-        self.shim_state.update(turn.shim_state_updates)
+        if turn.shim_state_updates:
+            self.shim_state.update(deepcopy(turn.shim_state_updates))
 
     def add_response(self, response: ModelResponse) -> None:
         """Keep the raw response of one model call."""
@@ -247,11 +364,10 @@ class RunState:
         self._require_working()
         self.history.extend(items)
 
-    def insert_history_items(
-        self, offset: int, items: Sequence[RunHistoryItem]
-    ) -> None:
-        """Add items to the history before the item at `offset`."""
+    def insert_steering_messages(self, items: Sequence[RunHistoryItem]) -> None:
+        """Insert delivered steering messages before trailing tool results."""
         self._require_working()
+        offset = steering_insert_offset(self.history)
         self.history[offset:offset] = items
 
     def drop_ephemeral_messages(self) -> None:
@@ -279,25 +395,16 @@ class RunState:
         same object.
         """
         self.drop_ephemeral_messages()
-        self.frozen = True
+        self.shim_state.freeze()
+        self._frozen = True
 
     def _require_working(self) -> None:
         """Reject a change to a frozen state."""
-        if self.frozen:
+        if self._frozen:
             raise RuntimeError(
                 "A frozen run state does not change. "
                 "Call `branch()` to continue the conversation."
             )
-
-
-type RunInput = str | list[RunHistoryItem] | RunState
-"""Public input accepted by the default harness agent.
-
-A plain `str` starts or continues a conversation with a single user
-message. A `list[RunHistoryItem]` provides a richer multi-item payload (e.g.
-a `PromptSpec` mixed with prior `ModelResponse` objects). A
-`RunState` resumes a previously persisted conversation wholesale.
-"""
 
 
 class RunResultRecord(TypedDict):
@@ -339,6 +446,9 @@ class RunResult:
 
     def with_state(self, state: RunState) -> Self:
         """Return this result with `state` as the state of the completed run."""
+        if self.run_state is state:
+            return self
+
         # A runner can return a subclass that has a different constructor.
         result = copy(self)
         result.run_state = state
@@ -374,3 +484,51 @@ class RunFailure:
 
     state: RunState
     """Conversation at the failure. A later run can continue it."""
+
+
+def steering_insert_offset(history: Sequence[RunHistoryItem]) -> int:
+    """Return the index immediately before any trailing tool result messages."""
+    offset = len(history)
+    while (
+        offset
+        and isinstance(history[offset - 1], dict)
+        and cast(MessageDict, history[offset - 1]).get("role") == MessageRole.TOOL.value
+    ):
+        offset -= 1
+
+    return offset
+
+
+def _copied_run_input_items(
+    run_input: str | list[RunHistoryItem],
+) -> list[RunHistoryItem]:
+    """Return the items of one raw run input for a history.
+
+    A string is one item. This is the boundary where items enter a conversation
+    from the application, so each item of a list is copied once.
+    """
+    if isinstance(run_input, str):
+        return [run_input]
+
+    return [cast(RunHistoryItem, _copied_input_value(item)) for item in run_input]
+
+
+def _copied_input_value(value: object) -> object:
+    """Copy the lists, mappings, and models of one input value.
+
+    Other values are shared. `copy.deepcopy` is not possible here, because an
+    item can be a `PromptSpec`, and a prompt template cannot be deep-copied.
+    """
+    if isinstance(value, list):
+        return [_copied_input_value(item) for item in cast(list[object], value)]
+
+    if isinstance(value, dict):
+        return {
+            key: _copied_input_value(item)
+            for key, item in cast(dict[str, object], value).items()
+        }
+
+    if isinstance(value, BaseModel):
+        return value.model_copy(deep=True)
+
+    return value

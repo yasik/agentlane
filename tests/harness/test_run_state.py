@@ -15,7 +15,6 @@ from agentlane.harness import (
     RunState,
     ShimState,
 )
-from agentlane.harness._lifecycle import next_run_state
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn
 from agentlane.messaging import AgentId, DeliveryOutcome
@@ -81,12 +80,13 @@ class _Note(BaseModel):
 
 _CHANGES: list[Callable[[RunState], None]] = [
     lambda state: state.append_history_items(["more"]),
-    lambda state: state.insert_history_items(0, ["more"]),
+    lambda state: state.insert_steering_messages(["more"]),
     lambda state: state.add_response(make_assistant_response("more")),
     lambda state: state.drop_ephemeral_messages(),
     lambda state: state.adopt(RunState(None, ["other"], [])),
     lambda state: state.apply(PreparedTurn(state.branch(), None, None)),
     lambda state: state.freeze(),
+    lambda state: state.shim_state.__setitem__("key", "value"),
 ]
 """One call of each method that changes a run state."""
 
@@ -170,13 +170,13 @@ def test_as_frozen_leaves_a_working_state_unchanged() -> None:
     assert (state.history, state.frozen) == (["task", note], False)
 
 
-def test_next_run_state_adds_copies_of_the_input_to_a_branch_of_the_state() -> None:
+def test_for_input_adds_copies_of_the_input_to_a_branch_of_the_state() -> None:
     current = RunState(instructions="System", history=["first"], responses=[])
     part = {"type": "text", "text": "second"}
     message = {"role": "user", "content": [part]}
     model = _Note(text="third")
 
-    state = next_run_state(current, [message, model], initial_instructions="System")
+    state = RunState.for_input(current, [message, model], initial_instructions="System")
     part["text"] = "changed later"
     message["role"] = "changed later"
     model.text = "changed later"
@@ -189,17 +189,31 @@ def test_next_run_state_adds_copies_of_the_input_to_a_branch_of_the_state() -> N
     assert current.history == ["first"]
 
 
-def test_next_run_state_shares_a_prompt_spec_of_the_input() -> None:
+def test_for_input_shares_a_prompt_spec_of_the_input() -> None:
     # A prompt template cannot be deep-copied, so the input copy must not try.
     spec = PromptSpec(
         template=PromptTemplate(user_template="Do {{ task }}."),
         values={"task": "x"},
     )
 
-    state = next_run_state(None, [spec, "more"], initial_instructions="System")
+    state = RunState.for_input(None, [spec, "more"], initial_instructions="System")
 
     assert state.history[0] is spec
     assert state.history[1] == "more"
+
+
+def test_apply_isolates_mutable_shim_state_updates_and_with_state_avoids_copy() -> None:
+    state = RunState(instructions="System", history=["task"], responses=[])
+    turn = PreparedTurn(state, None, None)
+    payload = {"items": [1]}
+    turn.set_shim_state("cursor", payload)
+    state.apply(turn)
+    payload["items"].append(2)
+
+    assert state.shim_state["cursor"] == {"items": [1]}
+
+    result = RunResult(final_output="ok", responses=[], turn_count=1, run_state=state)
+    assert result.with_state(state) is result
 
 
 @pytest.mark.asyncio

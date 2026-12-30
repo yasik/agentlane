@@ -334,7 +334,7 @@ class Agent(Task):
     ) -> object:
         """Handle one inbound list-based run input."""
         return await self._enqueue_input(
-            list(payload), cancellation_token=context.cancellation_token
+            payload, cancellation_token=context.cancellation_token
         )
 
     @on_message
