@@ -190,16 +190,16 @@ executor for one run of your model loop:
 executor = ToolExecutor(on_tool_end=on_tool_end)
 
 # After each model response, add its message to `messages`. Then run its calls.
-executor.ledger.add_calls(tool_calls)
-await executor.execute(executor.ledger.not_started(), tools=tools)
+executor.add_calls(tool_calls)
+await executor.execute(executor.not_started(), tools=tools)
 messages.extend(executor.take_results())
 ```
 
 `take_results()` drains the finished results in the order of the calls and formats them
 with the executor's [`ToolOutputAdapter`](../../src/agentlane/models/_tool_output_adapter.py).
-If `execute` raises, for example because a callback fails, call `executor.ledger.close()`
-to drain the remaining open calls with an interruption note for each unfinished call, and
-format each `ToolCallResult` with `result.to_message(adapter)`.
+If `execute` raises, for example because a callback fails, call `executor.close()` to
+drain the remaining open calls with an interruption note for each unfinished call, and
+format each `ToolCallResult` with `executor.format_result(result)`.
 
 ### Sync and async tools
 

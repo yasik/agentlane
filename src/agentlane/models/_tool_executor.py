@@ -21,7 +21,7 @@ from ..util import gather_or_cancel
 from ._exceptions import ModelBehaviorError
 from ._interface import MessageDict, ModelTracing, Tools
 from ._tool import Tool, ToolExecutionContext
-from ._tool_ledger import ToolCallLedger
+from ._tool_ledger import ClosedToolCalls, ToolCallLedger, ToolCallResult
 from ._tool_output_adapter import ChatCompletionsOutputAdapter, ToolOutputAdapter
 from ._tool_result import ToolError, ToolErrorKind, ToolFailure
 from ._types import ToolCall
@@ -131,9 +131,56 @@ class ToolExecutor:
         """Return the ledger that tracks tool calls for this executor."""
         return self._ledger
 
+    @property
+    def has_open_calls(self) -> bool:
+        """Return whether any tool call has not been drained into history."""
+        return self._ledger.has_open_calls
+
+    @property
+    def open_call_count(self) -> int:
+        """Return the number of open tool calls."""
+        return self._ledger.open_call_count
+
+    def remaining_tools(self, tools: Tools) -> Tools:
+        """Return `tools` with exhausted per-tool and round-trip limits removed."""
+        return tools.after_calls(
+            self._ledger.start_counts, round_trips=self._ledger.round_trips
+        )
+
+    def add_calls(self, calls: Sequence[ToolCall]) -> None:
+        """Record the tool calls of a model response that entered history."""
+        self._ledger.add_calls(calls)
+
+    def not_started(self) -> list[ToolCall]:
+        """Return the open calls that still wait for their start."""
+        return self._ledger.not_started()
+
+    def is_open(self, call: ToolCall) -> bool:
+        """Return whether `call` is open in the ledger without a drained result."""
+        return self._ledger.is_open(call)
+
+    def knows(self, call_ids: Collection[str]) -> bool:
+        """Return whether this run has seen every ID in `call_ids`."""
+        return self._ledger.knows(call_ids)
+
+    def record_result(
+        self, call: ToolCall, output: str, *, failed: bool = False
+    ) -> None:
+        """Record a call handled outside `execute()`, such as a handoff."""
+        self._ledger.start(call)
+        self._ledger.finish(call.id, output, failed=failed)
+
     def take_results(self) -> list[MessageDict]:
         """Drain finished call results from the ledger formatted for the provider."""
         return [result.to_message(self._adapter) for result in self._ledger.drain()]
+
+    def close(self) -> ClosedToolCalls:
+        """Drain all remaining open calls with interruption notes for unfinished ones."""
+        return self._ledger.close()
+
+    def format_result(self, result: ToolCallResult) -> MessageDict:
+        """Format one drained `ToolCallResult` with this executor's adapter."""
+        return result.to_message(self._adapter)
 
     async def execute(
         self,

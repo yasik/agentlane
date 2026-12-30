@@ -12,7 +12,6 @@ from strenum import LowercaseStrEnum
 
 from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import (
-    ChatCompletionsOutputAdapter,
     MessageDict,
     MessageRole,
     Model,
@@ -24,7 +23,6 @@ from agentlane.models import (
     RunErrorDetails,
     Tool,
     ToolCall,
-    ToolCallLedger,
     ToolChoice,
     ToolExecutionContext,
     ToolExecutor,
@@ -252,14 +250,8 @@ class RunLoop:
         # of its parent.
         self._event_emitters = run_event_emitters(hooks)
 
-        # Keep the tool calls and the context of the shims local to this run. The
-        # executor runs the calls and records each step in the ledger.
-        self._adapter = ChatCompletionsOutputAdapter()
-        self._calls = ToolCallLedger()
-        self._tool_round_trips = 0
+        # The executor owns the full tool-call lifecycle for this run.
         self._executor = ToolExecutor(
-            self._calls,
-            adapter=self._adapter,
             cancellation_token=cancellation_token,
             on_tool_start=partial(hooks.on_tool_call_start, agent),
             on_tool_end=partial(hooks.on_tool_call_end, agent),
@@ -377,7 +369,7 @@ class RunLoop:
         """Return the saved final answer if the model has no new work to do."""
         if (
             self._inherited_turn is not None
-            or self._calls.has_open_calls
+            or self._executor.has_open_calls
             or not self._state.responses
         ):
             return None
@@ -398,16 +390,10 @@ class RunLoop:
 
         return self._result(message.content)
 
-    def _remaining_tools(self, tools: Tools) -> Tools:
-        """Return `tools` with exhausted per-tool and round-trip limits removed."""
-        return tools.after_calls(
-            self._calls.start_counts, round_trips=self._tool_round_trips
-        )
-
     async def _finish_tool_round(self, completed: ModelStreamEvent) -> None:
         """Give the results of the last response to the conversation."""
         # A successor of the provider already runs without these results.
-        if self._inherited_turn is not None or not self._calls.has_open_calls:
+        if self._inherited_turn is not None or not self._executor.has_open_calls:
             return
 
         # Wait for the results that the model requires. Without a result to deliver,
@@ -463,7 +449,7 @@ class RunLoop:
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
-            turn.replace_tools(self._remaining_tools(turn.tools))
+            turn.replace_tools(self._executor.remaining_tools(turn.tools))
 
         # Classify this task's delegation events against its final tool catalog.
         if self._event_emitters:
@@ -587,7 +573,7 @@ class RunLoop:
             await self._shims.on_input_messages(self._state, completed.input_messages)
 
         # A steered response can need results that the run does not know.
-        if not self._calls.knows(completed.required_tool_call_ids):
+        if not self._executor.knows(completed.required_tool_call_ids):
             raise ModelBehaviorError(
                 "Steering requires an unknown tool result.",
                 RunErrorDetails(raw_response=response),
@@ -595,7 +581,7 @@ class RunLoop:
 
         if automatic:
             # The server already started the successor; do not submit it again.
-            if self._calls.not_started():
+            if self._executor.not_started():
                 raise ModelBehaviorError(
                     "Automatic successor skipped required tool results.",
                     RunErrorDetails(raw_response=response),
@@ -604,26 +590,43 @@ class RunLoop:
             return None
 
         # Finish only after the current calls and outstanding results are handled.
-        calls = self._calls.not_started()
+        calls = self._executor.not_started()
         if calls:
             return await self._run_tools(calls, turn.tools, completed, response, span)
-        if self._calls.has_open_calls:
+        if self._executor.has_open_calls:
             return None
 
         return self._result(response.choices[0].message.content)
 
     def _save_response(self, response: ModelResponse, *, automatic: bool) -> None:
         """Write a complete response and its steering input to the conversation."""
-        tool_calls = _validated_response_tool_calls(response)
+        if not response.choices:
+            raise ModelBehaviorError(
+                MISSING_MODEL_CHOICE, RunErrorDetails(raw_response=response)
+            )
+
+        message = response.choices[0].message
+        if message.role != MessageRole.ASSISTANT.value:
+            raise ModelBehaviorError(
+                "Runner expected the first model choice to be an assistant message.",
+                RunErrorDetails(raw_response=response),
+            )
+
+        tool_calls: list[ToolCall] = []
+        for call in message.tool_calls or []:
+            if not isinstance(call, ToolCall):
+                raise ModelBehaviorError(
+                    "Runner received a tool call that is not a function call.",
+                    RunErrorDetails(raw_response=response),
+                )
+            tool_calls.append(call)
+
         try:
-            self._calls.add_calls(tool_calls)
+            self._executor.add_calls(tool_calls)
         except ModelBehaviorError as exc:
             raise ModelBehaviorError(
                 str(exc), RunErrorDetails(raw_response=response)
             ) from exc
-
-        if tool_calls:
-            self._tool_round_trips += 1
 
         items: list[RunHistoryItem] = [response, *self._unsaved_input]
         self._state.append_history_items(items)
@@ -718,7 +721,7 @@ class RunLoop:
                     "Cannot hand off while steering continuation is pending.",
                     RunErrorDetails(raw_response=response),
                 )
-            if self._calls.open_call_count > 1:
+            if self._executor.open_call_count > 1:
                 raise ModelBehaviorError(
                     "Runner received a handoff together with additional tool calls. "
                     "First-class handoff must be the only open tool call.",
@@ -766,11 +769,13 @@ class RunLoop:
     ) -> None:
         """Start a call while the model continues its response."""
         # Stream replay must not start the same tool call twice.
-        if self._calls.is_open(call):
+        if self._executor.is_open(call):
             return
 
         # Resolve the handler from this turn so current permissions still apply.
-        tools = None if turn.tools is None else self._remaining_tools(turn.tools)
+        tools = (
+            None if turn.tools is None else self._executor.remaining_tools(turn.tools)
+        )
         if (
             tools is None
             or tools.tool_choice == ToolChoice.NONE.value
@@ -790,9 +795,9 @@ class RunLoop:
         # the same history that the lifecycle keeps.
         self._state.drop_ephemeral_messages()
         if run_error is not None:
-            closed = self._calls.close()
+            closed = self._executor.close()
             items: list[RunHistoryItem] = [
-                entry.to_message(self._adapter) for entry in closed.recorded
+                self._executor.format_result(entry) for entry in closed.recorded
             ]
             if closed.unrecorded:
                 items.append(
@@ -805,7 +810,7 @@ class RunLoop:
                     }
                 )
                 items.extend(
-                    entry.to_message(self._adapter) for entry in closed.unrecorded
+                    self._executor.format_result(entry) for entry in closed.unrecorded
                 )
             items.extend(self._unsaved_input)
             if items:
@@ -1007,13 +1012,12 @@ class RunLoop:
         Without one, the child runs to completion via runtime messaging. Wrong
         arguments do not transfer control: the model gets the error and continues.
         """
-        self._calls.start(handoff_call)
         try:
             parsed_input = tool_definition.parse_arguments(
                 handoff_call.function.arguments
             )
         except ModelBehaviorError as exc:
-            self._calls.finish(handoff_call.id, str(exc), failed=True)
+            self._executor.record_result(handoff_call, str(exc), failed=True)
             return None
 
         await self._hooks.on_tool_call_start(self._agent, handoff_call)
@@ -1048,8 +1052,8 @@ class RunLoop:
 
         # The next agent sees why control moved: it gets the call of this agent, an
         # acknowledgement as its result, and the task.
-        self._calls.finish(
-            handoff_call.id, default_handoff_tool_result(tool_definition.name)
+        self._executor.record_result(
+            handoff_call, default_handoff_tool_result(tool_definition.name)
         )
         transferred_state.append_history_items(
             [
@@ -1214,29 +1218,3 @@ class RunLoop:
             # Wait for the child's cleanup so `child.run_failure` and `child.run_state`
             # are settled before `_hand_off` adopts the child's conversation.
             await child_stream.wait_closed()
-
-
-def _validated_response_tool_calls(response: ModelResponse) -> list[ToolCall]:
-    """Validate response shape and return its function tool calls."""
-    if not response.choices:
-        raise ModelBehaviorError(
-            MISSING_MODEL_CHOICE, RunErrorDetails(raw_response=response)
-        )
-
-    message = response.choices[0].message
-    if message.role != MessageRole.ASSISTANT.value:
-        raise ModelBehaviorError(
-            "Runner expected the first model choice to be an assistant message.",
-            RunErrorDetails(raw_response=response),
-        )
-
-    tool_calls: list[ToolCall] = []
-    for call in message.tool_calls or []:
-        if not isinstance(call, ToolCall):
-            raise ModelBehaviorError(
-                "Runner received a tool call that is not a function call.",
-                RunErrorDetails(raw_response=response),
-            )
-        tool_calls.append(call)
-
-    return tool_calls

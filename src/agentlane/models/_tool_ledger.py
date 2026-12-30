@@ -110,6 +110,7 @@ class ToolCallLedger:
         self._finished_count = 0
         self._known_ids: set[str] = set()
         self._starts: Counter[str] = Counter()
+        self._round_trips = 0
 
     @property
     def has_open_calls(self) -> bool:
@@ -130,6 +131,11 @@ class ToolCallLedger:
     def start_counts(self) -> Mapping[str, int]:
         """Return a read-only view of how many times each tool name started."""
         return MappingProxyType(self._starts)
+
+    @property
+    def round_trips(self) -> int:
+        """Return the number of model responses that requested tool calls."""
+        return self._round_trips
 
     def open_calls(self) -> list[ToolCall]:
         """Return the calls whose result is not in the history, in order."""
@@ -189,6 +195,9 @@ class ToolCallLedger:
                 self._known_ids.add(call.id)
 
             entry.in_history = True
+
+        if calls:
+            self._round_trips += 1
 
     def start(self, call: ToolCall) -> None:
         """Record and count the start of one call.

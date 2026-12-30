@@ -59,6 +59,7 @@ def test_drain_returns_results_in_call_order_and_drops_saved_entries() -> None:
     assert not ledger.drain()
     assert ledger.knows(["first", "second"])
     assert ledger.start_counts == {"echo": 2}
+    assert ledger.round_trips == 1
 
 
 def test_drained_call_id_starts_a_new_call() -> None:
