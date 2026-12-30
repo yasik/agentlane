@@ -325,60 +325,38 @@ cancels an async tool that is still active.
 Cancelling a run on a shared runtime leaves that runtime available for later
 runs. Shim cleanup finishes before the next delivery for the same agent starts.
 
-`run_events(...)` and `run_stream(...)` both return a stream handle that
-exposes `aclose()` (inherited from the shared
-[`BaseRunStream`](../../src/agentlane/harness/_stream_base.py)). The
-cancellation contract is:
+### Close a stream
 
-1. **`aclose()` stops the underlying run.** A stream of `DefaultAgent` or
-   `Agent` has its own cancellation token. `aclose()` cancels that token, which
-   stops the provider request in progress. This occurs with and without a
-   `cancellation_token` from you. `aclose()` does not cancel your token, so
-   other work that uses your token continues. A stream from a direct
-   `Runner.run_stream(...)` or `Runner.run_events(...)` call uses your token
-   itself: `aclose()` cancels it. Without a token, such a stream has no token to
-   cancel. In each case, `aclose()` also runs the cleanup callbacks of the
-   stream (it cancels the internal run task and any approval-forwarding task)
-   and ends the iterator. The cancellation of the run task stops an awaited
-   provider call. A blocking call in a worker thread continues; see
-   [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
-
-2. **Cancelling the consuming task does not close the stream.** If you iterate
-   the stream from a task and cancel that task, the `CancelledError` unwinds
-   your `async for`, but it does not call `aclose()` for you. The underlying run
-   task and provider request keep going until they finish or are cancelled
-   another way. To stop the run when a consumer goes away, call `aclose()`
-   explicitly — typically in a `finally` around the consumption loop, or by
-   cancelling the same `cancellation_token` you handed to `run_events(...)`.
-
-3. **`result()` must be retrieved after `aclose()`.** `aclose()` fails the
-   stream's result future with `asyncio.CancelledError`. If the run failed
-   before the closure, the future has the error of that failure instead. For a
-   `DefaultAgent`, that error is an `AgentRunError`. For an `Agent` or a direct
-   `Runner` call, it is the original error. Await `result()` and suppress these
-   errors after closing, so that asyncio does not log a "Future exception was
-   never retrieved" warning. The iteration raises the error of the failure when
-   it gets to it, so a loop that reads the full stream does not lose it. The
-   shared
-   `close_stream_callback` / `_close_stream` helpers in `_stream_base.py` follow
-   this close-then-drain pattern.
-
-The recommended host pattern is to own the `cancellation_token`, pass it into
-`run_events(...)`, consume the stream in a `try`/`finally`, and call
-`await stream.aclose()` in the `finally` so a dying consumer always stops the
-provider-side request:
+`run_events(...)` and `run_stream(...)` return a stream. Use it in an `async with`
+block, so that the run stops when your code leaves the block:
 
 ```python
-token = CancellationToken()
-stream = await agent.run_events(prompt, cancellation_token=token)
-try:
+stream = await agent.run_events(prompt)
+async with stream:
     async for event in stream:
         handle(event)
-finally:
-    await stream.aclose()
-    with contextlib.suppress(asyncio.CancelledError, AgentRunError):
-        await stream.result()
+
+    result = await stream.result()
 ```
+
+The end of the block calls `stream.close()`. You can also call `close()` yourself.
+The function `contextlib.aclosing` needs an `aclose()` method, so the stream also has
+one, which does the same. The following rules apply:
+
+- **The run stops.** `close()` cancels the task of the run, which stops an awaited
+  provider call. A blocking call in a worker thread continues; see
+  [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+- **`close()` does not wait.** The run can finish its cleanup after the block ends.
+- **The iteration ends.** After that, `result()` raises `asyncio.CancelledError`,
+  unless the run ended before. If you do not need the outcome, do not call `result()`.
+- **Your token stays usable.** A stream of `DefaultAgent` or `Agent` has its own
+  cancellation token, so `close()` does not cancel the `cancellation_token` that you
+  gave. A stream of a direct `Runner` call uses your token itself, so `close()`
+  cancels it.
+
+If you do not close a stream, its run continues when you stop the iteration, also when
+the task that reads the stream is cancelled. A cancelled `cancellation_token` stops the
+run too.
 
 ### Cooperative cancellation for blocking I/O
 

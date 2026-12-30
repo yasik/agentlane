@@ -65,7 +65,6 @@ from ._run import (
     ShimState,
 )
 from ._stream import RunStream
-from ._stream_base import close_stream_callback
 from ._task import Task
 from ._tooling import INHERIT_TOOLS, ToolConfig
 from .shims import Shim, ShimBindingContext
@@ -647,48 +646,24 @@ class AgentLifecycle[AgentT: Task]:
                             cancellation_token=active_input.cancellation_token,
                         )
                     elif isinstance(active_input.completion, RunEventStream):
-                        event_stream = runner.run_events(
-                            agent=agent,
-                            state=working_state,
-                            hooks=hooks,
-                            approval_events=active_input.approval_events,
-                            cancellation_token=active_input.cancellation_token,
+                        result = await active_input.completion.relay(
+                            runner.run_events(
+                                agent=agent,
+                                state=working_state,
+                                hooks=hooks,
+                                approval_events=active_input.approval_events,
+                                cancellation_token=active_input.cancellation_token,
+                            )
                         )
-
-                        # Relay controls and cleanup to the runner stream that owns
-                        # execution.
-                        active_input.completion.bind_steering(event_stream.steer)
-                        active_input.completion.add_cleanup(
-                            close_stream_callback(event_stream)
-                        )
-                        try:
-                            async for run_event in event_stream:
-                                active_input.completion.emit(run_event)
-
-                            result = await event_stream.result()
-                        finally:
-                            await event_stream.aclose()
                     else:
-                        model_stream = runner.run_stream(
-                            agent=agent,
-                            state=working_state,
-                            hooks=hooks,
-                            cancellation_token=active_input.cancellation_token,
+                        result = await active_input.completion.relay(
+                            runner.run_stream(
+                                agent=agent,
+                                state=working_state,
+                                hooks=hooks,
+                                cancellation_token=active_input.cancellation_token,
+                            )
                         )
-
-                        # Relay controls and cleanup to the runner stream that owns
-                        # execution.
-                        active_input.completion.bind_steering(model_stream.steer)
-                        active_input.completion.add_cleanup(
-                            close_stream_callback(model_stream)
-                        )
-                        try:
-                            async for model_event in model_stream:
-                                active_input.completion.emit(model_event)
-
-                            result = await model_stream.result()
-                        finally:
-                            await model_stream.aclose()
                 except Exception as exc:  # noqa: BLE001
                     # Runner failures are contained: only this input's
                     # future is failed. The persisted baseline is unchanged,

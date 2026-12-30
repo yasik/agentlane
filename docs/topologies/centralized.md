@@ -165,12 +165,10 @@ from agentlane.harness.agents import DefaultAgent
 
 async def follow(agent: DefaultAgent) -> object:
     stream = await agent.run_events("Check the proposed fix again.")
-    try:
+    async with stream:
         async for event in stream:
             print(event.kind)
         result = await stream.result()
-    finally:
-        await stream.aclose()
 
     return result.final_output
 ```

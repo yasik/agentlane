@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-from contextlib import suppress
 
 from agentlane_openai import ResponsesClient
 
@@ -41,25 +40,20 @@ async def run_demo() -> None:
     statuses: list[str] = []
 
     # Submit after the provider creates an active response, before it finishes.
-    try:
-        async with asyncio.timeout(90):
-            async for event in stream:
-                if event.provider_event_type == "response.created" and receipt is None:
-                    receipt = await stream.steer(STEERING_INPUT)
-                    statuses.append(receipt.status)
-                    print(f"Steering: {receipt.status}", flush=True)
+    # The end of the block closes the stream and cancels an unfinished run.
+    async with stream, asyncio.timeout(90):
+        async for event in stream:
+            if event.provider_event_type == "response.created" and receipt is None:
+                receipt = await stream.steer(STEERING_INPUT)
+                statuses.append(receipt.status)
+                print(f"Steering: {receipt.status}", flush=True)
 
-                for update in event.steering or ():
-                    if not statuses or statuses[-1] != update.status:
-                        statuses.append(update.status)
-                        print(f"Steering: {update.status}", flush=True)
+            for update in event.steering or ():
+                if not statuses or statuses[-1] != update.status:
+                    statuses.append(update.status)
+                    print(f"Steering: {update.status}", flush=True)
 
-            result = await stream.result()
-    finally:
-        # Closing the public stream cancels an unfinished run and its SDK connection.
-        await stream.aclose()
-        with suppress(Exception, asyncio.CancelledError):
-            await stream.result()
+        result = await stream.result()
 
     # Acceptance alone is insufficient: require an applied successor and history.
     if receipt is None or receipt.status != SteeringStatus.APPLIED:

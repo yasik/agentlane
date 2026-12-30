@@ -22,7 +22,6 @@ from agentlane.runtime import (
 )
 
 from .._agent import Agent as RuntimeAgent
-from .._cancellation import cancel_task_callback
 from .._errors import AgentRunError
 from .._events import RunEventStream
 from .._hooks import RunnerHooks
@@ -38,7 +37,6 @@ from .._runner import Runner
 from .._snapshot import AgentSnapshot
 from .._state_store import StateStore
 from .._stream import RunStream
-from .._stream_base import close_stream_callback
 from ._base import AgentBase
 from .definitions import (
     AgentFileError,
@@ -436,7 +434,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.add_cleanup(stream_task.cancel)
         return stream
 
     async def run_events(
@@ -461,7 +459,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.add_cleanup(stream_task.cancel)
         return stream
 
     def _resolved_runner(self) -> Runner:
@@ -632,18 +630,8 @@ class DefaultAgent(AgentBase):
                 cancellation_token=cancellation_token,
             )
 
-        # Forward controls and closure to the active runtime stream.
-        stream.bind_steering(low_level_stream.steer)
-        stream.add_cleanup(close_stream_callback(low_level_stream))
-
         with _raise_agent_run_error(low_level_stream):
-            try:
-                async for event in low_level_stream:
-                    stream.emit(event)
-
-                return await low_level_stream.result()
-            finally:
-                await low_level_stream.aclose()
+            return await stream.relay(low_level_stream)
 
     def _commit_run_state(self, run_state: RunState | None) -> None:
         """Keep and, when configured, durably save the state of one finished run."""
@@ -712,18 +700,8 @@ class DefaultAgent(AgentBase):
                 cancellation_token=cancellation_token,
             )
 
-        # Forward controls and closure to the active runtime stream.
-        stream.bind_steering(low_level_stream.steer)
-        stream.add_cleanup(close_stream_callback(low_level_stream))
-
         with _raise_agent_run_error(low_level_stream):
-            try:
-                async for event in low_level_stream:
-                    stream.emit(event)
-
-                return await low_level_stream.result()
-            finally:
-                await low_level_stream.aclose()
+            return await stream.relay(low_level_stream)
 
 
 def _coerce_subagents(

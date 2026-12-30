@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from agentlane.runtime import CancellationToken
 
 from ._agent import Agent
-from ._cancellation import cancel_task_callback
 from ._events import RunEventEmitter, RunEventStream, forward_tool_approval_events
 from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._run import RunResult, RunState
@@ -120,7 +119,7 @@ class Runner:
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.add_cleanup(stream_task.cancel)
 
         return stream
 
@@ -149,7 +148,7 @@ class Runner:
                     event_emitter=event_emitter,
                 )
             )
-            stream.add_cleanup(cancel_task_callback(approval_task))
+            stream.add_cleanup(approval_task.cancel)
 
         # Start the loop with event hooks and cancel it when the stream closes.
         stream_task = asyncio.create_task(
@@ -161,7 +160,7 @@ class Runner:
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.add_cleanup(stream_task.cancel)
 
         return stream
 

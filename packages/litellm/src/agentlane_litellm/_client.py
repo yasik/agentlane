@@ -609,15 +609,13 @@ class Client(Model[TResponseType]):
             return
 
         collected_chunks: list[ModelResponse] = []
-        try:
+        async with contextlib.aclosing(stream_result):
             async for raw_chunk in stream_result:
                 collected_chunks.append(cast(ModelResponse, raw_chunk))
                 events = self._stream_events_from_chunk(cast(ModelResponse, raw_chunk))
                 for event in events:
                     self._append_trace_event(trace_events, event)
                     yield event
-        finally:
-            await stream_result.aclose()
 
         if not collected_chunks:
             raise RuntimeError("LiteLLM stream ended without yielding any chunks.")

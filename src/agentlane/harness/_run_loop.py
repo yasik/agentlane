@@ -1578,14 +1578,11 @@ class RunLoop:
         # Route subsequent steering to the child that now owns the run.
         stream.bind_steering(child_stream.steer)
 
-        # Forward output and always close the child stream before returning.
-        try:
+        async with child_stream:
             async for event in child_stream:
                 stream.emit_model_event(event)
 
             return await child_stream.result()
-        finally:
-            await child_stream.aclose()
 
 
 def _tool_result_message(

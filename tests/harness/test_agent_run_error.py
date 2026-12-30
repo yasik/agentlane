@@ -1022,6 +1022,69 @@ async def test_closed_stream_reports_a_cancellation(mode: _Mode) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stream", "events"])
+@pytest.mark.parametrize("started", [False, True])
+async def test_the_end_of_the_block_stops_the_run_of_a_stream(
+    mode: _Mode, started: bool
+) -> None:
+    calls: list[str] = []
+    entered = asyncio.Event()
+
+    class Record(RunnerHooks):
+        async def on_agent_start(self, task: Task, state: RunState) -> None:
+            calls.append("start")
+
+            # Only the first run waits here, until the stream stops it.
+            if started and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+
+        async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
+            calls.append("end")
+
+    agent = _agent(_model(mode, make_assistant_response("next")), hooks=Record())
+    start = agent.run_stream if mode == "stream" else agent.run_events
+    before = asyncio.all_tasks()
+    async with await start("work"):
+        if started:
+            await entered.wait()
+
+    # The block does not wait for the run, so give the tasks time to stop.
+    async with asyncio.timeout(5):
+        while asyncio.all_tasks() - before:
+            await asyncio.sleep(0)
+
+    # A run that did not start has no end, and each started run has one.
+    assert calls == (["start", "end"] if started else [])
+
+    # The agent is free for the next run.
+    assert (await _run(agent, "again", mode)).final_output == "next"
+
+
+@pytest.mark.asyncio
+async def test_closed_stream_leaves_no_unread_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The caller of `close` needs no `result()` call to keep asyncio quiet."""
+    agent = _agent(_model("stream", ConnectionError("provider down")))
+    failed = await agent.run_stream("work")
+    with suppress(AgentRunError):
+        async for _ in failed:
+            pass
+    unread = await agent.run_stream("work")
+
+    failed.close()
+    unread.close()
+    unread.close()
+    await asyncio.sleep(0)
+    del failed, unread
+    gc.collect()
+    await asyncio.sleep(0)
+
+    assert "never retrieved" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_stream_error_survives_a_cancelled_result_call() -> None:
     agent = _agent(_model("stream", ConnectionError("provider down")))
     stream = await agent.run_stream("work")

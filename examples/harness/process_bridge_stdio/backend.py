@@ -1,6 +1,8 @@
 import asyncio
 from collections.abc import AsyncIterator
 
+from agentlane_process_bridge import AgentBackend
+
 from agentlane.harness import (
     RunAgentEndEvent,
     RunAgentStartEvent,
@@ -12,7 +14,6 @@ from agentlane.harness import (
 from agentlane.harness.tools import ToolApprovalEvent
 from agentlane.models import ModelStreamEvent, ModelStreamEventKind
 from agentlane.runtime import CancellationToken
-from agentlane_process_bridge import AgentBackend
 
 
 class ScriptedAgent:
@@ -37,11 +38,8 @@ class ScriptedAgent:
             on_close=None if cancellation_token is None else cancellation_token.cancel
         )
         task = asyncio.create_task(self._produce(input, stream))
+        stream.add_cleanup(task.cancel)
 
-        def cancel_task() -> None:
-            task.cancel()
-
-        stream.add_cleanup(cancel_task)
         return stream
 
     async def _produce(self, prompt: str, stream: RunEventStream) -> None:
@@ -71,7 +69,7 @@ class ScriptedAgent:
             )
             stream.finish(result)
         except asyncio.CancelledError:
-            await stream.aclose()
+            stream.close()
             raise
         except Exception as exc:
             stream.fail(exc)

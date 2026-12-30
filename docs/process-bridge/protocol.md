@@ -35,8 +35,7 @@ is active, the backend emits a command-scoped `error` and leaves the current run
 untouched.
 
 Cancel, reset, shutdown, run failure, EOF, and backend close all clear pending
-approvals and close the active `RunEventStream` with the documented AgentLane
-pattern:
+approvals and close the active stream as follows:
 
 ```python
 await stream.aclose()
@@ -108,12 +107,12 @@ values have no text fallback. Conversion finishes before a record is queued.
 
 The result fields are:
 
-| Event | Field | Value |
-| --- | --- | --- |
-| `run_event` / `tool_end` | `event.payload.result` | Complete JSON value, including objects and arrays |
+| Event                                    | Field                               | Value                                                          |
+| ---------------------------------------- | ----------------------------------- | -------------------------------------------------------------- |
+| `run_event` / `tool_end`                 | `event.payload.result`              | Complete JSON value, including objects and arrays              |
 | `run_event` / `agent_end`, `handoff_end` | `event.payload.result.final_output` | Complete JSON value or `null`; agent result can also be `null` |
-| `run_event` / `llm_end` | `event.payload.response` | Complete model response, including choices and usage |
-| `run_complete` | `final_output` | Complete JSON value or `null` |
+| `run_event` / `llm_end`                  | `event.payload.response`            | Complete model response, including choices and usage           |
+| `run_complete`                           | `final_output`                      | Complete JSON value or `null`                                  |
 
 After event iteration, the backend awaits `stream.result()` and converts the
 complete result with `RunResult.to_dict()`. `run_complete` selects its final

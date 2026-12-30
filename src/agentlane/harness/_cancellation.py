@@ -1,7 +1,7 @@
 """Shared cancellation helpers for harness streaming and lifecycle."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, Never, cast
 
@@ -67,12 +67,3 @@ def _find_cancellation(error: BaseException) -> asyncio.CancelledError | None:
                 return cancelled
 
     return None
-
-
-def cancel_task_callback(task: asyncio.Task[None]) -> Callable[[], None]:
-    """Return a cleanup callback that cancels the provided task."""
-
-    def cancel_task() -> None:
-        task.cancel()
-
-    return cancel_task
