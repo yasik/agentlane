@@ -191,13 +191,6 @@ work with one canonical schema surface.
 """
 
 
-def _normalize_tool(tool: ToolSource) -> ToolSpec[Any]:
-    """Return one canonical tool schema from the accepted developer input."""
-    if isinstance(tool, ToolSpec):
-        return cast(ToolSpec[Any], tool)  # type: ignore[redundant-cast]
-    return Tool.from_function(tool)
-
-
 @dataclass(frozen=True, slots=True)
 class Tools:
     """Configuration for enabling tool calling on LLM requests."""
@@ -257,19 +250,27 @@ class Tools:
 
     def __post_init__(self) -> None:
         """Normalize plain callables into native `Tool` values once and index them."""
-        normalized_tools = tuple(_normalize_tool(tool) for tool in self.tools)
-        object.__setattr__(self, "tools", normalized_tools)
-
-        # Keep first-wins precedence on duplicate names, matching turn tool merges.
+        normalized_tools: list[ToolSpec[Any]] = []
         by_name: dict[str, ToolSpec[Any]] = {}
         executable: list[Tool[Any, Any]] = []
-        for tool in normalized_tools:
-            by_name.setdefault(tool.name, tool)
+
+        # Keep first-wins precedence on duplicate names, matching turn tool merges.
+        for source in self.tools:
+            tool: ToolSpec[Any] = (
+                cast(ToolSpec[Any], source)  # type: ignore[redundant-cast]
+                if isinstance(source, ToolSpec)
+                else Tool.from_function(source)
+            )
+            normalized_tools.append(tool)
+            name = tool.name
+            if name not in by_name:
+                by_name[name] = tool
             if isinstance(tool, Tool):
                 executable.append(
                     cast(Tool[Any, Any], tool)  # type: ignore[redundant-cast]
                 )
 
+        object.__setattr__(self, "tools", tuple(normalized_tools))
         object.__setattr__(self, "_tools_by_name", by_name)
         object.__setattr__(self, "_executable_tools", tuple(executable))
 
