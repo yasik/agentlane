@@ -11,7 +11,6 @@ from collections.abc import (
     Generator,
 )
 from copy import copy
-from dataclasses import fields, replace
 from typing import Any, Self, cast
 
 import structlog
@@ -147,21 +146,11 @@ class ResponsesFactory(BaseFactory[TResponseType]):
                 override the default config; remaining keys are forwarded as
                 default model-call args.
         """
+        config, call_args = self._default_config.with_options(
+            {**kwargs, "tracing": tracing}
+        )
 
-        config = replace(self._default_config, tracing=tracing)
-
-        if kwargs:
-            config_field_names = {f.name for f in fields(Config)}
-            config_overrides = {
-                k: v for k, v in kwargs.items() if k in config_field_names
-            }
-            if config_overrides:
-                config = replace(config, **config_overrides)
-                kwargs = {
-                    k: v for k, v in kwargs.items() if k not in config_field_names
-                }
-
-        return ResponsesClient(config, **kwargs)
+        return ResponsesClient(config, **call_args)
 
 
 class ResponsesClient(Model[TResponseType]):
@@ -266,16 +255,26 @@ class ResponsesClient(Model[TResponseType]):
 
         # Share SDK configuration, but isolate connection and steering state per run.
         async with self._openai_client.responses.connect(max_retries=0) as connection:
-            bound = copy(self)
             session = ResponsesSession(
                 connection, self._model, self._async_tools, self._record_stream_response
             )
-            bound._session = session
+            bound = self._with_session(session)
             try:
                 yield bound
             finally:
                 session.settle()
-                bound._session = None
+                bound._end_session()
+
+    def _with_session(self, session: ResponsesSession) -> Self:
+        """Return a client with this configuration that uses the session of one run."""
+        bound = copy(self)
+        bound._session = session
+
+        return bound
+
+    def _end_session(self) -> None:
+        """Refuse more calls and steering after the run of this client."""
+        self._session = None
 
     async def steer(self, input: SteeringInput) -> SteeringReceipt:
         """Submit steering through this run's native session."""

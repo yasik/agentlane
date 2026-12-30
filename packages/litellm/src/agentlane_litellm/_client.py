@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import fields, replace
 from typing import Any, cast
 
 import litellm
@@ -171,24 +170,14 @@ class Factory(BaseFactory[TResponseType]):
         Args:
             tracing: The tracing mode to use for the client.
             kwargs: Additional keyword arguments to pass to the client. Any keys that
-                match fields of ``Config`` will override the default config via dataclass
-                replace; remaining keys are forwarded as default model-call args.
+                match fields of ``Config`` will override the default config; remaining
+                keys are forwarded as default model-call args.
         """
-        config = replace(self._default_config, tracing=tracing)
+        config, call_args = self._default_config.with_options(
+            {**kwargs, "tracing": tracing}
+        )
 
-        if kwargs:
-            config_field_names = {f.name for f in fields(Config)}
-            config_overrides = {
-                k: v for k, v in kwargs.items() if k in config_field_names
-            }
-            if config_overrides:
-                config = replace(config, **config_overrides)
-                # Remove config keys so only non-config extras are passed to the client
-                kwargs = {
-                    k: v for k, v in kwargs.items() if k not in config_field_names
-                }
-
-        return Client(config, **kwargs)
+        return Client(config, **call_args)
 
 
 class Client(Model[TResponseType]):

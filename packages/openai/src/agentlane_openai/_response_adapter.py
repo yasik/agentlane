@@ -1,6 +1,5 @@
 """Project native Responses output onto the harness result and replay contracts."""
 
-from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
@@ -53,21 +52,21 @@ def convert_function_call(
     )
 
 
-@dataclass
 class ResponseAdapter:
     """Adapt one response while retaining the native payload for lossless replay."""
 
-    response: Response
+    def __init__(self, response: Response) -> None:
+        self._response = response
 
     def adapt(self, *, allow_steered: bool = False) -> ModelResponse:
-        if self.response.status in {"failed", "cancelled", "queued", "in_progress"}:
-            raise ResponseError(self.response)
+        if self._response.status in {"failed", "cancelled", "queued", "in_progress"}:
+            raise ResponseError(self._response)
 
         # Project output for the harness while preserving native items for replay.
         message, reasoning = self._project_output()
         finish_reason = self._finish_reason(bool(message.tool_calls), allow_steered)
         Response.model_rebuild()
-        native_response = self.response.model_dump(
+        native_response = self._response.model_dump(
             mode="json", exclude_unset=True, by_alias=True
         )
         if "output" in native_response:
@@ -77,14 +76,14 @@ class ResponseAdapter:
 
         # Build the common result without losing the original response payload.
         result = ChatCompletion(
-            id=self.response.id,
+            id=self._response.id,
             choices=[
                 Choice(
                     index=0, message=message, finish_reason=finish_reason, logprobs=None
                 )
             ],
-            created=int(self.response.created_at),
-            model=self.response.model,
+            created=int(self._response.created_at),
+            model=self._response.model,
             object="chat.completion",
             usage=self._usage(),
         ).model_copy(update={"openai_response": native_response})
@@ -103,7 +102,7 @@ class ResponseAdapter:
         reasoning: ResponseReasoningItem | None = None
 
         # Reject unsupported local execution before projecting text and function calls.
-        for item in self.response.output:
+        for item in self._response.output:
             self._validate_execution(item)
             if isinstance(item, ResponseOutputMessage):
                 text = "".join(
@@ -149,7 +148,7 @@ class ResponseAdapter:
             )
         if unsupported:
             raise ResponseError(
-                self.response,
+                self._response,
                 f"Unsupported AgentLane tool execution: {item.type}. Use a supported function handler or the native SDK.",
             )
 
@@ -158,8 +157,8 @@ class ResponseAdapter:
         has_tool_calls: bool,
         allow_steered: bool,
     ) -> Literal["stop", "length", "tool_calls", "content_filter"]:
-        if self.response.status == "incomplete":
-            reason = getattr(self.response.incomplete_details, "reason", None)
+        if self._response.status == "incomplete":
+            reason = getattr(self._response.incomplete_details, "reason", None)
             if reason == "max_output_tokens":
                 return "length"
             if reason == "content_filter":
@@ -168,12 +167,12 @@ class ResponseAdapter:
             # A steered response is usable only when the caller handles its
             # continuation.
             if not (allow_steered and reason == "steered"):
-                raise ResponseError(self.response)
+                raise ResponseError(self._response)
 
         return "tool_calls" if has_tool_calls else "stop"
 
     def _usage(self) -> CompletionUsage | None:
-        usage = self.response.usage
+        usage = self._response.usage
         if usage is None:
             return None
 

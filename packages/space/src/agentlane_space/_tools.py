@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Iterable
-from dataclasses import replace
 from typing import Any, cast
 
 from pydantic import BaseModel
@@ -111,12 +110,12 @@ def space_harness_tools(
             bash = bash_tool(cwd=directory, executor=SpaceBashExecutor(sandbox))
             executable_bash = cast(Tool[Any, Any], bash.tool)
             definitions.append(
-                replace(
-                    bash,
+                HarnessToolDefinition(
                     tool=executable_bash.replace(
                         handler=_BashHandler(sandbox, directory),
                         retry_on_timeout=False,
                     ),
+                    prompt_snippet=bash.prompt_snippet,
                     prompt_guidelines=(
                         "Run foreground, non-interactive Bash commands. Background jobs can keep the output stream open until the command deadline.",
                         f"Commands default to a {sandbox.default_timeout:g}-second server deadline.",
@@ -203,7 +202,12 @@ class _BashCall:
 
     def __init__(self, sandbox: SpaceSandbox) -> None:
         self._executor = SpaceBashExecutor(sandbox)
-        self.error: SpaceError | None = None
+        self._error: SpaceError | None = None
+
+    @property
+    def error(self) -> SpaceError | None:
+        """Return the typed error of this call, if the executor raised one."""
+        return self._error
 
     async def run(
         self,
@@ -213,7 +217,7 @@ class _BashCall:
         try:
             return await self._executor.run(request, cancellation_token)
         except SpaceError as exc:
-            self.error = exc
+            self._error = exc
             raise
 
 

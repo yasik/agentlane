@@ -725,7 +725,7 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         # Any task not yet dispatched is canceled eagerly during shutdown.
         queued_tasks = await self._scheduler.drain()
         for task in queued_tasks:
-            self._cancel_task(task=task, message=_QUEUED_CANCELED)
+            task.cancel(_QUEUED_CANCELED)
 
     async def _stop_when_idle_runtime(self) -> None:
         """Wait for scheduler idle, then perform eager stop cleanup."""
@@ -789,14 +789,10 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
                 raise asyncio.CancelledError
 
             # RPC path: complete awaiting caller with terminal delivery outcome.
-            if task.response_future is not None and not task.response_future.done():
-                task.response_future.set_result(outcome)
+            task.resolve(outcome)
         except asyncio.CancelledError:
-            self._cancel_task(
-                task=task,
-                message=(
-                    _IN_FLIGHT_CANCELED if self._is_stopping else _DELIVERY_CANCELED
-                ),
+            task.cancel(
+                _IN_FLIGHT_CANCELED if self._is_stopping else _DELIVERY_CANCELED
             )
         finally:
             del self._inflight[dispatch]
@@ -805,21 +801,3 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
 
             # Every popped task must decrement pending count exactly once.
             await self._scheduler.mark_done(task.recipient)
-
-    def _cancel_task(self, task: DeliveryTask, message: str) -> None:
-        """Request cancellation and resolve pending response future if present."""
-        # Token cancellation lets cooperative handlers terminate quickly.
-        task.cancellation_token.cancel()
-        if task.response_future is None or task.response_future.done():
-            return
-
-        # Normalize cancellation into DeliveryOutcome so callers get a terminal result.
-        task.response_future.set_result(
-            DeliveryOutcome.failed(
-                status=DeliveryStatus.CANCELED,
-                message_id=task.envelope.message_id,
-                correlation_id=task.envelope.correlation_id,
-                message=message,
-                retryable=True,
-            )
-        )
