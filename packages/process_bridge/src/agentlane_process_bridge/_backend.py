@@ -263,6 +263,8 @@ class BridgeBackend:
         self._active_run: asyncio.Task[None] | None = None
         self._cancel_terminal_event = True
         self._run_tearing_down = False
+        # True from the emit of a terminal event until the run task ends.
+        self._terminal_event_sent = False
 
     async def start(self) -> None:
         """Emit the initial ready event."""
@@ -291,6 +293,12 @@ class BridgeBackend:
 
     async def handle_command(self, command: BridgeCommand) -> None:
         """Dispatch one parsed inbound command to its registered handler."""
+        # The client can read a terminal event and send this command before the
+        # run task ends. For the client that run is over, so let the task end
+        # first. The writer timeout limits this wait.
+        if self._active_run is not None and self._terminal_event_sent:
+            await asyncio.wait({self._active_run})
+
         for handler in self._command_handlers:
             if isinstance(command, handler.command_type):
                 await handler.handle(self, command)
@@ -350,7 +358,7 @@ class BridgeBackend:
                 completion["shim_state"] = state["shim_state"]
 
             self._run_tearing_down = True
-            await self.events.emit_payload(
+            await self._emit_terminal_event(
                 BridgeEventType.RUN_COMPLETE,
                 fallback,
                 verbatim_payload=completion,
@@ -380,6 +388,7 @@ class BridgeBackend:
 
             self._cancel_terminal_event = True
             self._run_tearing_down = False
+            self._terminal_event_sent = False
 
     def clear_completed_run(self) -> None:
         """Forget a completed run task before accepting the next command."""
@@ -452,15 +461,17 @@ class BridgeBackend:
         except Exception as exc:
             _logger.exception("run_stream_close_failed")
             if self._cancel_terminal_event and self.events.is_writable:
-                await self.events.emit(
+                await self._emit_terminal_event(
                     BridgeEventType.ERROR,
-                    message=f"Run cancellation cleanup failed: {exc}",
-                    scope=ERROR_SCOPE_RUN,
+                    {
+                        "message": f"Run cancellation cleanup failed: {exc}",
+                        "scope": ERROR_SCOPE_RUN,
+                    },
                 )
             return
 
         if self._cancel_terminal_event and self.events.is_writable:
-            await self.events.emit(BridgeEventType.RUN_CANCELLED)
+            await self._emit_terminal_event(BridgeEventType.RUN_CANCELLED, {})
 
     async def _handle_failed_run(
         self,
@@ -479,11 +490,37 @@ class BridgeBackend:
         # Keep the original run failure as the primary user-facing error. If
         # cleanup also failed, append it instead of replacing the root cause.
         if self._cancel_terminal_event and self.events.is_writable:
-            await self.events.emit(
+            await self._emit_terminal_event(
                 BridgeEventType.ERROR,
-                message=_run_error_message(error, cleanup_error),
-                scope=ERROR_SCOPE_RUN,
+                {
+                    "message": _run_error_message(error, cleanup_error),
+                    "scope": ERROR_SCOPE_RUN,
+                },
             )
+
+    async def _emit_terminal_event(
+        self,
+        event_type: BridgeEventType,
+        payload: dict[str, object],
+        *,
+        verbatim_payload: dict[str, object] | None = None,
+    ) -> None:
+        """Emit the event that ends the active run for the client."""
+        # Set the flag before the emit: the client can read the event while the
+        # writer still waits for the flush.
+        self._terminal_event_sent = True
+
+        try:
+            await self.events.emit_payload(
+                event_type,
+                payload,
+                verbatim_payload=verbatim_payload,
+            )
+        except BaseException:
+            # The writer did not deliver this event, for example because the result
+            # is not valid JSON. The run stays active during its cleanup.
+            self._terminal_event_sent = False
+            raise
 
     async def deny_pending_approvals(self, reason: str) -> None:
         """Resolve currently pending approvals as denied.

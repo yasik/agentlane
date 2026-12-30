@@ -34,6 +34,11 @@ Only JSON boolean `true` grants an approval. Values such as `"true"`, `1`, or
 is active, the backend emits a command-scoped `error` and leaves the current run
 untouched.
 
+The terminal event (`run_complete`, `run_cancelled`, or a run-scoped `error`)
+ends the run for the client. The client can send the next prompt immediately
+after it reads this event. The backend completes the flush of the event before
+it handles the next command.
+
 Cancel, reset, shutdown, run failure, EOF, and backend close all clear pending
 approvals and close the active stream as follows:
 

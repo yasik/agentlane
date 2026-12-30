@@ -1,6 +1,7 @@
 """Transport failures must end the session without a second terminal outcome."""
 
 import asyncio
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 from agentlane_process_bridge import (
     BridgeBackend,
     BridgeEventType,
+    CancelCommand,
     EventWriter,
     PromptCommand,
     ResetCommand,
@@ -23,30 +25,36 @@ from agentlane.harness import RunResult
 
 from .helpers import FakeAgent, emitted_events, wait_for_stream
 
+_TERMINAL_EVENTS = {"run_complete", "run_cancelled", "error"}
+"""Event types that end a run; the gated output holds the flush of each one."""
+
+
+class _GatedTerminalOutput(StringIO):
+    """Hold the flush of a terminal event after the client can read the event."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._block = False
+
+    def write(self, value: str) -> int:
+        if json.loads(value)["type"] in _TERMINAL_EVENTS:
+            self._block = True
+        return super().write(value)
+
+    def flush(self) -> None:
+        if self._block:
+            self.entered.set()
+            self.release.wait(2)
+            self._block = False
+        super().flush()
+
 
 @pytest.mark.parametrize("reset", [False, True])
 def test_completion_owns_terminal_during_flush(reset: bool) -> None:
-    class GatedOutput(StringIO):
-        def __init__(self) -> None:
-            super().__init__()
-            self.entered = threading.Event()
-            self.release = threading.Event()
-            self.block = False
-
-        def write(self, value: str) -> int:
-            if '"type":"run_complete"' in value:
-                self.block = True
-            return super().write(value)
-
-        def flush(self) -> None:
-            if self.block:
-                self.entered.set()
-                self.release.wait(2)
-                self.block = False
-            super().flush()
-
     async def scenario() -> None:
-        output = GatedOutput()
+        output = _GatedTerminalOutput()
         agent = FakeAgent()
         backend = BridgeBackend(agent=agent, events=EventWriter(output))
         await backend.handle_command(PromptCommand(text="go"))
@@ -70,9 +78,57 @@ def test_completion_owns_terminal_during_flush(reset: bool) -> None:
         terminal = [
             event["type"]
             for event in emitted_events(output)
-            if event["type"] in {"run_complete", "run_cancelled", "error"}
+            if event["type"] in _TERMINAL_EVENTS
         ]
         assert terminal == ["run_complete"]
+        await backend.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("terminal", ["run_complete", "run_cancelled", "error"])
+@pytest.mark.parametrize("command", ["prompt", "cancel"])
+def test_command_after_visible_terminal_sees_no_active_run(
+    terminal: str, command: str
+) -> None:
+    async def scenario() -> None:
+        output = _GatedTerminalOutput()
+        agent = FakeAgent()
+        backend = BridgeBackend(agent=agent, events=EventWriter(output))
+        await backend.handle_command(PromptCommand(text="first"))
+        stream = await wait_for_stream(agent)
+
+        # End the run, and hold the run task inside the flush of its last event.
+        if terminal == "run_complete":
+            stream.finish(RunResult(final_output="done", responses=[], turn_count=1))
+        elif terminal == "run_cancelled":
+            backend.request_active_run_cancel(emit_terminal=True)
+        else:
+            stream.fail(RuntimeError("boom"))
+        while not output.entered.is_set():
+            await asyncio.sleep(0.001)
+
+        # The client can read the terminal event now, so it sends a command.
+        assert emitted_events(output)[-1]["type"] == terminal
+        handling = asyncio.create_task(
+            backend.handle_command(
+                PromptCommand(text="second") if command == "prompt" else CancelCommand()
+            )
+        )
+        try:
+            await asyncio.sleep(0.01)
+        finally:
+            output.release.set()
+        await handling
+
+        assert [event["type"] for event in emitted_events(output)] == [
+            "run_start",
+            terminal,
+            "run_start" if command == "prompt" else "cancel_ignored",
+        ]
+        if command == "prompt":
+            await wait_for_stream(agent, 1)
+            assert agent.prompts == ["first", "second"]
         await backend.close()
 
     asyncio.run(scenario())
