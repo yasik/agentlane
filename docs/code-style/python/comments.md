@@ -55,12 +55,12 @@ turn = PreparedTurn(
     run_state=self._state,
     tools=self._agent.tools,
     model_args=None if model_args is None else dict(model_args),
-    transient_state=self._transient_state,
+    run=self._shim_run,
 )
 
 # Let shims adjust the turn before applying tool restrictions.
-if self._shims is not None:
-    await self._shims.prepare_turn(turn)
+for shim in self._active_shims:
+    await shim.prepare_turn(turn)
 
 # Remove exhausted tools before the next model request.
 if turn.tools is not None:
