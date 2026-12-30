@@ -51,8 +51,8 @@ restrictions:
 # Build this turn from the agent's configured defaults.
 turn = PreparedTurn(
     run_state=self._state,
-    tools=self._runner_task.tools,
-    model_args=_model_args(self._runner_task),
+    tools=self._agent.tools,
+    model_args=_model_args(self._agent),
     transient_state=self._transient_state,
 )
 

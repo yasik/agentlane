@@ -7,15 +7,13 @@ from unittest.mock import Mock, create_autospec
 
 import pytest
 
-from agentlane.harness import RunnerHooks, RunState, Task
-from agentlane.harness._lifecycle import LifecycleRunner
-from agentlane.harness._run_loop import AgentDelegationState, RunLoop
+from agentlane.harness import Agent, RunnerHooks, RunState, RunStream
+from agentlane.harness._run_loop import AgentDelegationState, RunConfig, RunLoop
 from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
     Model,
     ModelResponse,
-    ToolExecutor,
     Tools,
     internal_message,
 )
@@ -35,11 +33,11 @@ async def test_loop_keeps_internal_metadata_for_hooks_only(streaming: bool) -> N
     context = internal_message({"role": "user", "content": "inventory"}, origin="test")
     state = RunState(instructions=None, history=["hello", context], responses=[])
     agent = Mock(
-        spec=Task,
+        spec=Agent,
         model=model,
         model_args=None,
         tools=None,
-        base_tools=None,
+        bound_shim_manager=None,
         schema=None,
         instructions=None,
         shims=None,
@@ -48,15 +46,16 @@ async def test_loop_keeps_internal_metadata_for_hooks_only(streaming: bool) -> N
     agent.name = "test"
     hooks = create_autospec(RunnerHooks, instance=True)
     loop = RunLoop(
-        agent=agent,
-        runner_task=agent,
-        model=model,
-        state=state,
-        delegate_runner=create_autospec(LifecycleRunner, instance=True),
-        agent_delegation=AgentDelegationState(max_depth=4, max_threads=16),
-        tool_executor=ToolExecutor(),
+        agent,
+        state,
+        RunConfig(
+            max_attempts=1,
+            max_turns=None,
+            is_retryable=None,
+            delegation=AgentDelegationState(max_depth=4, max_threads=16),
+        ),
         hooks=hooks,
-        emit=(lambda event: None) if streaming else None,
+        stream=RunStream() if streaming else None,
     )
 
     await loop.run()
@@ -144,27 +143,27 @@ async def test_loop_executes_tool_turn_and_closes_model(fails: bool) -> None:
     model = ToolThenAnswer(failure)
     task_id = AgentId.from_values("test", "loop")
     agent = Mock(
-        spec=Task,
+        spec=Agent,
         model=model,
         model_args=None,
         tools=Tools(tools=[echo]),
-        base_tools=None,
+        bound_shim_manager=None,
         schema=None,
         instructions=None,
         shims=None,
         task_id=task_id,
     )
     agent.name = "test"
-    delegate = create_autospec(LifecycleRunner, instance=True)
     state = RunState(instructions=None, history=["hello"], responses=[])
     loop = RunLoop(
-        agent=agent,
-        runner_task=agent,
-        model=model,
-        state=state,
-        delegate_runner=delegate,
-        agent_delegation=AgentDelegationState(max_depth=4, max_threads=16),
-        tool_executor=ToolExecutor(),
+        agent,
+        state,
+        RunConfig(
+            max_attempts=1,
+            max_turns=None,
+            is_retryable=None,
+            delegation=AgentDelegationState(max_depth=4, max_threads=16),
+        ),
         hooks=RunnerHooks(),
     )
 
@@ -190,4 +189,5 @@ async def test_loop_executes_tool_turn_and_closes_model(fails: bool) -> None:
         "content": "HELLO",
     }
     assert model.closed
-    assert delegate.mock_calls == []
+    agent.bind_child.assert_not_called()
+    agent.send_message.assert_not_called()

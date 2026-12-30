@@ -1,11 +1,12 @@
 """Shared stream-handle mechanics for harness run streams."""
 
 import asyncio
+from abc import abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any, Self, cast
 
-from agentlane.models import SteeringInput, SteeringReceipt
+from agentlane.models import ModelStreamEvent, SteeringInput, SteeringReceipt
 
 from ._run import RunFailure, RunResult
 
@@ -86,6 +87,10 @@ class BaseRunStream[T](AsyncIterator[T]):
         if self._closed:
             return
         self._queue.put_nowait(event)
+
+    @abstractmethod
+    def emit_model_event(self, event: ModelStreamEvent) -> None:
+        """Push one live model event in the event type of this stream."""
 
     def finish(self, result: RunResult) -> None:
         """Resolve the stream successfully with the final run result."""

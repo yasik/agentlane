@@ -2,6 +2,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agentlane.harness import (
     Agent,
     AgentDescriptor,
@@ -647,6 +649,37 @@ def test_runner_run_events_emits_handoff_events() -> None:
         assert events.index(handoff_start) < events.index(handoff_end)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_run_events_report_the_handoff_of_the_root_agent_only() -> None:
+    def transfer(target: str) -> ModelResponse:
+        call = _make_tool_call(tool_id=target, name=target, arguments='{"task":"go"}')
+
+        return _make_assistant_response(content=None, tool_calls=[call])
+
+    model = _StreamingSequenceModel(
+        [
+            transfer("second"),
+            transfer("third"),
+            _make_assistant_response(content="done"),
+        ]
+    )
+    third = AgentDescriptor(name="third", model=model)
+    second = AgentDescriptor(name="second", model=model, handoffs=(third,))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(name="first", model=model, handoffs=(second,))
+    )
+
+    stream = await agent.run_events("work")
+    events = await _collect_run_events(stream)
+
+    assert (await stream.result()).final_output == "done"
+    assert [
+        event.target_name
+        for event in events
+        if isinstance(event, (RunHandoffStartEvent, RunHandoffEndEvent))
+    ] == ["second", "second"]
 
 
 def test_default_agent_run_events_can_merge_tool_approval_events(

@@ -474,6 +474,10 @@ class RunEventStream(BaseRunStream[RunEvent]):
         """Initialize one run event stream handle."""
         super().__init__(end_sentinel=_RUN_EVENT_STREAM_END, on_close=on_close)
 
+    def emit_model_event(self, event: ModelStreamEvent) -> None:
+        """Push one live model event as a run event."""
+        self.emit(RunModelStreamEvent(event=event))
+
 
 class _RunLineage:
     """Tracks the stream's root run so events can be stamped with lineage.
@@ -539,20 +543,21 @@ class RunEventEmitter:
         names = self._delegation_tool_names.get(str(task.task_id), frozenset())
         return (tool_call.function.name or "") in names
 
-    def model_stream_event(self, event: ModelStreamEvent) -> None:
-        """Emit a wrapped model stream event."""
-        self._emit(RunModelStreamEvent(event=event))
-
     def tool_approval_event(self, event: "ToolApprovalEvent") -> None:
         """Emit a wrapped tool-approval lifecycle event."""
         self._emit(RunToolApprovalEvent(event=event))
 
     def state_snapshot(
         self,
+        task: Task,
         boundary: RunStateSnapshotBoundary,
         state: RunState,
     ) -> None:
-        """Emit one compact state snapshot event."""
+        """Emit one compact state snapshot event of the root agent."""
+        _, is_root = self._lineage.of(task)
+        if not is_root:
+            return
+
         self._emit(
             RunStateSnapshotEvent(
                 boundary=boundary,
@@ -590,9 +595,12 @@ class RunEventEmitter:
         tool_call: ToolCall,
         target_name: str,
     ) -> None:
-        """Emit one handoff-start event."""
+        """Emit one handoff-start event of the root agent."""
         task_id = str(task.task_id)
         parent_task_id, is_root = self._lineage.of(task)
+        if not is_root:
+            return
+
         self._emit(
             RunHandoffStartEvent(
                 task_name=_task_name(task),
@@ -612,9 +620,12 @@ class RunEventEmitter:
         target_name: str,
         result: RunResult,
     ) -> None:
-        """Emit one handoff-end event."""
+        """Emit one handoff-end event of the root agent."""
         task_id = str(task.task_id)
         parent_task_id, is_root = self._lineage.of(task)
+        if not is_root:
+            return
+
         self._emit(
             RunHandoffEndEvent(
                 task_name=_task_name(task),

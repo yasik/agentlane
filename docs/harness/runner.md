@@ -5,12 +5,13 @@ Once a run has been accepted and a working
 over. It turns that state into one or more model calls, executes tool work, and
 decides whether control stays local or moves to another agent.
 
-[`Runner`](../../src/agentlane/harness/_runner.py) validates run dependencies,
-starts execution, and completes the caller's stream.
+[`Runner`](../../src/agentlane/harness/_runner.py) starts the run of an `Agent`
+and completes the caller's stream.
 [`RunLoop`](../../src/agentlane/harness/_run_loop.py) owns one run's model and
-tool turns, history, and cleanup.
-[`AgentDelivery`](../../src/agentlane/harness/_agent_delivery.py) creates child
-agents, delivers delegated input, and closes child streams.
+tool turns, history, and cleanup, and delivers work to child agents.
+[`Agent`](../../src/agentlane/harness/_agent.py) creates its child agents. A child
+gets the runner of its parent. It can inherit the tools of its parent, but not the
+handoffs.
 [`RunResult`](../../src/agentlane/harness/_run.py) records what came out of the
 loop, [`RunnerHooks`](../../src/agentlane/harness/_hooks.py) exposes useful
 observation points, and

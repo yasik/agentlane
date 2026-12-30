@@ -41,6 +41,8 @@ from agentlane.models import (
     ModelResponse,
     ModelStreamEvent,
     ModelStreamEventKind,
+    SteeringInput,
+    SteeringReceipt,
     Tool,
     ToolCall,
     ToolExecutionContext,
@@ -1208,16 +1210,19 @@ async def test_cancellation_before_a_request_does_not_count_the_turn(
 
 
 async def _cancel_when_blocked(
-    agent: DefaultAgent, entered: asyncio.Event
+    agent: DefaultAgent,
+    entered: asyncio.Event,
+    mode: _Mode = "run",
+    limit_seconds: float = 1,
 ) -> AgentRunError:
-    """Cancel a run after its shim waits, so that the token must interrupt it."""
+    """Cancel a run after a part of it waits, so that the token must end the wait."""
     token = CancellationToken()
-    running = asyncio.create_task(agent.run("task", cancellation_token=token))
+    running = asyncio.create_task(_run(agent, "task", mode, token))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         token.cancel()
         with pytest.raises(AgentRunError) as caught:
-            await asyncio.wait_for(running, 1)
+            await asyncio.wait_for(running, limit_seconds)
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
@@ -1285,6 +1290,62 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
     assert (state.history, state.turn_count) == (["task"], 0)
     assert [type(error) for error in shim.reported] == [asyncio.CancelledError]
     assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_stream_controls_the_child_after_a_handoff() -> None:
+    """Steering goes to the child, and the close of the stream stops its tools."""
+
+    class SteerableModel(StreamingSequenceModel):
+        async def steer(self, input: SteeringInput) -> SteeringReceipt:
+            steered.append(input)
+
+            return SteeringReceipt(
+                input=input, previous_response_id="first", status="accepted"
+            )
+
+    async def wait(
+        args: EchoArgs,
+        cancellation_token: CancellationToken,
+        context: ToolExecutionContext,
+    ) -> str:
+        del args, cancellation_token, context
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+        return "must not return"
+
+    steered: list[SteeringInput] = []
+    entered, stopped = asyncio.Event(), asyncio.Event()
+    slow: Tool[EchoArgs, str] = Tool(
+        name="slow", description="Slow.", args_model=EchoArgs, handler=wait
+    )
+    child = AgentDescriptor(
+        name="child",
+        model=SteerableModel([_call("slow")]),
+        tools=Tools(tools=[slow]),
+    )
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker", model=_model("stream", _call("child")), handoffs=(child,)
+        )
+    )
+
+    # The stream does not cancel a token of the caller, so it must close the child.
+    stream = await agent.run_stream("task", cancellation_token=CancellationToken())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await stream.steer("also check the refund")
+    finally:
+        await stream.aclose()
+
+    assert steered == ["also check the refund"]
+    await asyncio.wait_for(stopped.wait(), 1)
+    with pytest.raises(asyncio.CancelledError):
+        await stream.result()
 
 
 @pytest.mark.asyncio

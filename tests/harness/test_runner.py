@@ -1511,6 +1511,55 @@ def test_agent_tool_resolution_supports_restrict_and_add() -> None:
     assert _tool_names(restricted_class_tools) == ["third", "child"]
 
 
+def test_agent_child_inherits_tools_and_settings_but_no_handoffs() -> None:
+    parent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="Parent",
+            tools=Tools(tools=[_named_tool("read")], parallel_tool_calls=True),
+            handoffs=(AgentDescriptor(name="Returns"),),
+            default_handoff=DefaultHandoff(),
+        ),
+    )
+
+    child = parent.bind_child(
+        AgentId.from_values("child", "one"),
+        AgentDescriptor(name="Child"),
+        hooks=RunnerHooks(),
+    )
+
+    assert _tool_names(parent.tools) == ["read", "returns", "handoff"]
+    assert _tool_names(child.tools) == ["read"]
+    assert child.tools is not None
+    assert child.tools.parallel_tool_calls
+    assert child.parent_task_id == parent.id
+
+
+def test_child_keeps_its_tool_settings_when_the_parent_has_only_handoffs() -> None:
+    parent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="Parent", tools=None, default_handoff=DefaultHandoff()
+        ),
+    )
+    child_id = AgentId.from_values("child", "one")
+    own_tools = Tools(tools=[_named_tool("read")], tool_choice="required")
+
+    child = parent.bind_child(
+        child_id,
+        AgentDescriptor(name="Child", tools=INHERIT_TOOLS.with_tools(own_tools)),
+        hooks=RunnerHooks(),
+    )
+    child_without_tools = parent.bind_child(
+        child_id, AgentDescriptor(name="Child"), hooks=RunnerHooks()
+    )
+
+    assert child.tools == own_tools
+    assert child_without_tools.tools is None
+
+
 def test_agent_exposes_predefined_handoffs_as_declarative_tools() -> None:
     runtime = SingleThreadedRuntimeEngine()
     runner = Runner()

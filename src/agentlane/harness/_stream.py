@@ -23,3 +23,7 @@ class RunStream(BaseRunStream[ModelStreamEvent]):
     ) -> None:
         """Initialize one run stream handle."""
         super().__init__(end_sentinel=_STREAM_END, on_close=on_close)
+
+    def emit_model_event(self, event: ModelStreamEvent) -> None:
+        """Push one live model event as it is."""
+        self.emit(event)

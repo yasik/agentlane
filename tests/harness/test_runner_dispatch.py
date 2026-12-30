@@ -52,26 +52,25 @@ async def test_runner_rejects_invalid_dependencies_before_starting_loop(
     if has_task_contract:
         agent.model = None
 
-    expected = "configured 'model'" if has_task_contract else "RunnerTask interface"
+    expected = "configured `model`" if has_task_contract else "needs an `Agent`"
     state = RunState(instructions=None, history=["hello"], responses=[])
 
     # Check the same dependency boundary through all three runner entry points.
-    with patch("agentlane.harness._runner.RunLoop", autospec=True):
-        runner = Runner()
-        if mode == "run":
+    runner = Runner()
+    if mode == "run":
+        with pytest.raises(RuntimeError, match=expected):
+            await runner.run(agent, state)
+    else:
+        stream = (
+            runner.run_stream(agent, state)
+            if mode == "stream"
+            else runner.run_events(agent, state)
+        )
+        try:
             with pytest.raises(RuntimeError, match=expected):
-                await runner.run(agent, state)
-        else:
-            stream = (
-                runner.run_stream(agent, state)
-                if mode == "stream"
-                else runner.run_events(agent, state)
-            )
-            try:
-                with pytest.raises(RuntimeError, match=expected):
-                    await stream.result()
-            finally:
-                await stream.aclose()
+                await stream.result()
+        finally:
+            await stream.aclose()
 
     # Invalid dependencies must fail before the run state changes.
     assert state.turn_count == 0

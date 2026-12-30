@@ -1,7 +1,7 @@
 """Default harness agent primitive."""
 
 from collections.abc import AsyncIterator, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -15,7 +15,13 @@ from agentlane.models import (
     Tools,
     ToolSpec,
 )
-from agentlane.runtime import CancellationToken, Engine, MessageContext, on_message
+from agentlane.runtime import (
+    CancellationToken,
+    Engine,
+    MessageContext,
+    RuntimeEngine,
+    on_message,
+)
 
 from ._events import RunEventStream
 from ._hooks import RunnerHooks
@@ -25,9 +31,9 @@ from ._lifecycle import (
     DefaultHandoff,
     DefaultHandoffTool,
     HandoffTool,
+    LifecycleRunner,
 )
 from ._run import RunFailure, RunHistoryItem, RunInput, RunResult, RunState
-from ._runner import Runner
 from ._stream import RunStream
 from ._task import Task
 from ._tooling import merge_tools, resolve_tools
@@ -48,7 +54,7 @@ class Agent(Task):
     def __init__(
         self,
         engine: Engine,
-        runner: Runner,
+        runner: LifecycleRunner,
         *,
         bind_id: AgentId | None = None,
         descriptor: AgentDescriptor | None = None,
@@ -84,8 +90,15 @@ class Agent(Task):
             parent_task_id=parent_task_id,
         )
         self._runner = runner
-        self._parent_tools = parent_tools
         self._descriptor = resolved_descriptor
+
+        # A child agent can inherit the tools of this agent, but not its handoffs:
+        # only the owner of a conversation can transfer it.
+        self._inheritable_tools = resolve_tools(
+            resolved_descriptor.tools, parent_tools=parent_tools
+        )
+        self._tools = merge_tools(self._inheritable_tools, self._handoff_tools())
+
         self._lifecycle = AgentLifecycle(
             descriptor=self._descriptor,
             run_state=run_state,
@@ -124,16 +137,12 @@ class Agent(Task):
 
     @property
     def tools(self) -> Tools | None:
-        """Return the configured tools for this agent.
+        """Return the tools of this agent, which include its handoffs.
 
-        The model-visible tool set is the descriptor's explicit tool catalog
-        plus declarative handoff schemas. Handoffs are exposed here because
-        the model should discover them exactly like tools, but the runner
-        still intercepts them with transfer semantics instead of normal tool
-        execution.
+        The model sees a handoff as a tool, but the run loop transfers control
+        to the target in place of a normal tool call.
         """
-        base_tools = self.base_tools
-        return merge_tools(base_tools, self._handoff_tools())
+        return self._tools
 
     @property
     def shims(self) -> Sequence[Shim] | None:
@@ -238,12 +247,35 @@ class Agent(Task):
             cancellation_token=cancellation_token,
         )
 
-    @property
-    def base_tools(self) -> Tools | None:
-        """Resolve the descriptor's explicit tool catalog before handoff merge."""
-        return resolve_tools(
-            self._descriptor.tools,
-            parent_tools=self._parent_tools,
+    def bind_child(
+        self,
+        child_id: AgentId,
+        descriptor: AgentDescriptor,
+        *,
+        hooks: RunnerHooks,
+    ) -> Self:
+        """Create an agent that this agent delegates to, under its own id.
+
+        The child gets the runner of this agent. The tool policy of its
+        descriptor selects the tools that it inherits. It does not inherit the
+        handoffs.
+        """
+        if not isinstance(self._engine, RuntimeEngine):
+            raise RuntimeError(
+                "Harness sub-agent delegation requires an engine that supports "
+                "runtime factory registration."
+            )
+
+        # Bind the child to its own id. Parallel children share a runtime type,
+        # so a factory for the type would give each one the last descriptor.
+        return type(self).bind(
+            self._engine,
+            child_id,
+            runner=self._runner,
+            descriptor=descriptor,
+            parent_tools=self._inheritable_tools,
+            hooks=hooks,
+            parent_task_id=self.id,
         )
 
     def _handoff_tools(self) -> tuple[ToolSpec[Any], ...]:
