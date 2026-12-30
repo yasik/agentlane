@@ -23,13 +23,22 @@ async def gather_or_cancel[ResultT](
     Raises:
         BaseException: The first operation failure, without an exception group.
     """
-    tasks = [asyncio.create_task(operation) for operation in operations]
+    tasks: list[asyncio.Task[ResultT]] = []
     try:
+        for operation in operations:
+            tasks.append(asyncio.create_task(operation))
+
+        if not tasks:
+            return []
+
         return await asyncio.gather(*tasks)
     except BaseException:
         for task in tasks:
-            task.cancel()
+            if not task.done():
+                task.cancel()
 
         # Observe cleanup results so they do not replace the original failure.
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         raise
