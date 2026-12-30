@@ -27,12 +27,15 @@ class BaseRunStream[T](AsyncIterator[T]):
         )
         self._closed = False
         self._cleaned_up = False
-        self.run_failure: RunFailure | None = None
-        """Error and conversation of the run, if the run of this stream failed."""
-
+        self._run_failure: RunFailure | None = None
         self._end_sentinel = end_sentinel
         self._on_close = on_close
         self._cleanup_callbacks: list[Callable[[], None]] = []
+
+    @property
+    def run_failure(self) -> RunFailure | None:
+        """Return the error and the conversation of the run if it failed."""
+        return self._run_failure
 
     def bind_steering(
         self, handler: Callable[[SteeringInput], Awaitable[SteeringReceipt]]
@@ -101,8 +104,14 @@ class BaseRunStream[T](AsyncIterator[T]):
             self._queue.put_nowait(self._end_sentinel)
         self._run_cleanups()
 
-    def fail(self, exc: BaseException) -> None:
-        """Fail the stream and surface the error to consumers."""
+    def fail(self, exc: BaseException, run_failure: RunFailure | None = None) -> None:
+        """Fail the stream and surface the error to consumers.
+
+        Args:
+            exc: Error that the consumers get.
+            run_failure: Error and conversation of the run, if a run failed.
+        """
+        self._run_failure = run_failure
         if not self._result_future.done():
             self._result_future.set_exception(exc)
         if not self._closed:

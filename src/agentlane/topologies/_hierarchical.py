@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Self
 
@@ -70,8 +69,6 @@ class _Manager:
         self._descriptors = {descriptor.name: descriptor}
         self._subordinates: dict[str, list[str]] = {descriptor.name: []}
 
-        # Set when it is too late to add roles: another agent already took over the
-        # roles of this one, or the first run created the agents.
         self._is_fixed = False
 
     def add_role(
@@ -125,13 +122,21 @@ class _Manager:
             # between it and this one has a model.
             model = self._descriptors[self._name].model
             for name, agent in role._descriptors.items():
-                self._descriptors[name] = replace(agent, model=agent.model or model)
+                self._descriptors[name] = agent.with_model(agent.model or model)
 
             self._subordinates |= role._subordinates
             self._subordinates[self._name].append(role._name)
-            role._is_fixed = True
+            role._fix_roles()
 
         return self
+
+    def _fix_roles(self) -> None:
+        """Permit no more roles.
+
+        Another agent took over the roles of this one, or the first run created the
+        agents.
+        """
+        self._is_fixed = True
 
 
 class Role(_Manager):
@@ -240,7 +245,7 @@ class Hierarchy(_Manager):
         """
         if not self._agents:
             self._agents = self._create_agents()
-            self._is_fixed = True
+            self._fix_roles()
 
         # Finish the setup before the first model call.
         await create_channels(self._communication, subscribers=list(self._agents))
@@ -281,14 +286,12 @@ class Hierarchy(_Manager):
             shared_shims = tuple(LimitToolsShim(shim, allowed) for shim in shared_shims)
 
         own_tools = resolve_tools(agent.tools) or Tools(tools=())
-        tools = replace(
-            own_tools,
-            tools=(
+        tools = own_tools.with_parallel_calls().with_tools(
+            (
                 *shared_tools,
                 *own_tools.normalized_tools,
                 *([self._delegate_tool(agent.name, targets)] if targets else []),
-            ),
-            parallel_tool_calls=True,
+            )
         )
         tool_names = [tool.name for tool in tools.normalized_tools]
         if len(set(tool_names)) != len(tool_names):
@@ -307,12 +310,9 @@ class Hierarchy(_Manager):
         )
 
         return create_team_agent(
-            replace(
-                agent,
-                instructions=instructions,
-                tools=tools,
-                shims=(*shared_shims, *(agent.shims or ())),
-            ),
+            agent.with_instructions(instructions)
+            .with_tools(tools)
+            .with_shims((*shared_shims, *(agent.shims or ()))),
             communication=self._communication,
             known_agents=list(self._descriptors),
             max_turns=self._max_turns,

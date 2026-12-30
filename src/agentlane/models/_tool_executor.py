@@ -7,13 +7,12 @@ parallel/sequential execution and optional tracing integration.
 
 import asyncio
 import inspect
-import json
 import traceback
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from ..runtime import CancellationToken
 from ..tracing import Span, SpanError, function_span
@@ -115,8 +114,8 @@ class ToolExecutor:
 
             # Return argument errors to the model so that it can correct the call.
             try:
-                args = _parse_arguments(tool, call)
-            except _InvalidArgumentsError as exc:
+                args = tool.parse_arguments(call.function.arguments)
+            except ModelBehaviorError as exc:
                 message = self._adapter.format_error(call.id, function_name, str(exc))
                 if on_tool_message is not None:
                     on_tool_message(message)
@@ -172,10 +171,6 @@ class ToolExecutor:
         return [await run_call(call) for call in tool_calls]
 
 
-class _InvalidArgumentsError(Exception):
-    """Carries the model-facing text for arguments that a tool cannot accept."""
-
-
 @dataclass(frozen=True, slots=True)
 class _ToolCompletion:
     """Final state of one tool call after its last attempt."""
@@ -191,27 +186,6 @@ class _ToolCompletion:
 
     exception: Exception | None = None
     """Contained exception, for diagnostics only. The model never receives it."""
-
-
-def _parse_arguments(tool: Tool[Any, Any], call: ToolCall) -> BaseModel:
-    """Validate the model-supplied arguments for one tool call."""
-    try:
-        arguments = json.loads(call.function.arguments or "{}")
-    except json.JSONDecodeError as exc:
-        raise _InvalidArgumentsError(
-            f"Invalid arguments for {tool.name}. "
-            f"Please call {tool.name} with the required parameters."
-        ) from exc
-
-    try:
-        args: BaseModel = tool.args_type().model_validate(arguments)
-    except ValidationError as exc:
-        raise _InvalidArgumentsError(
-            f"Invalid arguments for {tool.name}: {exc}. "
-            f"Please retry with valid parameters."
-        ) from exc
-
-    return args
 
 
 async def _run_tool(

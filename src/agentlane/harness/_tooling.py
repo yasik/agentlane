@@ -86,14 +86,21 @@ def resolve_tools(
     3. ``RestrictTools`` -> filter parent tools by name, then merge additions.
     4. Bare ``None`` and ``Tools`` preserve legacy override behavior.
     """
-    if isinstance(tools, InheritTools):
-        return merge_tool_configs(parent_tools, tools.tools)
     if isinstance(tools, OverrideTools):
         return tools.tools
-    if isinstance(tools, RestrictTools):
-        restricted_parent = filter_tools(parent_tools, names=tools.names)
-        return merge_tool_configs(restricted_parent, tools.tools)
-    return tools
+    if not isinstance(tools, InheritTools | RestrictTools):
+        return tools
+
+    # Take the parent tools that the policy permits.
+    inherited = parent_tools
+    if isinstance(tools, RestrictTools) and inherited is not None:
+        inherited = inherited.only(tools.names)
+
+    # Add the child tools, but keep the settings of the parent.
+    if inherited is None or tools.tools is None:
+        return inherited or tools.tools
+
+    return merge_tools(inherited, tools.tools.normalized_tools)
 
 
 def inherited_tool_names(tools: ToolConfig) -> frozenset[str] | None:
@@ -104,55 +111,6 @@ def inherited_tool_names(tools: ToolConfig) -> frozenset[str] | None:
         return tools.names
 
     return frozenset()
-
-
-def merge_tool_configs(
-    primary: Tools | None,
-    extra: Tools | None,
-) -> Tools | None:
-    """Merge two `Tools` configs while preserving the primary policy knobs."""
-    if extra is None:
-        return primary
-    if primary is None:
-        return extra
-    return _with_tools(
-        primary,
-        _merge_tool_specs(
-            primary.normalized_tools,
-            extra.normalized_tools,
-        ),
-    )
-
-
-def filter_tools(
-    tools: Tools | None,
-    *,
-    names: frozenset[str],
-) -> Tools | None:
-    """Filter names while retaining settings for later shim contributions."""
-    if tools is None:
-        return None
-
-    filtered = tuple(tool for tool in tools.normalized_tools if tool.name in names)
-    return _with_tools(tools, filtered)
-
-
-def exclude_tools(
-    tools: Tools | None,
-    *,
-    names: frozenset[str],
-) -> Tools | None:
-    """Return a copy without tools whose names are denied."""
-    if tools is None:
-        return None
-    if not names:
-        return tools
-
-    filtered = tuple(tool for tool in tools.normalized_tools if tool.name not in names)
-    if not filtered:
-        return None
-
-    return _with_tools(tools, filtered)
 
 
 def merge_tools(
@@ -170,8 +128,7 @@ def merge_tools(
     if primary is None:
         return Tools(tools=_merge_tool_specs((), extra))
 
-    merged_tools = _merge_tool_specs(primary.normalized_tools, extra)
-    return _with_tools(primary, merged_tools)
+    return primary.with_tools(_merge_tool_specs(primary.normalized_tools, extra))
 
 
 def _merge_tool_specs(
@@ -190,19 +147,3 @@ def _merge_tool_specs(
         merged_tools.append(tool)
 
     return tuple(merged_tools)
-
-
-def _with_tools(
-    base: Tools,
-    tools: tuple[ToolSpec[Any], ...],
-) -> Tools:
-    """Return `base` settings with a replacement tool sequence."""
-    return Tools(
-        tools=tools,
-        tool_choice=base.tool_choice,
-        parallel_tool_calls=base.parallel_tool_calls,
-        tool_call_timeout=base.tool_call_timeout,
-        tool_call_max_retries=base.tool_call_max_retries,
-        tool_call_limits=base.tool_call_limits,
-        max_tool_round_trips=base.max_tool_round_trips,
-    )

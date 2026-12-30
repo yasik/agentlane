@@ -5,7 +5,9 @@ import asyncio
 import pytest
 
 from agentlane.harness import (
+    RESTRICT_TOOLS,
     AgentDescriptor,
+    DefaultAgentTool,
     DefaultHandoff,
     MaxTurnsExceededError,
     RunAgentStartEvent,
@@ -19,7 +21,7 @@ from agentlane.harness import (
 )
 from agentlane.harness._handoff import delegated_result_text
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import Shim
+from agentlane.harness.shims import PreparedTurn, Shim
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.messaging import DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import (
@@ -498,7 +500,74 @@ def test_invalid_agent_tool_arguments_return_an_error(arguments: str) -> None:
         # The model reads the error, corrects the call, and continues.
         assert result.final_output == "Done."
         error = _last_tool_result(model, 1)
-        assert error.startswith("Error: Invalid arguments for delegated tool 'agent'")
+        assert error.startswith("Invalid arguments for agent")
+
+    asyncio.run(scenario())
+
+
+def test_child_gets_the_model_settings_and_shims_of_its_parent() -> None:
+    model = SequenceModel([])
+    parent_args: dict[str, object] = {"temperature": 0.5}
+    inherited, own = _HookShim(RunnerHooks()), _HookShim(RunnerHooks())
+
+    default = AgentDescriptor(name="Child").as_child(
+        model=model, model_args=parent_args, inherited_shims=()
+    )
+    child = AgentDescriptor(
+        name="Child", model=SequenceModel([]), model_args={}, shims=(own,)
+    ).as_child(model=model, model_args=parent_args, inherited_shims=(inherited,))
+
+    assert default.model is model
+    assert default.model_args == {"temperature": 0.5}
+
+    # Empty arguments are a setting of the child, so it does not inherit others.
+    assert child.name == "Child"
+    assert child.model is not model
+    assert child.model_args == {}
+    assert child.shims == (inherited, own)
+
+
+def test_inherited_shim_adds_only_the_tools_that_the_child_can_use() -> None:
+    class AddTools(Shim):
+        """Changes the arguments too, which must not reach the descriptor."""
+
+        @property
+        def name(self) -> str:
+            return "add-tools"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools((echo_tool("read"), echo_tool("write")))
+            assert turn.model_args is not None
+            turn.model_args["seen"] = True
+
+    async def scenario() -> None:
+        lead_model = SequenceModel(
+            [
+                _call("agent", '{"name":"Worker","task":"Find it."}'),
+                make_assistant_response(content="Done."),
+            ]
+        )
+        child_model = SequenceModel([make_assistant_response(content="Found it.")])
+        descriptor = AgentDescriptor(
+            name="Lead",
+            model=lead_model,
+            model_args={"temperature": 0.5},
+            tools=Tools(
+                tools=[
+                    DefaultAgentTool(
+                        model=child_model, tools=RESTRICT_TOOLS.only("read")
+                    )
+                ]
+            ),
+            shims=(AddTools(),),
+        )
+
+        await DefaultAgent(descriptor=descriptor).run("go")
+
+        child_tools = child_model.call_tools[0]
+        assert child_tools is not None
+        assert [tool.name for tool in child_tools.normalized_tools] == ["read"]
+        assert descriptor.model_args == {"temperature": 0.5}
 
     asyncio.run(scenario())
 

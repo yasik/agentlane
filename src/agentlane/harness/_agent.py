@@ -36,12 +36,16 @@ from ._lifecycle import (
 from ._run import RunFailure, RunHistoryItem, RunInput, RunResult, RunState
 from ._stream import RunStream
 from ._task import Task
-from ._tooling import merge_tools, resolve_tools
+from ._tooling import inherited_tool_names, merge_tools, resolve_tools
 from .shims import Shim
 from .shims._manager import BoundShimManager
 
 if TYPE_CHECKING:
     from .tools._approvals import ToolApprovalEvent
+
+
+type AgentRunner = LifecycleRunner[Agent]
+"""Runner that an agent uses for its runs, for example `Runner`."""
 
 
 class Agent(Task):
@@ -54,7 +58,7 @@ class Agent(Task):
     def __init__(
         self,
         engine: Engine,
-        runner: LifecycleRunner,
+        runner: AgentRunner,
         *,
         bind_id: AgentId | None = None,
         descriptor: AgentDescriptor | None = None,
@@ -99,7 +103,7 @@ class Agent(Task):
         )
         self._tools = merge_tools(self._inheritable_tools, self._handoff_tools())
 
-        self._lifecycle = AgentLifecycle(
+        self._lifecycle = AgentLifecycle[Agent](
             descriptor=self._descriptor,
             run_state=run_state,
             hooks=hooks,
@@ -252,18 +256,39 @@ class Agent(Task):
         child_id: AgentId,
         descriptor: AgentDescriptor,
         *,
+        visible_tools: Tools,
         hooks: RunnerHooks,
+        inherit_shims: bool = False,
     ) -> Self:
         """Create an agent that this agent delegates to, under its own id.
 
-        The child gets the runner of this agent. The tool policy of its
-        descriptor selects the tools that it inherits. It does not inherit the
-        handoffs.
+        The child gets the runner of this agent, and its model if the descriptor
+        has none. The tool policy of the descriptor selects the tools that the
+        child inherits. The child does not inherit the handoffs.
+
+        Args:
+            child_id: Runtime id of the child.
+            descriptor: Configuration of the child.
+            visible_tools: Tools that this agent has in the current turn. A child
+                inherits a tool of a shim only if the tool is visible.
+            hooks: Hooks for the runs of the child.
+            inherit_shims: Whether the child also gets the shims that add no tools.
         """
         if not isinstance(self._engine, RuntimeEngine):
             raise RuntimeError(
                 "Harness sub-agent delegation requires an engine that supports "
                 "runtime factory registration."
+            )
+
+        # The shims of this agent give the child only the tools that it can use.
+        allowed = inherited_tool_names(descriptor.tools)
+        names = frozenset(tool.name for tool in visible_tools.normalized_tools)
+        shims = tuple(self.shims or ()) if inherit_shims else ()
+        if self.bound_shim_manager is not None:
+            shims = self.bound_shim_manager.child_shims(
+                names,
+                inherit_definitions=inherit_shims,
+                allowed=allowed,
             )
 
         # Bind the child to its own id. Parallel children share a runtime type,
@@ -272,7 +297,9 @@ class Agent(Task):
             self._engine,
             child_id,
             runner=self._runner,
-            descriptor=descriptor,
+            descriptor=descriptor.as_child(
+                model=self.model, model_args=self.model_args, inherited_shims=shims
+            ),
             parent_tools=self._inheritable_tools,
             hooks=hooks,
             parent_task_id=self.id,

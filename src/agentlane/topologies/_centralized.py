@@ -1,7 +1,6 @@
 """Assemble a coordinator and temporary sub-agents from existing harness primitives."""
 
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import Any
 
 from agentlane.harness import (
@@ -101,9 +100,7 @@ def create_centralized(
     # Preserve caller tool settings while configuring the `agent` tool.
     # Without them, let the coordinator start several sub-agents at the same time.
     base_tools = tools or Tools(tools=(), parallel_tool_calls=True)
-    definitions = tuple(
-        t for t in base_tools.normalized_tools if t.name != DEFAULT_AGENT_TOOL_NAME
-    )
+    definitions = base_tools.without({DEFAULT_AGENT_TOOL_NAME}).normalized_tools
     agent_shims = tuple(shims)
 
     if max_sub_agents > 0:
@@ -128,7 +125,7 @@ def create_centralized(
             name=DEFAULT_COORDINATOR_AGENT_NAME,
             model=coordinator_model,
             instructions=instructions,
-            tools=replace(base_tools, tools=definitions),
+            tools=base_tools.with_tools(definitions),
             shims=agent_shims,
         ),
         runner=Runner(

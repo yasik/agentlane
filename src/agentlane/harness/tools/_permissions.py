@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path, PurePath
-from typing import Protocol
+from typing import Protocol, Self
 
 from agentlane.models import ToolExecutionContext
 
@@ -78,6 +78,21 @@ class ToolPermissionRequest:
     """Model tool-call identifier used to correlate decisions."""
     metadata: Mapping[str, object] = field(default_factory=_empty_metadata)
     """Additional context for application permission policies."""
+
+    def with_context(self, context: ToolExecutionContext) -> Self:
+        """Return the same request with the identity and metadata of a tool call.
+
+        The fields of the request win over the context. Thus a custom tool can
+        replace the correlation values of the framework, and gets the standard
+        values for the fields that it does not set.
+        """
+        return replace(
+            self,
+            run_id=self.run_id or context.run_id,
+            agent_name=self.agent_name or context.agent_name,
+            tool_call_id=self.tool_call_id or context.tool_call_id,
+            metadata={**context.metadata, **self.metadata},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,10 +555,7 @@ async def evaluate_tool_permission(
     context: ToolExecutionContext | None = None,
 ) -> str | None:
     """Return a model-facing block result, or None when execution may proceed."""
-    active_request = _request_with_context(
-        request,
-        context=context,
-    )
+    active_request = request if context is None else request.with_context(context)
 
     if policy is None:
         decision = ToolPermissionDecision.allow()
@@ -674,28 +686,6 @@ async def _resolve_permission_result(
     if inspect.isawaitable(result):
         return await result
     return result
-
-
-def _request_with_context(
-    request: ToolPermissionRequest,
-    *,
-    context: ToolExecutionContext | None,
-) -> ToolPermissionRequest:
-    """Return `request` with explicit tool execution context applied."""
-    if context is None:
-        return request
-
-    # Request fields win over context so custom tools can override framework
-    # correlation deliberately, while still getting the standard defaults.
-    metadata = dict(context.metadata)
-    metadata.update(request.metadata)
-    return replace(
-        request,
-        run_id=request.run_id or context.run_id,
-        agent_name=request.agent_name or context.agent_name,
-        tool_call_id=request.tool_call_id or context.tool_call_id,
-        metadata=metadata,
-    )
 
 
 def _format_permission_denied(request: ToolPermissionRequest) -> str:

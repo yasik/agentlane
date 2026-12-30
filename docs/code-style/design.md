@@ -38,11 +38,11 @@ fix into unrelated refactoring.
   applies it.
 - Do not keep an alias of a mutable field of a state object and then change the
   alias. A search for the writes of the state does not find such a change.
-- To make a different state object, use its constructor, a method of the type
-  that returns a new object, or `dataclasses.replace`. That is construction,
-  not a change of state. The result of `dataclasses.replace` shares each
-  mutable field that you do not replace, so give it to an owner that makes its
-  own branch, or replace those fields.
+- To make a different state object, use its constructor or a method of the type
+  that returns a new object. Do not call `dataclasses.replace` on the object of a
+  different class: it hides a change of state in the caller, and the result shares
+  each mutable field that the caller does not replace. For the full Python rule and
+  its exception, see [State of entities](./python/python.md#state-of-entities).
 - Before the handoff, search outside the module of the type for an assignment
   to one of its fields and for a change of one of its collections in place.
   Search the tests also. Each result is a method that the type does not have.
@@ -94,7 +94,7 @@ result.run_state = copy_run_state(working)
 # Right: one owner at a time, and one object.
 working = baseline.branch()
 working.freeze()
-result.run_state = working
+result = result.with_state(working)
 ```
 
 ## Simplicity and client setup

@@ -496,8 +496,7 @@ def test_tool_source_unmatched_binding_exposes_no_tools() -> None:
         bindings = parent.inherit_tools(frozenset({"read"}))
         assert bindings
 
-        context = _make_binding_context()
-        context.tool_source_bindings = bindings
+        context = _make_binding_context().restricted_to(bindings)
         child = await BoundShimManager.bind(shims=(excluded,), context=context)
 
         assert await _visible_source_names(child) == set()

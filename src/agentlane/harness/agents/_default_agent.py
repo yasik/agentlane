@@ -8,7 +8,6 @@ branch execution on top of the runtime-facing harness ``Agent``.
 import asyncio
 from collections.abc import AsyncIterator, Generator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 from uuid import uuid4
@@ -241,7 +240,7 @@ class DefaultAgent(AgentBase):
         )
 
         if model is not None:
-            descriptor = replace(descriptor, model=model)
+            descriptor = descriptor.with_model(model)
 
         if descriptor.model is None:
             raise AgentFileError(
@@ -512,18 +511,7 @@ class DefaultAgent(AgentBase):
 
             raise _agent_run_error(failure) from failure.error
 
-        result = _require_run_result(outcome)
-        if result.run_state is not None:
-            return result
-
-        # Custom runners may omit ``run_state`` on the returned result even
-        # though the low-level lifecycle still persisted the completed state.
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
+        return _require_run_result(outcome)
 
     async def _run_stream_task(
         self,
@@ -653,20 +641,9 @@ class DefaultAgent(AgentBase):
                 async for event in low_level_stream:
                     stream.emit(event)
 
-                result = await low_level_stream.result()
+                return await low_level_stream.result()
             finally:
                 await low_level_stream.aclose()
-
-        # Keep a handoff's final state; otherwise use the local runtime state.
-        if result.run_state is not None:
-            return result
-
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
 
     def _commit_run_state(self, run_state: RunState | None) -> None:
         """Keep and, when configured, durably save the state of one finished run."""
@@ -744,20 +721,9 @@ class DefaultAgent(AgentBase):
                 async for event in low_level_stream:
                     stream.emit(event)
 
-                result = await low_level_stream.result()
+                return await low_level_stream.result()
             finally:
                 await low_level_stream.aclose()
-
-        # Keep a handoff's final state; otherwise use the local runtime state.
-        if result.run_state is not None:
-            return result
-
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
 
 
 def _coerce_subagents(

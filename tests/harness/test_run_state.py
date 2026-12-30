@@ -131,6 +131,27 @@ def test_branch_continues_the_conversation_and_leaves_the_state_unchanged() -> N
     assert branch.history[1] is response
 
 
+def test_hand_off_gives_the_conversation_to_an_agent_with_its_instructions() -> None:
+    state = RunState(
+        instructions="Parent",
+        history=["task"],
+        responses=[make_assistant_response("transfer")],
+        shim_state=ShimState(context={"skills": ["report"]}),
+        turn_count=1,
+    )
+
+    target = state.hand_off("Child", ["transferred", "go on"])
+    target.shim_state["skills"].append("review")
+
+    assert target.instructions == "Child"
+    assert target.history == ["task", "transferred", "go on"]
+    assert (target.responses, target.turn_count) == (state.responses, 1)
+
+    # The parent keeps its own conversation until it adopts the result.
+    assert (state.instructions, state.history) == ("Parent", ["task"])
+    assert state.shim_state == {"skills": ["report"]}
+
+
 def test_as_frozen_returns_a_frozen_state_as_it_is() -> None:
     state = RunState(instructions=None, history=["task"], responses=[])
     state.freeze()

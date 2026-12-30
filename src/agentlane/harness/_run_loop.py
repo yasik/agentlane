@@ -1,20 +1,17 @@
 """Per-run model and tool loop, including cleanup and child delegation."""
 
 import asyncio
-import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Sequence
 from contextlib import AsyncExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ValidationError
 from strenum import LowercaseStrEnum
 
 from agentlane.messaging import AgentId, DeliveryOutcome
 from agentlane.models import (
-    Message,
     MessageDict,
     MessageRole,
     Model,
@@ -81,8 +78,7 @@ from ._run import (
     RunState,
 )
 from ._stream_base import BaseRunStream
-from ._tooling import ToolConfig, inherited_tool_names
-from .shims import PreparedTurn, Shim
+from .shims import PreparedTurn
 
 
 class _AgentDelegationLimit(LowercaseStrEnum):
@@ -256,6 +252,13 @@ class _PendingToolCall:
     task: asyncio.Task[MessageDict]
     delivered: bool = False
 
+    def take_result(self) -> MessageDict:
+        """Return the finished result, which counts as delivered from now on."""
+        result = self.task.result()
+        self.delivered = True
+
+        return result
+
 
 def _steering_offset(history: Sequence[RunHistoryItem]) -> int:
     """Place delivered steering before the tool results that resume a response."""
@@ -268,31 +271,6 @@ def _steering_offset(history: Sequence[RunHistoryItem]) -> int:
         offset -= 1
 
     return offset
-
-
-async def _ready_tool_messages(
-    pending: dict[str, _PendingToolCall],
-    required_ids: tuple[str, ...] = (),
-    *,
-    wait: bool = True,
-) -> list[MessageDict]:
-    """Join required calls, or wait for the next result without rerunning a call."""
-    required = [pending[call_id].task for call_id in required_ids if call_id in pending]
-    active = [entry.task for entry in pending.values() if not entry.delivered]
-
-    if required:
-        await asyncio.gather(*required)
-    elif active and wait:
-        await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
-
-    # Collect each completed result once; keep unfinished calls for later turns.
-    results: list[MessageDict] = []
-    for entry in pending.values():
-        if not entry.delivered and entry.task.done():
-            results.append(await entry.task)
-            entry.delivered = True
-
-    return results
 
 
 class RunLoop:
@@ -439,11 +417,20 @@ class RunLoop:
                 # has no more work, and many models reject a conversation that ends
                 # with their own answer. The check is before the request
                 # preparation, which can call a model to compact the history. An async
-                # tool that still runs can change the answer.
-                if self._inherited_turn is None and not self._has_pending_results():
-                    answer = _final_answer(self._state.responses, turn.history)
-                    if answer is not None:
-                        return self._result(answer.content)
+                # tool that still runs can change the answer. A state from a store
+                # has the response as a plain message, so compare the content.
+                last = self._state.responses[-1] if self._state.responses else None
+                if (
+                    last is not None
+                    and last.choices
+                    and last.choices[0].message.role == MessageRole.ASSISTANT.value
+                    and not last.choices[0].message.tool_calls
+                    and self._inherited_turn is None
+                    and not self._has_pending_results()
+                    and render_request_messages(None, turn.history[-1:])
+                    == render_request_messages(None, [last])
+                ):
+                    return self._result(last.choices[0].message.content)
 
                 await self._prepare_request(turn)
 
@@ -468,10 +455,12 @@ class RunLoop:
 
         # Build this turn from the agent's configured defaults. The conversation
         # does not change until `_call_model` writes the turn.
+        # The turn gets its own arguments, so a shim cannot change those of the agent.
+        model_args = self._agent.model_args
         turn = PreparedTurn(
             run_state=self._state,
             tools=self._agent.tools,
-            model_args=_model_args(self._agent),
+            model_args=None if model_args is None else dict(model_args),
             transient_state=self._transient_state,
         )
 
@@ -487,16 +476,23 @@ class RunLoop:
         # An automatic successor keeps the previous turn's tool handlers, and the
         # provider already has its request.
         if self._inherited_turn is not None:
-            turn.replace_tools(
-                self._inherited_tools(self._inherited_turn.tools, turn.tools)
-            )
+            inherited, current = self._inherited_turn.tools, turn.tools
+            if inherited is not None and current is not None:
+                permitted = {tool.name for tool in current.normalized_tools}
+                current = current.with_tools(inherited.only(permitted).tools)
+            else:
+                current = None
+
+            turn.replace_tools(current)
         elif self._shims is not None:
             await self._shims.prepare_request(turn)
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
             turn.replace_tools(
-                _limit_tools(turn.tools, self._tool_call_counts, self._tool_round_trips)
+                turn.tools.after_calls(
+                    self._tool_call_counts, round_trips=self._tool_round_trips
+                )
             )
 
         # Classify this task's delegation events against its final tool catalog.
@@ -518,22 +514,6 @@ class RunLoop:
             )
             for emitter in self._event_emitters:
                 emitter.register_delegation_tool_names(self._agent, delegation_names)
-
-    def _inherited_tools(
-        self, inherited: Tools | None, current: Tools | None
-    ) -> Tools | None:
-        if inherited is None or current is None:
-            return None
-
-        # The server already started this successor with the prior catalog.
-        permitted = {tool.name for tool in current.normalized_tools}
-
-        return replace(
-            current,
-            tools=tuple(
-                tool for tool in inherited.normalized_tools if tool.name in permitted
-            ),
-        )
 
     async def _call_model(
         self,
@@ -632,24 +612,24 @@ class RunLoop:
 
         # Validate model output before reading the message or dispatching tools.
         if not response.choices:
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 MISSING_MODEL_CHOICE,
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
 
         message = response.choices[0].message
         if message.role != MessageRole.ASSISTANT.value:
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 "Runner expected the first model choice to be an assistant message.",
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
 
         tool_calls: list[ToolCall] = []
         for call in message.tool_calls or []:
             if not isinstance(call, ToolCall):
-                raise _model_behavior_error(
+                raise ModelBehaviorError(
                     "Runner received a tool call that is not a function call.",
-                    raw_response=response,
+                    RunErrorDetails(raw_response=response),
                 )
 
             tool_calls.append(call)
@@ -729,9 +709,9 @@ class RunLoop:
             case _NextStep.CONTINUE, _:
                 # The server already started the successor; do not submit it again.
                 if normal_calls:
-                    raise _model_behavior_error(
+                    raise ModelBehaviorError(
                         "Automatic successor skipped required tool results.",
-                        raw_response=response,
+                        RunErrorDetails(raw_response=response),
                     )
 
             case _NextStep.RUN_TOOLS, _:
@@ -794,15 +774,16 @@ class RunLoop:
         for call in calls:
             pending = self._pending_calls.get(call.id)
             if pending is not None and pending.call != call:
-                raise _model_behavior_error(
-                    CHANGED_TOOL_CALL_ARGUMENTS, raw_response=response
+                raise ModelBehaviorError(
+                    CHANGED_TOOL_CALL_ARGUMENTS, RunErrorDetails(raw_response=response)
                 )
 
         # Exclude dispatched calls and verify that every required result is known.
         normal = [call for call in calls if call.id not in self._pending_calls]
         if set(required_ids) - set(self._pending_calls) - {call.id for call in normal}:
-            raise _model_behavior_error(
-                "Steering requires an unknown tool result.", raw_response=response
+            raise ModelBehaviorError(
+                "Steering requires an unknown tool result.",
+                RunErrorDetails(raw_response=response),
             )
 
         return normal
@@ -819,22 +800,19 @@ class RunLoop:
 
         # Complete steering and tool delivery before transferring control.
         if completed.continuation is not None:
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 "Cannot hand off while steering continuation is pending.",
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
         if self._has_pending_results():
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 "Cannot hand off while async tool results are pending.",
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
 
         # Return argument errors to the model so that it can correct the call.
         try:
-            parsed_input = _parse_delegated_tool_args(
-                tool_call=call,
-                args_model=definition.args_type(),
-            )
+            parsed_input = definition.parse_arguments(call.function.arguments)
         except ModelBehaviorError as exc:
             self._tool_round_trips += 1
             self._state.append_history_items(
@@ -843,7 +821,7 @@ class RunLoop:
                     _tool_result_message(
                         tool_call=call,
                         tool_name=definition.name,
-                        content=f"Error: {exc}",
+                        content=str(exc),
                     ),
                 ]
             )
@@ -869,8 +847,8 @@ class RunLoop:
         messages: list[MessageDict] = []
         if normal_calls:
             if self._pending_calls and tools is not None:
-                tools = _limit_tools(
-                    tools, self._tool_call_counts, self._tool_round_trips - 1
+                tools = tools.after_calls(
+                    self._tool_call_counts, round_trips=self._tool_round_trips - 1
                 )
 
             messages = await self._execute_tool_calls(
@@ -900,9 +878,24 @@ class RunLoop:
         self, required_ids: tuple[str, ...], *, wait: bool = True
     ) -> list[MessageDict]:
         async with cancellation_scope(self._cancellation_token):
-            return await _ready_tool_messages(
-                self._pending_calls, required_ids, wait=wait
-            )
+            pending = self._pending_calls
+            active = [entry.task for entry in pending.values() if not entry.delivered]
+            required = [
+                pending[call_id].task for call_id in required_ids if call_id in pending
+            ]
+
+            # Join required calls, or wait for the next result.
+            if required:
+                await asyncio.gather(*required)
+            elif active and wait:
+                await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+
+            # Take each completed result once. Unfinished calls stay for later turns.
+            return [
+                entry.take_result()
+                for entry in pending.values()
+                if not entry.delivered and entry.task.done()
+            ]
 
     def _keep_result(self, message: MessageDict) -> None:
         """Keep one tool result until its round is in the history."""
@@ -968,9 +961,7 @@ class RunLoop:
         previous = self._pending_calls.get(call.id)
         if previous is not None:
             if previous.call != call:
-                raise _model_behavior_error(
-                    CHANGED_TOOL_CALL_ARGUMENTS, raw_response=None
-                )
+                raise ModelBehaviorError(CHANGED_TOOL_CALL_ARGUMENTS)
             return
 
         # Resolve the handler from this turn so current permissions still apply.
@@ -985,17 +976,13 @@ class RunLoop:
             or tools.tool_choice == ToolChoice.NONE.value
             or definition is None
         ):
-            raise _model_behavior_error(
-                "Async call has no permitted local handler.", raw_response=None
-            )
+            raise ModelBehaviorError("Async call has no permitted local handler.")
 
         # Check the call budget before reserving a call slot. A turn without
         # remaining round trips has no tools, so it cannot reach this check.
         limit = (tools.tool_call_limits or {}).get(name)
         if limit is not None and self._tool_call_counts.get(name, 0) >= limit:
-            raise _model_behavior_error(
-                "Async call exceeds the tool budget.", raw_response=None
-            )
+            raise ModelBehaviorError("Async call exceeds the tool budget.")
 
         # Count the call before starting it; do not retry work after a timeout.
         self._tool_call_counts[name] = self._tool_call_counts.get(name, 0) + 1
@@ -1218,9 +1205,8 @@ class RunLoop:
 
         # Validate the terminal contract before returning concrete values to the loop.
         if completed_event is None or completed_event.response is None:
-            raise _model_behavior_error(
-                "Streaming model call completed without a terminal response.",
-                raw_response=None,
+            raise ModelBehaviorError(
+                "Streaming model call completed without a terminal response."
             )
 
         return completed_event.response, completed_event
@@ -1235,23 +1221,23 @@ class RunLoop:
     ) -> list[MessageDict]:
         """Execute one model-emitted tool batch and return tool messages."""
         if tools is None:
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 "Runner received tool calls, but the agent exposes no tools.",
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
         if tools.tool_choice == ToolChoice.NONE.value:
-            raise _model_behavior_error(
+            raise ModelBehaviorError(
                 "Runner received tool calls even though tools were disabled for this turn.",
-                raw_response=response,
+                RunErrorDetails(raw_response=response),
             )
 
         # Validate the entire batch before any handler can have side effects.
         tool_definitions = {tool.name: tool for tool in tools.normalized_tools}
         for tool_call in tool_calls:
             if (tool_call.function.name or "") not in tool_definitions:
-                raise _model_behavior_error(
+                raise ModelBehaviorError(
                     "Runner received a tool call for an unknown tool.",
-                    raw_response=response,
+                    RunErrorDetails(raw_response=response),
                 )
 
         # Run the batch in parallel. If one call raises, stop the others before the
@@ -1297,8 +1283,9 @@ class RunLoop:
             )
 
         # Use the shared executor for local tools, hooks, cancellation, and tracing.
+        # It gets only this tool, with the settings of the turn.
+        tool_config = tools.with_tools((tool_definition,))
         if isinstance(tool_definition, Tool):
-            tool_config = replace(tools, tools=(tool_definition,))
             context = ToolExecutionContext(
                 run_id=str(self._agent.task_id),
                 agent_name=self._agent.name,
@@ -1326,12 +1313,9 @@ class RunLoop:
 
             return tool_messages[0]
 
-        raise _model_behavior_error(
-            (
-                "Runner received a non-executable tool call that "
-                "it does not know how to execute."
-            ),
-            raw_response=None,
+        raise ModelBehaviorError(
+            "Runner received a non-executable tool call that "
+            "it does not know how to execute."
         )
 
     async def _execute_agent_tool_call(
@@ -1345,15 +1329,12 @@ class RunLoop:
 
         # Return argument errors to the model so that it can correct the call.
         try:
-            parsed_input = _parse_delegated_tool_args(
-                tool_call=tool_call,
-                args_model=tool_definition.args_type(),
-            )
+            parsed_input = tool_definition.parse_arguments(tool_call.function.arguments)
         except ModelBehaviorError as exc:
             message = _tool_result_message(
                 tool_call=tool_call,
                 tool_name=tool_definition.name,
-                content=f"Error: {exc}",
+                content=str(exc),
             )
             self._keep_result(message)
 
@@ -1363,10 +1344,12 @@ class RunLoop:
         await self._hooks.on_tool_call_start(self._agent, tool_call)
 
         if isinstance(tool_definition, AgentTool):
-            delegated_result = await self._run_delegated_sub_agent(
-                visible_tools=tools,
-                tool_name=tool_definition.name,
+            delegated_result = await self._deliver_agent_tool(
+                recipient=delegated_agent_id(
+                    self._agent.id, tool_definition.name, kind=DelegationKind.TOOL
+                ),
                 descriptor=tool_definition.descriptor,
+                visible_tools=tools,
                 run_input=[parsed_input],
             )
         else:
@@ -1403,38 +1386,21 @@ class RunLoop:
         Without one, the child runs to completion via runtime messaging.
         """
 
-        # Resolve the child model and configuration before transferring state.
+        # Resolve the target before transferring state.
         if isinstance(tool_definition, HandoffTool):
-            handoff_descriptor = _resolved_child_descriptor(
-                self._agent, tool_definition.descriptor
-            )
+            handoff_descriptor = tool_definition.descriptor
         else:
             config = tool_definition.config
             handoff_descriptor = AgentDescriptor(
                 name=DEFAULT_HANDOFF_AGENT_NAME,
                 description=DEFAULT_HANDOFF_AGENT_DESCRIPTION,
-                model=config.model or self._model,
+                model=config.model,
                 instructions=config.instructions,
-                model_args=(
-                    dict(config.model_args)
-                    if config.model_args is not None
-                    else _model_args(self._agent)
-                ),
+                model_args=config.model_args,
                 schema=config.schema,
                 tools=config.tools,
             )
 
-        # Pass inherited tool sources through the existing child shim policy.
-        handoff_descriptor = replace(
-            handoff_descriptor,
-            shims=_child_shims(
-                agent=self._agent,
-                visible_tools=tools,
-                policy=handoff_descriptor.tools,
-                inherit_definitions=False,
-            )
-            + tuple(handoff_descriptor.shims or ()),
-        )
         await self._hooks.on_tool_call_start(self._agent, handoff_call)
         for emitter in self._event_emitters:
             emitter.handoff_start(
@@ -1447,11 +1413,9 @@ class RunLoop:
         # see why control moved, so we preserve the parent assistant tool-call
         # turn, add a synthetic tool acknowledgement, and then add the optional
         # user-side delegation message.
-        transferred_state = replace(
-            self._state,
-            instructions=handoff_descriptor.instructions,
-            history=[
-                *self._state.history,
+        transferred_state = self._state.hand_off(
+            handoff_descriptor.instructions,
+            [
                 response,
                 _tool_result_message(
                     tool_call=handoff_call,
@@ -1460,13 +1424,12 @@ class RunLoop:
                 ),
                 parsed_input.task or default_handoff_task_message(),
             ],
-            responses=list(self._state.responses),
         )
 
         recipient = delegated_agent_id(
             self._agent.id, tool_definition.name, kind=DelegationKind.HANDOFF
         )
-        child = self._bind_child(recipient, handoff_descriptor)
+        child = self._bind_child(recipient, handoff_descriptor, visible_tools=tools)
 
         # Let the next agent count its turns from the start of this run.
         with self._config.delegation.handoff(
@@ -1508,36 +1471,7 @@ class RunLoop:
         # The result of this run holds the state of this run, which now has the
         # conversation of the child. The frozen state of the child stays with
         # the child.
-        return replace(handoff_result, run_state=self._state)
-
-    async def _run_delegated_sub_agent(
-        self,
-        *,
-        visible_tools: Tools,
-        tool_name: str,
-        descriptor: AgentDescriptor,
-        run_input: list[RunHistoryItem],
-    ) -> str:
-        """Run one delegated sub-agent as a subroutine and return text output."""
-        child_descriptor = _resolved_child_descriptor(self._agent, descriptor)
-        child_descriptor = replace(
-            child_descriptor,
-            shims=_child_shims(
-                agent=self._agent,
-                visible_tools=visible_tools,
-                policy=child_descriptor.tools,
-                inherit_definitions=False,
-            )
-            + tuple(child_descriptor.shims or ()),
-        )
-
-        return await self._deliver_agent_tool(
-            recipient=delegated_agent_id(
-                self._agent.id, tool_name, kind=DelegationKind.TOOL
-            ),
-            descriptor=child_descriptor,
-            run_input=run_input,
-        )
+        return handoff_result.with_state(self._state)
 
     async def _run_default_agent_tool(
         self,
@@ -1565,25 +1499,18 @@ class RunLoop:
         try:
             child_descriptor = AgentDescriptor(
                 name=parsed_input.name,
-                model=tool_definition.model or self._model,
+                model=tool_definition.model,
                 instructions=tool_definition.resolved_instructions(),
-                model_args=(
-                    dict(tool_definition.model_args)
-                    if tool_definition.model_args is not None
-                    else _model_args(self._agent)
-                ),
+                model_args=tool_definition.model_args,
                 schema=tool_definition.output_schema,
                 tools=tool_definition.tools,
-                shims=_child_shims(
-                    agent=self._agent,
-                    visible_tools=visible_tools,
-                    policy=tool_definition.tools,
-                    inherit_definitions=True,
-                ),
             )
+
             return await self._deliver_agent_tool(
                 recipient=child_id,
                 descriptor=child_descriptor,
+                visible_tools=visible_tools,
+                inherit_shims=True,
                 run_input=[parsed_input.task],
             )
         finally:
@@ -1595,26 +1522,44 @@ class RunLoop:
         *,
         recipient: AgentId,
         descriptor: AgentDescriptor,
+        visible_tools: Tools,
         run_input: list[RunHistoryItem],
+        inherit_shims: bool = False,
     ) -> str:
         """Run one agent-as-tool child and render its result or failure."""
 
         # Use runtime delivery so child registration and lifecycle stay centralized.
-        child = self._bind_child(recipient, descriptor)
+        child = self._bind_child(
+            recipient,
+            descriptor,
+            visible_tools=visible_tools,
+            inherit_shims=inherit_shims,
+        )
         outcome = await self._send(child, run_input)
 
         # The outcome has only the text of an error. The child has the error itself
         # and its partial state.
         return delegated_result_text(outcome, child.run_failure)
 
-    def _bind_child(self, child_id: AgentId, descriptor: AgentDescriptor) -> Agent:
+    def _bind_child(
+        self,
+        child_id: AgentId,
+        descriptor: AgentDescriptor,
+        *,
+        visible_tools: Tools,
+        inherit_shims: bool = False,
+    ) -> Agent:
         # Pass run hooks to delegated children. Shim hooks follow shim
         # inheritance instead, so a child that inherits a shim does not get
         # its hooks twice.
         shim_hooks = self._shims.runner_hooks if self._shims is not None else ()
 
         return self._agent.bind_child(
-            child_id, descriptor, hooks=runner_hooks_without(self._hooks, shim_hooks)
+            child_id,
+            descriptor,
+            visible_tools=visible_tools,
+            inherit_shims=inherit_shims,
+            hooks=runner_hooks_without(self._hooks, shim_hooks),
         )
 
     async def _send(self, child: Agent, run_input: RunInput) -> DeliveryOutcome:
@@ -1641,70 +1586,6 @@ class RunLoop:
             return await child_stream.result()
         finally:
             await child_stream.aclose()
-
-
-def _resolved_child_descriptor(
-    parent: Agent, descriptor: AgentDescriptor
-) -> AgentDescriptor:
-    """Fill child descriptor model defaults from the current agent."""
-    model = descriptor.model or parent.model
-    model_args = (
-        dict(descriptor.model_args)
-        if descriptor.model_args is not None
-        else _model_args(parent)
-    )
-
-    return replace(
-        descriptor,
-        model=model,
-        model_args=model_args,
-    )
-
-
-def _parse_delegated_tool_args[ArgsT: BaseModel](
-    *,
-    tool_call: ToolCall,
-    args_model: type[ArgsT],
-) -> ArgsT:
-    """Validate one delegated-agent tool call into structured task input."""
-    raw_arguments = tool_call.function.arguments or "{}"
-    try:
-        parsed_arguments = json.loads(raw_arguments)
-    except json.JSONDecodeError as exc:
-        raise ModelBehaviorError(
-            f"Invalid arguments for delegated tool '{tool_call.function.name}': {exc}"
-        ) from exc
-
-    try:
-        return args_model.model_validate(parsed_arguments)
-    except ValidationError as exc:
-        raise ModelBehaviorError(
-            f"Invalid arguments for delegated tool '{tool_call.function.name}': {exc}"
-        ) from exc
-
-
-def _child_shims(
-    *,
-    agent: Agent,
-    visible_tools: Tools,
-    policy: ToolConfig,
-    inherit_definitions: bool,
-) -> tuple[Shim, ...]:
-    """Resolve inherited dynamic sources separately from child-local tools."""
-    visible_names = frozenset(tool.name for tool in visible_tools.normalized_tools)
-    allowed = inherited_tool_names(policy)
-    names = visible_names if allowed is None else visible_names & allowed
-
-    # Use the bound manager to retain only the child-visible tool sources.
-    manager = agent.bound_shim_manager
-    if manager is not None:
-        return manager.child_shims(
-            names,
-            inherit_definitions=inherit_definitions,
-            allowed=allowed,
-        )
-
-    return tuple(agent.shims or ()) if inherit_definitions else ()
 
 
 def _tool_result_message(
@@ -1735,80 +1616,3 @@ def _unanswered_tool_calls(history: Sequence[RunHistoryItem]) -> list[ToolCall]:
             unanswered.pop(str(item["tool_call_id"]), None)
 
     return list(unanswered.values())
-
-
-def _final_answer(
-    responses: Sequence[ModelResponse], history: Sequence[RunHistoryItem]
-) -> Message | None:
-    """Return the final answer of the model if the conversation ends with it."""
-    response = responses[-1] if responses else None
-    if response is None or not response.choices:
-        return None
-
-    message = response.choices[0].message
-    if message.role != MessageRole.ASSISTANT.value or message.tool_calls:
-        return None
-
-    # A state from a store has the response as a plain message, so compare the content.
-    if render_request_messages(None, history[-1:]) != render_request_messages(
-        None, [response]
-    ):
-        return None
-
-    return message
-
-
-def _model_args(agent: Agent) -> dict[str, object] | None:
-    """Return a defensive copy of the agent's model-call arguments."""
-    model_args = agent.model_args
-    if model_args is None:
-        return None
-
-    # Copy so per-call mutations (e.g. provider-side updates) never leak
-    # back into the agent descriptor.
-    return dict(model_args)
-
-
-def _limit_tools(
-    tools: Tools,
-    tool_call_counts: dict[str, int],
-    tool_round_trips: int,
-) -> Tools:
-    """Apply tool visibility limits using incremental counters."""
-    if not tools.normalized_tools:
-        return replace(tools, tool_choice=ToolChoice.NONE.value)
-    if tools.tool_choice == ToolChoice.NONE.value:
-        return tools
-
-    max_round_trips = tools.max_tool_round_trips
-    if max_round_trips is not None and tool_round_trips >= max_round_trips:
-        return replace(tools, tools=(), tool_choice=ToolChoice.NONE.value)
-
-    if not tools.tool_call_limits:
-        return tools
-
-    active_tools = tuple(
-        tool
-        for tool in tools.normalized_tools
-        if tool.name not in tools.tool_call_limits
-        or tool_call_counts.get(tool.name, 0) < tools.tool_call_limits[tool.name]
-    )
-    if not active_tools:
-        return replace(tools, tools=(), tool_choice=ToolChoice.NONE.value)
-    if len(active_tools) == len(tools.normalized_tools):
-        return tools
-
-    # Strip exhausted tools from later requests.
-    return replace(tools, tools=active_tools)
-
-
-def _model_behavior_error(
-    message: str,
-    *,
-    raw_response: ModelResponse | None,
-) -> ModelBehaviorError:
-    """Create a ``ModelBehaviorError`` annotated with raw response details."""
-    error = ModelBehaviorError(message)
-    error.run_data = RunErrorDetails(raw_response=raw_response)
-
-    return error

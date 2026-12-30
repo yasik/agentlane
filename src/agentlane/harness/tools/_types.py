@@ -1,8 +1,8 @@
 """Shared types for first-party harness tools."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Self
 
 from agentlane.models import ToolSpec
 
@@ -32,3 +32,7 @@ class HarnessToolDefinition:
             "prompt_guidelines",
             tuple(self.prompt_guidelines),
         )
+
+    def with_guideline(self, guideline: str) -> Self:
+        """Return the same definition with one more guideline at the end."""
+        return replace(self, prompt_guidelines=(*self.prompt_guidelines, guideline))

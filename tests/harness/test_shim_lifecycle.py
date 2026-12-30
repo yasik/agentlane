@@ -7,7 +7,6 @@ from typing import Any
 import pytest
 
 from agentlane.harness import AgentDescriptor, RunResult, RunState
-from agentlane.harness._tooling import filter_tools
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
     ExcludeToolsShim,
@@ -326,7 +325,7 @@ def test_empty_name_filter_preserves_settings_for_later_source() -> None:
     )
     turn = PreparedTurn(
         run_state=run_state(),
-        tools=filter_tools(settings, names=frozenset()),
+        tools=settings.only(()),
         model_args=None,
     )
     source = named_tool("source_read")

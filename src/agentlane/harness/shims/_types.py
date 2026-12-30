@@ -1,6 +1,6 @@
 """Shared shim context and turn-preparation types."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any
 
 from agentlane.models import Tools, ToolSpec, render_instruction_text
@@ -141,14 +141,8 @@ class PreparedTurn:
         """Apply exclusions to the current complete tool contribution."""
         if self.tools is None or not self._excluded_tool_names:
             return
-        self.tools = replace(
-            self.tools,
-            tools=tuple(
-                tool
-                for tool in self.tools.normalized_tools
-                if tool.name not in self._excluded_tool_names
-            ),
-        )
+
+        self.tools = self.tools.without(self._excluded_tool_names)
 
     def replace_tools(self, tools: Tools | None) -> None:
         """Replace the tool configuration of this turn.

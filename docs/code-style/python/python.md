@@ -61,6 +61,63 @@ shared [design and review rules](../design.md).
   or a Pydantic model that other code reads, and the data of an exception. A
   dataclass that keeps internal state for its own methods is not a data type.
 
+## State of entities
+
+This rule is mandatory. A class that represents a logical entity is a container
+of state. Examples are a run, an agent configuration, a tool set, a connection,
+and an approval record. Only the methods of the class change that state.
+
+Code outside the class must not do these operations on an entity:
+
+- Call `dataclasses.replace`, `copy.replace`, or `model_copy(update=...)`.
+- Assign a field, for example `error.run_data = details`.
+- Change a collection of the entity in place, for example with `append`,
+  `update`, or an item assignment.
+
+Such code hides a change of state in the caller. The class does not show which
+states are possible, and a search for its transitions does not find them.
+
+Use one of these forms:
+
+- **A value that the object has from its start** is an argument of the
+  constructor.
+- **A change of a mutable entity** is a method with the name of the transition.
+- **A different version of an immutable entity** is a method that returns the new
+  object. In the class, that method can call `replace(self, ...)`. This is the
+  only permitted use of `replace` for an entity.
+
+```python
+# Wrong: the caller fills the error after its construction.
+error = ModelBehaviorError(message)
+error.run_data = RunErrorDetails(raw_response=response)
+
+# Right: the constructor takes the details.
+error = ModelBehaviorError(message, RunErrorDetails(raw_response=response))
+
+# Wrong: the caller overrides the configuration of a different object.
+child = replace(descriptor, model=descriptor.model or parent.model)
+
+# Right: the entity has a method for this derivation.
+child = descriptor.as_child(
+    model=parent.model, model_args=parent.model_args, inherited_shims=shims
+)
+
+# Wrong: the caller does the transition.
+self._emit(replace(record, status=ToolApprovalStatus.RESOLVED, final_decision=decision))
+
+# Right: the record has the transition.
+self._emit(record.resolved(decision))
+```
+
+There is one exception. You can set the fields of a pure data class or a Pydantic
+model that exists only for serialization or deserialization. Examples are a
+provider payload, a snapshot record, and the exported data of a trace span. If the
+type has a lifecycle, a rule about its values, or an owner, it is an entity.
+
+Do not add a generic `update(**fields)` method or one setter for each field. They
+have the same defect. For the design of the transitions and the ownership of
+state, see [State changes](../design.md#state-changes).
+
 ## Comments and docstrings
 
 - Use [comments.md](./comments.md) for comment policy and examples.

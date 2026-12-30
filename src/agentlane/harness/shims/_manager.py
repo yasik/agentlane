@@ -1,7 +1,6 @@
 """Private shim-session manager for one bound harness agent."""
 
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import Any, Self
 
 from agentlane.models import MessageDict, ModelResponse
@@ -31,9 +30,7 @@ class _InheritedShim(DelegatingShim):
         self._bindings = bindings
 
     async def bind(self, context: ShimBindingContext) -> BoundShim:
-        return await self.inner.bind(
-            replace(context, tool_source_bindings=self._bindings)
-        )
+        return await self.inner.bind(context.restricted_to(self._bindings))
 
 
 class BoundShimManager:
@@ -218,6 +215,9 @@ class BoundShimManager:
                 all. A name can be in `allowed` but not in `names`, because the
                 parent used all its calls to that tool.
         """
+        if allowed is not None:
+            names &= allowed
+
         shims: list[Shim] = []
         for definition, session in zip(self._definitions, self._sessions, strict=True):
             bindings = session.inherit_tools(names)

@@ -5,7 +5,7 @@ lifecycle and the runner.
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, Self, TypedDict, cast
 
@@ -200,6 +200,20 @@ class RunState:
             shim_state=self.shim_state.copy(),
         )
 
+    def hand_off(
+        self, instructions: RunInstructions, items: Sequence[RunHistoryItem]
+    ) -> Self:
+        """Return a working state for the agent that takes over the conversation.
+
+        The new state has the instructions of that agent, and the items after the
+        history of this state. This state does not change.
+        """
+        state = self.branch()
+        state.instructions = instructions
+        state.append_history_items(items)
+
+        return state
+
     def as_frozen(self) -> Self:
         """Return this conversation as a frozen state.
 
@@ -326,6 +340,14 @@ class RunResult:
     A direct call of a `Runner` returns the state that the caller gave, and
     nothing freezes it.
     """
+
+    def with_state(self, state: RunState) -> Self:
+        """Return this result with `state` as the state of the completed run."""
+        # A runner can return a subclass that has a different constructor.
+        result = copy(self)
+        result.run_state = state
+
+        return result
 
     def to_dict(self) -> RunResultRecord:
         """Return all result fields with strict native inspection conversion.

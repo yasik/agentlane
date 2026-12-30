@@ -501,14 +501,14 @@ def test_default_agent_attaches_subagents_as_tools() -> None:
 
 
 def test_default_agent_attaches_subagents_as_handoffs() -> None:
-    child = AgentDescriptor(name="escalation")
+    own, child = AgentDescriptor(name="own"), AgentDescriptor(name="escalation")
     agent = DefaultAgent(
-        descriptor=AgentDescriptor(name="triage-lead"),
+        descriptor=AgentDescriptor(name="triage-lead", handoffs=(own,)),
         subagents=[child],
         subagent_link=SubagentLink.HANDOFF,
     )
 
-    assert agent.resolved_descriptor.handoffs == (child,)
+    assert agent.resolved_descriptor.handoffs == (own, child)
 
 
 def test_default_agent_subagents_rejects_markdown_path() -> None:

@@ -17,7 +17,6 @@ from agentlane.runtime import CancellationToken
 
 from .._constants import DEFAULT_SKILLS_SHIM_NAME
 from .._run import ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX, RunState, ShimState
-from .._tooling import exclude_tools, filter_tools
 from ..shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
 from ._catalog import SkillCatalog
 from ._loader import SkillLoader
@@ -372,17 +371,20 @@ def apply_active_skill_tool_filters(
         )
         if (manifest := catalog.get(skill_name)) is not None
     ]
-    if not active_manifests:
+    if tools is None or not active_manifests:
         return tools
 
-    filtered_tools = tools
     denied_names = frozenset(
         tool_name
         for manifest in active_manifests
         for tool_name in manifest.disallowed_tools
     )
     if denied_names:
-        filtered_tools = exclude_tools(filtered_tools, names=denied_names)
+        tools = tools.without(denied_names)
+
+        # With no permitted tool, the turn has no tool configuration.
+        if not tools.tools:
+            return None
 
     explicit_tool_sets = [
         manifest.tools for manifest in active_manifests if manifest.tools is not None
@@ -391,6 +393,6 @@ def apply_active_skill_tool_filters(
         allowed_names = frozenset(
             tool_name for tool_names in explicit_tool_sets for tool_name in tool_names
         )
-        filtered_tools = filter_tools(filtered_tools, names=allowed_names)
+        tools = tools.only(allowed_names)
 
-    return filtered_tools
+    return tools

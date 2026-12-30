@@ -2,8 +2,8 @@
 
 import abc
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Self
 
 from agentlane.models import MessageDict, ModelResponse
 from agentlane.models.run import RunContext
@@ -39,6 +39,10 @@ class ShimBindingContext:
 
     When nonempty, dynamic sources without an identity match must stay inactive.
     """
+
+    def restricted_to(self, bindings: tuple[ToolSourceBinding, ...]) -> Self:
+        """Return the same context with these bindings as the source allowlist."""
+        return replace(self, tool_source_bindings=bindings)
 
 
 class BoundShim:

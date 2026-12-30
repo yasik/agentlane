@@ -2,7 +2,6 @@
 
 from collections.abc import Iterable
 
-from .._tooling import filter_tools
 from ._base import (
     BoundShim,
     DelegatingBoundShim,
@@ -43,5 +42,6 @@ class _BoundLimitToolsShim(DelegatingBoundShim):
         before = turn.tools.normalized_tools if turn.tools else ()
         await super().prepare_turn(turn)
 
-        names = self._names.union(tool.name for tool in before)
-        turn.replace_tools(filter_tools(turn.tools, names=names))
+        if turn.tools is not None:
+            names = self._names.union(tool.name for tool in before)
+            turn.replace_tools(turn.tools.only(names))

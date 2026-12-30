@@ -48,11 +48,13 @@ This excerpt shows preparation followed by conditional extension work and tool
 restrictions:
 
 ```python
-# Build this turn from the agent's configured defaults.
+# Build this turn from the agent's configured defaults. The turn gets its own
+# arguments, so a shim cannot change those of the agent.
+model_args = self._agent.model_args
 turn = PreparedTurn(
     run_state=self._state,
     tools=self._agent.tools,
-    model_args=_model_args(self._agent),
+    model_args=None if model_args is None else dict(model_args),
     transient_state=self._transient_state,
 )
 
@@ -63,7 +65,9 @@ if self._shims is not None:
 # Remove exhausted tools before the next model request.
 if turn.tools is not None:
     turn.replace_tools(
-        _limit_tools(turn.tools, self._tool_call_counts, self._tool_round_trips)
+        turn.tools.after_calls(
+            self._tool_call_counts, round_trips=self._tool_round_trips
+        )
     )
 
 return turn

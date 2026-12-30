@@ -5,7 +5,6 @@ import json
 import time
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import replace
 from typing import Any, Protocol, cast, runtime_checkable
 
 from agentlane.models import (
@@ -247,9 +246,8 @@ class _BoundCompactionShim(BoundShim):
             return
 
         if error is not None:
-            report = replace(
-                report,
-                compacted=False,
+            report = report.rejected(
+                error,
                 items_after=len(turn.run_state.history),
                 estimated_tokens_after=self._estimator(
                     render_request_messages(
@@ -257,12 +255,9 @@ class _BoundCompactionShim(BoundShim):
                     )
                 )
                 + _request_overhead(turn, self._estimator),
-                dropped_items=(),
-                error=str(error),
             )
         else:
-            report = replace(
-                report,
+            report = report.accepted(
                 items_after=len(turn.history),
                 estimated_tokens_after=self._estimator(messages)
                 + _request_overhead(turn, self._estimator),

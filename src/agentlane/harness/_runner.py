@@ -13,7 +13,6 @@ from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._run import RunResult, RunState
 from ._run_loop import AgentDelegationState, RunConfig, RunLoop
 from ._stream import RunStream
-from ._task import Task
 
 if TYPE_CHECKING:
     from .tools import ToolApprovalEvent
@@ -73,7 +72,7 @@ class Runner:
 
     async def run(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -81,8 +80,7 @@ class Runner:
     ) -> RunResult:
         """Execute the generic harness loop for the provided run state.
 
-        `agent` must be an `Agent` with a configured `model`. This method raises
-        a `RuntimeError` for other tasks.
+        `agent` must have a configured `model`.
 
         The run owns `state` and changes it, so `state` must be a working
         state: for a frozen state, pass `state.branch()`. The lifecycle
@@ -90,7 +88,7 @@ class Runner:
         baseline. The result holds the same state object.
         """
         return await RunLoop(
-            _as_agent(agent),
+            agent,
             state,
             self._config,
             hooks=coerce_runner_hooks(hooks),
@@ -99,7 +97,7 @@ class Runner:
 
     def run_stream(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -128,7 +126,7 @@ class Runner:
 
     def run_events(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -170,7 +168,7 @@ class Runner:
     async def _run_stream_task(
         self,
         *,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         stream: RunStream | RunEventStream,
         hooks: RunnerHooks,
@@ -179,7 +177,7 @@ class Runner:
         """Drive one streamed run and resolve the provided stream handle."""
         try:
             result = await RunLoop(
-                _as_agent(agent),
+                agent,
                 state,
                 self._config,
                 hooks=hooks,
@@ -193,11 +191,3 @@ class Runner:
             raise
         else:
             stream.finish(result)
-
-
-def _as_agent(task: Task) -> Agent:
-    """Narrow the type that the lifecycle passes to the type that a run needs."""
-    if not isinstance(task, Agent):
-        raise RuntimeError("A run needs an `Agent`.")
-
-    return task

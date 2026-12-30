@@ -19,9 +19,10 @@ from typing import (
     runtime_checkable,
 )
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from ..runtime import CancellationToken
+from ._exceptions import ModelBehaviorError
 from ._strict_schema import ensure_strict_json_schema
 
 _FRAMEWORK_TOOL_PARAMETERS = frozenset(("cancellation_token", "context"))
@@ -229,6 +230,33 @@ class ToolSpec[ArgsT: BaseModel]:
     def args_type(self) -> type[ArgsT]:
         """Return the pydantic arguments model type for the tool."""
         return self._args_model
+
+    def parse_arguments(self, arguments: str | None) -> ArgsT:
+        """Validate the JSON arguments of one tool call.
+
+        Args:
+            arguments: Arguments as the model wrote them. An empty value means no
+                arguments.
+
+        Raises:
+            ModelBehaviorError: If the tool cannot accept the arguments. The message
+                is for the model, so that it can correct the call.
+        """
+        try:
+            values = json.loads(arguments or "{}")
+        except json.JSONDecodeError as exc:
+            raise ModelBehaviorError(
+                f"Invalid arguments for {self.name}. "
+                f"Please call {self.name} with the required parameters."
+            ) from exc
+
+        try:
+            return self.args_type().model_validate(values)
+        except ValidationError as exc:
+            raise ModelBehaviorError(
+                f"Invalid arguments for {self.name}: {exc}. "
+                f"Please retry with valid parameters."
+            ) from exc
 
 
 class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):

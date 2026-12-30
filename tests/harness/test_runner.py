@@ -27,6 +27,7 @@ from agentlane.harness._handoff import (
     delegated_result_text,
     normalize_delegation_tool_name,
 )
+from agentlane.harness.agents import DefaultAgent
 from agentlane.messaging import AgentId, DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import (
     MessageDict,
@@ -1526,6 +1527,7 @@ def test_agent_child_inherits_tools_and_settings_but_no_handoffs() -> None:
     child = parent.bind_child(
         AgentId.from_values("child", "one"),
         AgentDescriptor(name="Child"),
+        visible_tools=cast(Tools, parent.tools),
         hooks=RunnerHooks(),
     )
 
@@ -1550,10 +1552,14 @@ def test_child_keeps_its_tool_settings_when_the_parent_has_only_handoffs() -> No
     child = parent.bind_child(
         child_id,
         AgentDescriptor(name="Child", tools=INHERIT_TOOLS.with_tools(own_tools)),
+        visible_tools=cast(Tools, parent.tools),
         hooks=RunnerHooks(),
     )
     child_without_tools = parent.bind_child(
-        child_id, AgentDescriptor(name="Child"), hooks=RunnerHooks()
+        child_id,
+        AgentDescriptor(name="Child"),
+        visible_tools=cast(Tools, parent.tools),
+        hooks=RunnerHooks(),
     )
 
     assert child.tools == own_tools
@@ -2323,6 +2329,38 @@ def test_runner_run_stream_exposes_live_run_state_to_tool_handler() -> None:
         assert context.run_state.active_skill_names == ("alpha", "beta")
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_handoff_keeps_the_result_of_a_custom_runner() -> None:
+    class CachedResult(RunResult):
+        def __init__(self, answer: str) -> None:
+            super().__init__(final_output=answer, responses=[], turn_count=7)
+            self.source = "cache"
+
+    class CachingRunner(Runner):
+        async def run(self, agent: Agent, state: RunState, **options: Any) -> RunResult:
+            if agent.name == "specialist":
+                return CachedResult("cached")
+            return await super().run(agent, state, **options)
+
+    call = _make_tool_call(tool_id="call-1", name="specialist", arguments="{}")
+    model = _SequenceModel([make_assistant_response(content=None, tool_calls=[call])])
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="Manager",
+            model=model,
+            handoffs=(AgentDescriptor(name="specialist"),),
+        ),
+        runner=CachingRunner(),
+    )
+
+    result = await agent.run("go")
+
+    assert isinstance(result, CachedResult)
+    assert (result.final_output, result.turn_count) == ("cached", 7)
+    assert result.source == "cache"
+    assert result.run_state is agent.run_state
 
 
 def test_handoff_inherits_resolved_parent_model() -> None:

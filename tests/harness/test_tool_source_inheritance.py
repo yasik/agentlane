@@ -1,6 +1,6 @@
 """Generic dynamic tool inheritance through child agents and wrapper chains."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, TypeGuard, cast
 
@@ -307,13 +307,12 @@ async def test_restricted_source_inherits_parent_execution_settings(
     handoffs = None
     default_handoff = None
     if kind == "generic":
-        parent_tools = replace(
-            parent_tools,
-            tools=[DefaultAgentTool(model=child_model, tools=policy)],
+        parent_tools = parent_tools.with_tools(
+            [DefaultAgentTool(model=child_model, tools=policy)]
         )
         call = _call("agent", '{"name":"child","task":"test"}')
     elif kind == "predefined":
-        parent_tools = replace(parent_tools, tools=[child.as_tool()])
+        parent_tools = parent_tools.with_tools([child.as_tool()])
         call = _call("child")
     elif kind == "handoff":
         handoffs = (child,)
@@ -397,23 +396,30 @@ async def test_child_local_additions_survive_inherited_source_restrictions(
     assert "remote__write" not in _names(child_model)
 
 
+@pytest.mark.parametrize(
+    "policy", [INHERIT_TOOLS, RESTRICT_TOOLS.only("remote__read", "remote__write")]
+)
 @pytest.mark.asyncio
-async def test_inherited_source_cannot_restore_parent_exclusions() -> None:
+async def test_inherited_source_cannot_restore_parent_exclusions(
+    policy: ToolConfig,
+) -> None:
     catalog = _ToolCatalog()
     child_model = SequenceModel([make_assistant_response("child done")])
     parent_model = SequenceModel(
         [
             make_assistant_response(
-                None, tool_calls=[_call("agent", '{"name":"child","task":"test"}')]
+                None, tool_calls=[_call("child", '{"task":"test"}')]
             ),
             make_assistant_response("done"),
         ]
     )
+    # A predefined child does not inherit the shim that excludes the tool.
+    child = AgentDescriptor(name="child", model=child_model, tools=policy)
     await DefaultAgent(
         descriptor=AgentDescriptor(
             name="parent",
             model=parent_model,
-            tools=Tools(tools=[DefaultAgentTool(model=child_model)]),
+            tools=Tools(tools=[child.as_tool()]),
             shims=(ExcludeToolsShim(names=("remote__write",)), _source(catalog)),
         )
     ).run("test")
@@ -557,12 +563,11 @@ class _AuditedBoundShim(DelegatingBoundShim):
         await super().prepare_turn(turn)
         if turn.tools is not None:
             turn.replace_tools(
-                replace(
-                    turn.tools,
-                    tools=tuple(
+                turn.tools.with_tools(
+                    [
                         self._guard_tool(tool) if _is_source_tool(tool) else tool
                         for tool in turn.tools.normalized_tools
-                    ),
+                    ]
                 )
             )
 

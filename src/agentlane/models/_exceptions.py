@@ -14,9 +14,9 @@ class ModelsException(Exception):
 
     run_data: RunErrorDetails | None
 
-    def __init__(self, *args: object) -> None:
+    def __init__(self, *args: object, run_data: RunErrorDetails | None = None) -> None:
         super().__init__(*args)
-        self.run_data = None
+        self.run_data = run_data
 
 
 class ModelBehaviorError(ModelsException):
@@ -26,6 +26,12 @@ class ModelBehaviorError(ModelsException):
 
     message: str
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, run_data: RunErrorDetails | None = None) -> None:
+        """Create the error.
+
+        Args:
+            message: Description of the problem.
+            run_data: Optional details of the run, such as the raw model response.
+        """
+        super().__init__(message, run_data=run_data)
         self.message = message
-        super().__init__(message)

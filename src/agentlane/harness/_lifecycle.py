@@ -23,7 +23,7 @@ import re
 from asyncio import Future, get_running_loop
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
 from faker import Faker
@@ -173,6 +173,47 @@ class AgentDescriptor:
         if self.name.strip() == "":
             self.name = _generated_agent_name()
 
+    def with_model(self, model: Model[ModelResponse] | None) -> Self:
+        """Return this configuration with a different model."""
+        return replace(self, model=model)
+
+    def with_instructions(self, instructions: RunInstructions) -> Self:
+        """Return this configuration with different instructions."""
+        return replace(self, instructions=instructions)
+
+    def with_tools(self, tools: ToolConfig) -> Self:
+        """Return this configuration with a different tool policy."""
+        return replace(self, tools=tools)
+
+    def with_shims(self, shims: Sequence[Shim]) -> Self:
+        """Return this configuration with these shims in place of its own."""
+        return replace(self, shims=shims)
+
+    def with_added_handoffs(self, handoffs: Sequence[Self]) -> Self:
+        """Return this configuration with these handoff targets after its own."""
+        return replace(self, handoffs=(*(self.handoffs or ()), *handoffs))
+
+    def as_child(
+        self,
+        *,
+        model: Model[ModelResponse] | None,
+        model_args: dict[str, Any] | None,
+        inherited_shims: Sequence[Shim],
+    ) -> Self:
+        """Return the configuration that this agent has as a child.
+
+        Args:
+            model: Model of the parent, for a child without its own model.
+            model_args: Model arguments of the parent, for a child without its own.
+            inherited_shims: Shims of the parent. They come before those of the child.
+        """
+        return replace(
+            self,
+            model=self.model or model,
+            model_args=model_args if self.model_args is None else self.model_args,
+            shims=(*inherited_shims, *(self.shims or ())),
+        )
+
     def as_tool(
         self,
         *,
@@ -285,12 +326,12 @@ class DefaultHandoffTool(ToolSpec[DelegatedTaskInput]):
         self.config = config
 
 
-class LifecycleRunner(Protocol):
-    """Structural runner protocol used by the lifecycle queue."""
+class LifecycleRunner[AgentT: Task](Protocol):
+    """Structural protocol of a runner for one type of agent."""
 
     async def run(
         self,
-        agent: Task,
+        agent: AgentT,
         state: RunState,
         *,
         hooks: RunnerHooks | None = None,
@@ -299,7 +340,7 @@ class LifecycleRunner(Protocol):
 
     def run_stream(
         self,
-        agent: Task,
+        agent: AgentT,
         state: RunState,
         *,
         hooks: RunnerHooks | None = None,
@@ -308,7 +349,7 @@ class LifecycleRunner(Protocol):
 
     def run_events(
         self,
-        agent: Task,
+        agent: AgentT,
         state: RunState,
         *,
         hooks: RunnerHooks | None = None,
@@ -338,7 +379,7 @@ class _QueuedRunInput:
     """Optional brokered approval event source for event-streamed inputs."""
 
 
-class AgentLifecycle:
+class AgentLifecycle[AgentT: Task]:
     """Owns per-agent run state and next-turn input queueing.
 
     The lifecycle coordinates two concerns:
@@ -410,8 +451,8 @@ class AgentLifecycle:
     async def enqueue_input(
         self,
         *,
-        agent: Task,
-        runner: LifecycleRunner,
+        agent: AgentT,
+        runner: LifecycleRunner[AgentT],
         run_input: RunInput,
         cancellation_token: CancellationToken | None = None,
     ) -> RunResult:
@@ -448,8 +489,8 @@ class AgentLifecycle:
     async def enqueue_input_stream(
         self,
         *,
-        agent: Task,
-        runner: LifecycleRunner,
+        agent: AgentT,
+        runner: LifecycleRunner[AgentT],
         run_input: RunInput,
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
@@ -485,8 +526,8 @@ class AgentLifecycle:
     async def enqueue_input_events(
         self,
         *,
-        agent: Task,
-        runner: LifecycleRunner,
+        agent: AgentT,
+        runner: LifecycleRunner[AgentT],
         run_input: RunInput,
         approval_events: AsyncIterator["ToolApprovalEvent"] | None = None,
         cancellation_token: CancellationToken | None = None,
@@ -522,7 +563,7 @@ class AgentLifecycle:
         return stream
 
     async def _ensure_bound_extensions(
-        self, *, agent: Task, run_input: RunInput
+        self, *, agent: AgentT, run_input: RunInput
     ) -> None:
         """Bind shims and resolve the cached hook composition once."""
         if self._bound_shim_manager is not None:
@@ -551,8 +592,8 @@ class AgentLifecycle:
     async def _drain_pending_inputs(
         self,
         *,
-        agent: Task,
-        runner: LifecycleRunner,
+        agent: AgentT,
+        runner: LifecycleRunner[AgentT],
     ) -> None:
         """Drain queued turns sequentially until the queue is empty.
 
@@ -670,8 +711,9 @@ class AgentLifecycle:
                     # same frozen state.
                     working_state.freeze()
                     self._run_state = working_state
-                    result.run_state = working_state
-                    _resolve_queued_input(active_input, result)
+                    _resolve_queued_input(
+                        active_input, result.with_state(working_state)
+                    )
 
                 # Keep the active input until its outcome is delivered. An
                 # escaping cancellation must still fail its stream or future.
@@ -700,15 +742,11 @@ class AgentLifecycle:
         self, active_input: _QueuedRunInput, exc: BaseException, state: RunState
     ) -> None:
         """Record the failure of one run and report it to the caller."""
-        failure = RunFailure(exc, state)
+        self._run_failure = RunFailure(exc, state)
 
         # The next queued run can start before the consumer of a stream reads the
         # failure, so the stream keeps its own.
-        self._run_failure = failure
-        if not isinstance(active_input.completion, Future):
-            active_input.completion.run_failure = failure
-
-        _fail_queued_input(active_input, exc)
+        _fail_queued_input(active_input, exc, self._run_failure)
 
     def _next_state(self, run_input: RunInput) -> RunState:
         """Build the private working state for one input."""
@@ -830,12 +868,13 @@ def _resolve_queued_input(queued_input: _QueuedRunInput, result: RunResult) -> N
 def _fail_queued_input(
     queued_input: _QueuedRunInput,
     exc: BaseException,
+    run_failure: RunFailure | None = None,
 ) -> None:
     """Fail one queued terminal or streaming input."""
     if isinstance(queued_input.completion, Future):
         _set_future_exception(queued_input.completion, exc)
     else:
-        queued_input.completion.fail(exc)
+        queued_input.completion.fail(exc, run_failure)
 
 
 def _consume_drain_task_result(task: asyncio.Task[None]) -> None:

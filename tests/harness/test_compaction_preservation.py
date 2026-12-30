@@ -883,9 +883,7 @@ async def test_candidate_estimate_matches_assembled_context_with_missing_anchor(
 
     async def select(view: PreservationRequest) -> PreservationSelection:
         source_id = next(block.id for block in view.blocks if source in block.messages)
-        candidate = replace(
-            view.default, block_ids=(*view.default.block_ids, source_id)
-        )
+        candidate = view.default.with_block(source_id)
         estimated.append(view.estimate_tokens(candidate))
 
         # Editing the inspection view cannot change canonical costing or output.
@@ -934,7 +932,7 @@ async def test_interleaved_steering_and_parallel_tool_results_are_one_block() ->
         )
         assert len(block.messages) == 4
 
-        return replace(view.default, block_ids=(*view.default.block_ids, block.id))
+        return view.default.with_block(block.id)
 
     result = await DefaultCompactor(_config(), selector=select).compact(
         _request(history, model)

@@ -1,8 +1,14 @@
 import abc
 import enum
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from typing import Any, Literal, Self, cast
 
 import httpx
@@ -141,6 +147,22 @@ class Config:
     created from the same factory, enabling global rate limiting per model.
     """
 
+    def with_options(self, options: Mapping[str, Any]) -> tuple[Self, dict[str, Any]]:
+        """Apply the options that are settings of this configuration.
+
+        Args:
+            options: Settings of this configuration and other options, by name.
+
+        Returns:
+            The configuration with its new settings, and the options that are not
+            settings of it, such as default arguments of the model call.
+        """
+        names = {config_field.name for config_field in fields(self)}
+        settings = {name: options[name] for name in options if name in names}
+        others = {name: options[name] for name in options if name not in names}
+
+        return replace(self, **settings), others
+
     def to_trace_settings(self) -> dict[str, Any]:
         """Convert the configuration to trace settings."""
         trace_settings: dict[str, Any] = {}
@@ -246,6 +268,56 @@ class Tools:
                     cast(Tool[Any, Any], tool)  # type: ignore[redundant-cast]
                 )
         return tuple(executable_tools)
+
+    def with_tools(self, tools: Sequence[ToolSource]) -> Self:
+        """Return the same settings with these tools."""
+        return replace(self, tools=tools)
+
+    def with_parallel_calls(self) -> Self:
+        """Return the same tools, which the model can call in parallel."""
+        return replace(self, parallel_tool_calls=True)
+
+    def only(self, names: Collection[str]) -> Self:
+        """Return the same settings with only the named tools."""
+        return self.with_tools(
+            [tool for tool in self.normalized_tools if tool.name in names]
+        )
+
+    def without(self, names: Collection[str]) -> Self:
+        """Return the same settings without the named tools."""
+        return self.with_tools(
+            [tool for tool in self.normalized_tools if tool.name not in names]
+        )
+
+    def after_calls(self, call_counts: Mapping[str, int], *, round_trips: int) -> Self:
+        """Return the tools that a run can still use after these calls.
+
+        Args:
+            call_counts: Number of calls that the run made, by tool name.
+            round_trips: Number of LLM → tool → LLM cycles that the run made.
+        """
+        if self.tool_choice == ToolChoice.NONE.value:
+            return self
+
+        # The model must answer without tools after the last round trip.
+        if (
+            self.max_tool_round_trips is not None
+            and round_trips >= self.max_tool_round_trips
+        ):
+            return self._without_tool_use()
+
+        # Remove the tools that have no calls left.
+        exhausted = {
+            name
+            for name, limit in (self.tool_call_limits or {}).items()
+            if call_counts.get(name, 0) >= limit
+        }
+        remaining = self.without(exhausted) if exhausted else self
+
+        return remaining if remaining.tools else self._without_tool_use()
+
+    def _without_tool_use(self) -> Self:
+        return replace(self, tools=(), tool_choice=ToolChoice.NONE.value)
 
     def as_args(self) -> dict[str, Any]:
         """Render the configuration into the kwargs expected by LiteLLM."""

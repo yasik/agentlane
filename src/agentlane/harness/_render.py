@@ -122,7 +122,7 @@ def _as_message_dict(item: object) -> dict[str, object] | None:
 def _assistant_message_from_response(response: ModelResponse) -> MessageDict:
     """Extract the first assistant message for continuation history."""
     if not response.choices:
-        error = ModelBehaviorError(MISSING_MODEL_CHOICE)
-        error.run_data = RunErrorDetails(raw_response=response)
-        raise error
+        raise ModelBehaviorError(
+            MISSING_MODEL_CHOICE, RunErrorDetails(raw_response=response)
+        )
     return response.choices[0].message.model_dump(mode="json", exclude_none=True)

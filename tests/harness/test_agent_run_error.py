@@ -41,6 +41,7 @@ from agentlane.models import (
     ModelResponse,
     ModelStreamEvent,
     ModelStreamEventKind,
+    RunErrorDetails,
     SteeringInput,
     SteeringReceipt,
     Tool,
@@ -950,6 +951,7 @@ async def test_rejected_response_is_not_an_answer_for_the_next_run(
     with pytest.raises(AgentRunError, match="assistant message") as caught:
         await _run(agent, "work", mode)
     assert isinstance(caught.value.cause, ModelBehaviorError)
+    assert caught.value.cause.run_data == RunErrorDetails(raw_response=rejected)
     assert caught.value.state.history == ["work"]
 
     result = await _run(agent, caught.value.state, mode)
@@ -963,6 +965,30 @@ async def test_rejected_response_is_not_an_answer_for_the_next_run(
     model = _model(mode, make_assistant_response("done"))
     result = await _run(_agent(model), state, mode)
     assert result.final_output == "done"
+
+
+@pytest.mark.asyncio
+async def test_tool_call_at_the_end_of_a_conversation_is_not_an_answer() -> None:
+    call = _call("echo")
+    state = RunState(instructions="Work.", history=["work", call], responses=[call])
+
+    result = await _run(_agent(_model("run", make_assistant_response("done"))), state)
+
+    assert result.final_output == "done"
+
+
+@pytest.mark.asyncio
+async def test_error_for_a_response_without_choices_has_the_response() -> None:
+    response = make_assistant_response("unused")
+    response.choices = []
+
+    with pytest.raises(AgentRunError) as caught:
+        await _agent(_model("run", response)).run("work")
+
+    error = caught.value.cause
+    assert isinstance(error, ModelBehaviorError)
+    assert error.run_data is not None
+    assert error.run_data.raw_response is response
 
 
 @pytest.mark.asyncio

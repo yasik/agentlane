@@ -2,7 +2,6 @@
 
 import json
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import replace
 from itertools import chain
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -372,10 +371,7 @@ def base_harness_tools(
         "tool on a storage file only when the host provides an explicit path mapping."
     )
 
-    return tuple(
-        replace(definition, prompt_guidelines=(*definition.prompt_guidelines, guidance))
-        for definition in definitions
-    )
+    return tuple(definition.with_guideline(guidance) for definition in definitions)
 
 
 def render_harness_tools_prompt(

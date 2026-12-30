@@ -1,7 +1,6 @@
 """Run equal peers on one goal with existing harness and channel primitives."""
 
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 
 from agentlane.harness import (
     AgentDescriptor,
@@ -265,7 +264,7 @@ def create_peer(
     )
 
     return create_team_agent(
-        replace(peer, instructions=instructions),
+        peer.with_instructions(instructions),
         communication=communication,
         known_agents=names,
         max_turns=max_turns,

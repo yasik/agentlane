@@ -18,7 +18,11 @@ from agentlane.harness import (
     RunToolApprovalEvent,
     RunToolEndEvent,
 )
-from agentlane.harness.tools import ToolApprovalStatus, ToolPermissionDecision
+from agentlane.harness.tools import (
+    ToolApprovalEvent,
+    ToolApprovalStatus,
+    ToolPermissionDecision,
+)
 from agentlane.models import (
     ImagePart,
     ModelResponse,
@@ -119,16 +123,11 @@ def test_serialize_approval_preserves_record(
     source = next(
         event for event in run_events if isinstance(event, RunToolApprovalEvent)
     )
-    approval_record = replace(
-        source.event.record,
-        status=status,
-        final_decision=(
-            ToolPermissionDecision.allow()
-            if status == ToolApprovalStatus.RESOLVED
-            else None
-        ),
-    )
-    event = replace(source, event=replace(source.event, record=approval_record))
+    approval_record = source.event.record
+    if status == ToolApprovalStatus.RESOLVED:
+        approval_record = approval_record.resolved(ToolPermissionDecision.allow())
+
+    event = replace(source, event=ToolApprovalEvent(record=approval_record))
     record = event.to_dict()
     event_type, payload = record["type"], record["payload"]
 
