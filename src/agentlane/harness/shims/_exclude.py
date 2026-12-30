@@ -19,9 +19,6 @@ class ExcludeToolsShim(Shim):
     This is the single, reusable exclusion primitive. Features that need a
     static tool denylist (for example markdown agent definitions) compose this
     shim instead of re-implementing per-turn exclusion.
-
-    When composing more than one `ExcludeToolsShim` on the same agent, pass a
-    distinct `name=` to each so their persisted shim-state keys do not collide.
     """
 
     def __init__(
@@ -34,8 +31,15 @@ class ExcludeToolsShim(Shim):
 
         Args:
             names: Tool names to remove from the visible set each turn.
-            name: Stable shim name used for persisted state keys.
+            name: Stable shim name for diagnostics and identification.
+
+        Raises:
+            TypeError: If `names` is a bare string or bytes instead of an iterable
+                of tool names.
         """
+        if isinstance(names, (str, bytes)):
+            raise TypeError("`names` must be an iterable of tool names, not a string.")
+
         self._names = frozenset(names)
         self._shim_name = name
 

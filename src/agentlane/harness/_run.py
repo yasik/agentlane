@@ -160,17 +160,25 @@ class TurnDraft(Protocol):
     import of the shim package, which imports this module.
     """
 
-    instructions: RunInstructions
-    """System instruction of the turn."""
+    @property
+    def instructions(self) -> RunInstructions:
+        """System instruction of the turn."""
+        ...
 
-    history: list[RunHistoryItem]
-    """History of the turn."""
+    @property
+    def history(self) -> list[RunHistoryItem]:
+        """History of the turn."""
+        ...
 
-    turn_count: int
-    """Number of the turn in the conversation, from 1."""
+    @property
+    def turn_count(self) -> int:
+        """Number of the turn in the conversation, from 1."""
+        ...
 
-    shim_state_updates: dict[str, object]
-    """Shim state values that are true only if the conversation gets the turn."""
+    @property
+    def shim_state_updates(self) -> dict[str, object]:
+        """Shim state values that are true only if the conversation gets the turn."""
+        ...
 
 
 @dataclass(slots=True)

@@ -8,6 +8,7 @@ from ._base import (
     DelegatingShim,
     Shim,
     ShimBindingContext,
+    ToolSourceBinding,
 )
 from ._types import PreparedTurn
 
@@ -22,14 +23,31 @@ class LimitToolsShim(DelegatingShim):
     Args:
         inner: Shim to limit.
         names: Names of the tools that it can add. Other names have no effect.
+
+    Raises:
+        TypeError: If `names` is a bare string or bytes instead of an iterable
+            of tool names.
     """
 
     def __init__(self, inner: Shim, names: Iterable[str]) -> None:
+        if isinstance(names, (str, bytes)):
+            raise TypeError("`names` must be an iterable of tool names, not a string.")
+
         super().__init__(inner)
         self._names = frozenset(names)
 
+    @property
+    def allowed_names(self) -> frozenset[str]:
+        """Return the tool names that the wrapped shim is permitted to add."""
+        return self._names
+
     async def bind(self, context: ShimBindingContext) -> BoundShim:
         return _BoundLimitToolsShim(await super().bind(context), self._names)
+
+    def inherit_tools(
+        self, names: frozenset[str]
+    ) -> tuple[ToolSourceBinding, ...] | None:
+        return super().inherit_tools(names & self._names)
 
 
 class _BoundLimitToolsShim(DelegatingBoundShim):
@@ -38,10 +56,18 @@ class _BoundLimitToolsShim(DelegatingBoundShim):
         self._names = names
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        # Tools that the agent has before this shim do not come from it.
-        before = turn.tools.normalized_tools if turn.tools else ()
-        await super().prepare_turn(turn)
+        with turn.limit_added_tools(self._names):
+            await super().prepare_turn(turn)
 
-        if turn.tools is not None:
-            names = self._names.union(tool.name for tool in before)
-            turn.replace_tools(turn.tools.only(names))
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        with turn.limit_added_tools(self._names):
+            await super().prepare_input(turn)
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        with turn.limit_added_tools(self._names):
+            await super().prepare_request(turn)
+
+    def inherit_tools(
+        self, names: frozenset[str]
+    ) -> tuple[ToolSourceBinding, ...] | None:
+        return super().inherit_tools(names & self._names)

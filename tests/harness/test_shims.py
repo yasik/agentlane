@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState, ShimState
@@ -10,10 +11,15 @@ from agentlane.harness._tooling import merge_tools
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
     BoundShim,
+    DelegatingShim,
+    ExcludeToolsShim,
+    LimitToolsShim,
     PreparedTurn,
     Shim,
     ShimBindingContext,
+    ToolSourceBinding,
 )
+from agentlane.harness.shims._manager import BoundShimManager
 from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
@@ -24,8 +30,11 @@ from agentlane.models import (
     ToolExecutionContext,
     Tools,
 )
+from agentlane.models.run import DefaultRunContext, RunContext
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
+
+from .tools_test_utils import named_tool
 
 
 def make_assistant_response(
@@ -456,3 +465,135 @@ def test_default_agent_failed_shim_work_does_not_commit_state() -> None:
         assert agent.run_state is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_limit_tools_shim_does_not_reserve_blocked_names_or_leak_inheritance() -> (
+    None
+):
+    seen_inherited: list[frozenset[str]] = []
+
+    class UniqueSource(Shim):
+        @property
+        def name(self) -> str:
+            return "source"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools(
+                (named_tool("allowed"), named_tool("blocked")),
+                require_unique_names=True,
+            )
+
+        def inherit_tools(
+            self, names: frozenset[str]
+        ) -> tuple[ToolSourceBinding, ...] | None:
+            seen_inherited.append(names)
+            return ()
+
+    class LaterSource(Shim):
+        @property
+        def name(self) -> str:
+            return "later"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools((named_tool("blocked"),), require_unique_names=True)
+
+    engine = SingleThreadedRuntimeEngine()
+    agent = Agent(
+        engine,
+        Runner(),
+        bind_id=AgentId.from_values("limit-test", "1"),
+        descriptor=AgentDescriptor(name="limit-test"),
+    )
+    limited = LimitToolsShim(UniqueSource(), ("allowed",))
+    manager = await BoundShimManager.bind(
+        shims=(limited, LaterSource()), context=ShimBindingContext(task=agent)
+    )
+    state = RunState(instructions="Base", history=[], responses=[])
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+
+    await manager.prepare_turn(turn)
+
+    assert turn.tools is not None
+    assert {tool.name for tool in turn.tools.normalized_tools} == {"allowed", "blocked"}
+    assert limited.inherit_tools(frozenset({"allowed", "blocked"})) == ()
+    assert manager.sessions[0].inherit_tools(frozenset({"allowed", "blocked"})) == ()
+    assert seen_inherited == [frozenset({"allowed"}), frozenset({"allowed"})]
+
+
+def test_shims_reject_bare_strings_and_dead_delegating_overrides() -> None:
+    class DummyShim(Shim):
+        @property
+        def name(self) -> str:
+            return "dummy"
+
+    with pytest.raises(TypeError, match="not a string"):
+        ExcludeToolsShim(names="bash")
+    with pytest.raises(TypeError, match="not a string"):
+        LimitToolsShim(DummyShim(), "bash")
+
+    with pytest.raises(TypeError, match="without overriding `bind\\(\\)`"):
+
+        class _DeadOverride(DelegatingShim):
+            async def prepare_turn(self, turn: PreparedTurn) -> None:
+                del turn
+
+        del _DeadOverride
+
+
+@pytest.mark.asyncio
+async def test_bound_shim_manager_tracks_started_sessions_per_run_and_validates_lengths() -> (
+    None
+):
+    ended: list[int] = []
+
+    class TrackingShim(Shim):
+        @property
+        def name(self) -> str:
+            return "track"
+
+        async def on_run_end(
+            self, result: Any, transient_state: RunContext[Any]
+        ) -> None:
+            del result
+            ended.append(id(transient_state))
+
+    with pytest.raises(ValueError, match="same length"):
+        BoundShimManager((BoundShim(),))
+
+    engine = SingleThreadedRuntimeEngine()
+    agent = Agent(
+        engine,
+        Runner(),
+        bind_id=AgentId.from_values("concurrent-runs", "1"),
+        descriptor=AgentDescriptor(name="concurrent-runs"),
+    )
+    manager = await BoundShimManager.bind(
+        shims=(TrackingShim(),), context=ShimBindingContext(task=agent)
+    )
+    state = RunState(instructions="Base", history=[], responses=[])
+    t1, t2 = DefaultRunContext(), DefaultRunContext()
+
+    await manager.on_run_start(state, t1)
+    await manager.on_run_start(state, t2)
+    await manager.on_run_end(None, t1)
+    await manager.on_run_end(None, t2)
+
+    assert ended == [id(t1), id(t2)]
+
+
+def test_prepared_turn_exclusions_and_instruction_edge_cases() -> None:
+    state = RunState(instructions="", history=[], responses=[])
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+
+    turn.exclude_tools(frozenset({"blocked"}))
+    turn.add_tools((named_tool("blocked"), named_tool("ok")))
+    assert turn.tools is not None
+    assert [tool.name for tool in turn.tools.normalized_tools] == ["ok"]
+
+    turn.append_system_instruction("")
+    assert turn.instructions == ""
+    turn.append_system_instruction("First")
+    assert turn.instructions == "First"
+    turn.append_system_instruction("")
+    assert turn.instructions == "First"

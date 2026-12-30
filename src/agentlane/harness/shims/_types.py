@@ -1,6 +1,7 @@
 """Shared shim context and turn-preparation types."""
 
-from dataclasses import dataclass, field
+from collections.abc import Generator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from agentlane.models import Tools, ToolSpec, render_instruction_text
@@ -12,90 +13,128 @@ from .._types import PreservedContext
 from ._errors import ToolNameCollisionError
 
 
-def _default_transient_state() -> RunContext[Any]:
-    """Return the default per-run transient state container."""
-    return DefaultRunContext()
-
-
-@dataclass(slots=True)
 class PreparedTurn:
     """Draft of one model turn.
 
-    Shims change the draft with the methods of the turn, and read its fields.
+    Shims change the draft with the methods of the turn, and read its properties.
     The turn changes nothing in the conversation. When the request is complete,
     the run loop writes the draft to the conversation with `RunState.apply`. A
     draft that it does not write changes nothing, and a change to the draft after
     the write has no effect.
     """
 
-    run_state: RunState
-    """Conversation of the run. It does not have this turn until the run loop
-    writes the turn, so during the preparation, read the instructions, the
-    history, and the turn number from the turn. Only the run loop changes these
-    three values: its write replaces a direct change."""
-
-    tools: Tools | None
-    """Effective visible tools for this turn. Change them with `add_tools`,
-    `exclude_tools`, or `replace_tools`."""
-
-    model_args: dict[str, object] | None
-    """Effective provider/model arguments for this turn. Change them with
-    `replace_model_args`."""
-
-    transient_state: RunContext[Any] = field(default_factory=_default_transient_state)
-    """Per-run transient state shared across shim callbacks.
-
-    This state is intentionally ephemeral. It lives for the duration of one
-    run, is shared across all turns in that run, and is discarded when the run
-    ends. For state that a resumed run needs, write to `run_state.shim_state`, or
-    call `set_shim_state` if the value is true only with this turn.
-    """
-
-    preserved_context: list[PreservedContext] = field(
-        default_factory=list[PreservedContext]
-    )
-    """Owner-supplied state for compaction. Add to it with
-    `add_preserved_context` during `prepare_turn`."""
-
-    instructions: RunInstructions = field(init=False)
-    """System instruction of this turn. Change it with `set_system_instruction` or
-    `append_system_instruction`."""
-
-    history: list[RunHistoryItem] = field(init=False)
-    """History of this turn. Change it with `append_history_item`,
-    `append_history_items`, or `replace_history`. The items are those of the
-    conversation, so do not change an item in place."""
-
-    turn_count: int = field(init=False)
-    """Number of this turn in the conversation, from 1."""
-
-    shim_state_updates: dict[str, object] = field(
-        default_factory=dict[str, object], init=False
-    )
-    """Values for the shim state of the conversation that are true only if the
-    conversation gets this turn, for example a read position. Set a value with
-    `set_shim_state`."""
-
-    _excluded_tool_names: set[str] = field(
-        default_factory=set[str], init=False, repr=False
-    )
-    _unique_tool_names: set[str] = field(
-        default_factory=set[str], init=False, repr=False
-    )
-    _contributed_tool_names: set[str] = field(
-        default_factory=set[str], init=False, repr=False
+    __slots__ = (
+        "_contributed_tool_names",
+        "_excluded_tool_names",
+        "_history",
+        "_instructions",
+        "_model_args",
+        "_preserved_context",
+        "_run_state",
+        "_shim_state_updates",
+        "_tool_limit_scopes",
+        "_tools",
+        "_transient_state",
+        "_turn_count",
+        "_unique_tool_names",
     )
 
-    def __post_init__(self) -> None:
+    def __init__(
+        self,
+        run_state: RunState,
+        tools: Tools | None,
+        model_args: dict[str, object] | None,
+        transient_state: RunContext[Any] | None = None,
+        preserved_context: Sequence[PreservedContext] = (),
+    ) -> None:
+        """Create a working draft for the next turn of `run_state`."""
+        self._run_state = run_state
+        self._tools = tools
+        self._model_args = None if model_args is None else dict(model_args)
+        self._transient_state: RunContext[Any] = (
+            transient_state if transient_state is not None else DefaultRunContext()
+        )
+        self._preserved_context = list(preserved_context)
+
         # Start the draft from the conversation. This turn is the next one.
-        self.instructions = self.run_state.instructions
-        self.history = list(self.run_state.history)
-        self.turn_count = self.run_state.turn_count + 1
+        self._instructions = run_state.instructions
+        self._history = list(run_state.history)
+        self._turn_count = run_state.turn_count + 1
+        self._shim_state_updates: dict[str, object] = {}
 
-        if self.tools is not None:
-            self._contributed_tool_names.update(
-                tool.name for tool in self.tools.normalized_tools
-            )
+        self._excluded_tool_names: set[str] = set()
+        self._unique_tool_names: set[str] = set()
+        self._contributed_tool_names: set[str] = (
+            {tool.name for tool in tools.normalized_tools}
+            if tools is not None
+            else set()
+        )
+        self._tool_limit_scopes: list[tuple[frozenset[str], frozenset[str]]] = []
+
+    @property
+    def run_state(self) -> RunState:
+        """Conversation of the run before this turn is written."""
+        return self._run_state
+
+    @property
+    def tools(self) -> Tools | None:
+        """Effective visible tools for this turn."""
+        return self._tools
+
+    @property
+    def model_args(self) -> dict[str, object] | None:
+        """Effective provider/model arguments for this turn."""
+        return self._model_args
+
+    @property
+    def transient_state(self) -> RunContext[Any]:
+        """Per-run transient state shared across shim callbacks."""
+        return self._transient_state
+
+    @property
+    def preserved_context(self) -> list[PreservedContext]:
+        """Owner-supplied state for compaction."""
+        return self._preserved_context
+
+    @property
+    def instructions(self) -> RunInstructions:
+        """System instruction of this turn."""
+        return self._instructions
+
+    @property
+    def history(self) -> list[RunHistoryItem]:
+        """History of this turn."""
+        return self._history
+
+    @property
+    def turn_count(self) -> int:
+        """Number of this turn in the conversation, from 1."""
+        return self._turn_count
+
+    @property
+    def shim_state_updates(self) -> dict[str, object]:
+        """Shim state values that apply only if the conversation gets this turn."""
+        return self._shim_state_updates
+
+    @contextmanager
+    def limit_added_tools(self, allowed: frozenset[str]) -> Generator[None]:
+        """Restrict tools added within this scope to `allowed` before reservation.
+
+        Disallowed tools are filtered before `_contributed_tool_names` and
+        `_unique_tool_names` are updated, so blocked names never cause phantom
+        collisions and an initially `None` tool set stays `None` when nothing
+        permitted is added.
+        """
+        pre_existing: frozenset[str] = (
+            frozenset(tool.name for tool in self._tools.normalized_tools)
+            if self._tools is not None
+            else frozenset()
+        )
+        self._tool_limit_scopes.append((allowed, pre_existing))
+        try:
+            yield
+        finally:
+            self._tool_limit_scopes.pop()
 
     def add_tools(
         self,
@@ -109,24 +148,42 @@ class PreparedTurn:
         require unique names reserve them for the whole preparation pass,
         including after another shim filters the current tool configuration.
         """
-        existing: set[str] = self._contributed_tool_names | (
-            {tool.name for tool in self.tools.normalized_tools}
-            if self.tools is not None
-            else set[str]()
-        )
+        if not tools:
+            return
+
+        # Apply active limit scopes before reserving names so blocked tools do
+        # not leave phantom reservations in the turn.
+        if self._tool_limit_scopes:
+            candidates = tuple(
+                tool
+                for tool in tools
+                if all(tool.name in allowed for allowed, _ in self._tool_limit_scopes)
+            )
+            if not candidates:
+                return
+        else:
+            candidates = tools
+
+        # Check uniqueness against prior contributions and within this batch.
         added: set[str] = set()
-        for tool in tools:
-            if tool.name in self._unique_tool_names or (
-                require_unique_names and (tool.name in existing or tool.name in added)
+        for tool in candidates:
+            name = tool.name
+            already_present = name in self._contributed_tool_names or (
+                self._tools is not None and self._tools.tool(name) is not None
+            )
+            if name in self._unique_tool_names or (
+                require_unique_names and (already_present or name in added)
             ):
                 raise ToolNameCollisionError(
-                    f"Tool name {tool.name!r} collides with another tool contribution."
+                    f"Tool name {name!r} collides with another tool contribution."
                 )
-            added.add(tool.name)
+            added.add(name)
 
-        self.tools = merge_tools(self.tools, tools)
+        # Merge into the catalog and enforce any active exclusions immediately.
+        self._tools = merge_tools(self._tools, candidates)
+        self.apply_tool_exclusions()
 
-        self._contributed_tool_names.update(existing)
+        # Record reserved names for subsequent shims in this preparation pass.
         self._contributed_tool_names.update(added)
         if require_unique_names:
             self._unique_tool_names.update(added)
@@ -142,28 +199,35 @@ class PreparedTurn:
 
     def apply_tool_exclusions(self) -> None:
         """Apply exclusions to the current complete tool contribution."""
-        if self.tools is None or not self._excluded_tool_names:
+        if self._tools is None or not self._excluded_tool_names:
             return
 
-        self.tools = self.tools.without(self._excluded_tool_names)
+        self._tools = self._tools.without(self._excluded_tool_names)
 
     def replace_tools(self, tools: Tools | None) -> None:
         """Replace the tool configuration of this turn.
 
         The change applies to the tools that the turn has at this step, and the
-        names get no collision check. To add tools, use `add_tools`. For a
-        removal that also applies to the tools of later shims, use
-        `exclude_tools`.
+        names get no collision check. Active exclusions and limit scopes still
+        apply. To add tools, use `add_tools`. For a removal that also applies to
+        the tools of later shims, use `exclude_tools`.
         """
-        self.tools = tools
+        if tools is not None and self._tool_limit_scopes:
+            filtered = tools
+            for allowed, pre_existing in self._tool_limit_scopes:
+                filtered = filtered.only(allowed | pre_existing)
+            tools = filtered
+
+        self._tools = tools
+        self.apply_tool_exclusions()
 
     def replace_model_args(self, model_args: dict[str, object] | None) -> None:
         """Replace the provider/model arguments of this turn."""
-        self.model_args = model_args
+        self._model_args = None if model_args is None else dict(model_args)
 
     def add_preserved_context(self, context: PreservedContext) -> None:
         """Add owner-supplied state for compaction, during `prepare_turn`."""
-        self.preserved_context.append(context)
+        self._preserved_context.append(context)
 
     def set_shim_state(self, key: str, value: object) -> None:
         """Set a shim state value that is true only if the conversation gets this turn.
@@ -171,11 +235,11 @@ class PreparedTurn:
         The run loop saves the value in `run_state.shim_state` when it writes the
         turn to the conversation. A turn that it does not write drops the value.
         """
-        self.shim_state_updates[key] = value
+        self._shim_state_updates[key] = value
 
     def set_system_instruction(self, value: RunInstructions) -> None:
         """Replace the system instruction of this turn."""
-        self.instructions = value
+        self._instructions = value
 
     def append_system_instruction(
         self,
@@ -184,26 +248,27 @@ class PreparedTurn:
         separator: str = "\n\n",
     ) -> None:
         """Append text to the end of the system instruction of this turn."""
-        current = self.instructions
+        if not text:
+            return
+
+        current = self._instructions
         if current is None:
-            self.instructions = text
+            self._instructions = text
             return
 
-        if isinstance(current, str):
-            self.instructions = f"{current}{separator}{text}"
-            return
-
-        rendered = render_instruction_text(current)
-        self.instructions = f"{rendered}{separator}{text}"
+        rendered = (
+            current if isinstance(current, str) else render_instruction_text(current)
+        )
+        self._instructions = f"{rendered}{separator}{text}" if rendered else text
 
     def append_history_item(self, item: RunHistoryItem) -> None:
         """Append one item to the history of this turn. The turn does not copy it."""
-        self.history.append(item)
+        self._history.append(item)
 
-    def append_history_items(self, items: list[RunHistoryItem]) -> None:
+    def append_history_items(self, items: Sequence[RunHistoryItem]) -> None:
         """Append the items to the history of this turn."""
-        self.history.extend(items)
+        self._history.extend(items)
 
-    def replace_history(self, items: list[RunHistoryItem]) -> None:
+    def replace_history(self, items: Sequence[RunHistoryItem]) -> None:
         """Replace the history of this turn with the items, in a new list."""
-        self.history = list(items)
+        self._history = list(items)

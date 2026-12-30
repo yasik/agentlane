@@ -3,7 +3,6 @@ import re
 from collections.abc import Sequence
 
 import agentlane.harness.context as harness_context
-import agentlane.harness.shims.memory as harness_memory
 from agentlane.harness import (
     Agent,
     AgentDescriptor,
@@ -112,7 +111,6 @@ def test_harness_public_exports_are_defined() -> None:
 
 def test_harness_subpackages_import() -> None:
     assert harness_context.__all__ == []
-    assert harness_memory.__all__ == []
 
 
 def test_agent_descriptor_generates_missing_name() -> None:

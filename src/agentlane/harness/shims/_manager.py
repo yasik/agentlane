@@ -42,10 +42,17 @@ class BoundShimManager:
         sessions: tuple[BoundShim, ...],
         definitions: tuple[Shim, ...] = (),
     ) -> None:
+        if len(sessions) != len(definitions):
+            raise ValueError("`sessions` and `definitions` must have the same length.")
+
         self._sessions = sessions
         self._definitions = definitions
-        self._started_sessions: list[BoundShim] = []
-        self._runner_hooks = _collect_runner_hooks(sessions)
+        # Track started sessions per run (keyed by `id(transient_state)`) so
+        # concurrent runs on one bound agent never clobber each other's cleanup.
+        self._started_by_run: dict[int, list[BoundShim]] = {}
+        self._runner_hooks = tuple(
+            hook for session in sessions for hook in session.runner_hooks()
+        )
 
     @classmethod
     async def bind(
@@ -61,6 +68,7 @@ class BoundShimManager:
         sessions: list[BoundShim] = []
         for shim in shims:
             sessions.append(await shim.bind(context))
+
         return cls(tuple(sessions), tuple(shims))
 
     @property
@@ -79,9 +87,10 @@ class BoundShimManager:
         transient_state: RunContext[Any],
     ) -> None:
         """Notify bound shims that one run has started."""
-        self._started_sessions = []
+        started: list[BoundShim] = []
+        self._started_by_run[id(transient_state)] = started
         for session in self._sessions:
-            self._started_sessions.append(session)
+            started.append(session)
             await session.on_run_start(state, transient_state)
 
     async def on_input_messages(
@@ -102,6 +111,7 @@ class BoundShimManager:
         try:
             for session in self._sessions:
                 await session.prepare_turn(turn)
+
             turn.apply_tool_exclusions()
 
             # An automatic successor is already running. Update tool permissions
@@ -165,11 +175,26 @@ class BoundShimManager:
         The manager reports a failure. The run loop reports a success, after it
         writes the turn to the conversation.
         """
+        # On failure, notify every observer without replacing the primary error.
+        if error is not None:
+            observer_errors: list[str] = []
+            for session in self._sessions:
+                try:
+                    await session.on_request_prepared(turn, messages, error)
+                except BaseException as observer_error:
+                    observer_errors.append(type(observer_error).__name__)
+            if observer_errors:
+                error.add_note(
+                    "Request-prepared observers also failed: "
+                    + ", ".join(observer_errors)
+                )
+            return
 
-        # These observers cannot change whether validation accepted the request.
+        # On success, observer errors cannot change whether validation accepted
+        # the request, while cancellation still propagates.
         for session in self._sessions:
             with suppress(Exception):
-                await session.on_request_prepared(turn, messages, error)
+                await session.on_request_prepared(turn, messages, None)
 
     async def on_model_response(
         self,
@@ -186,7 +211,7 @@ class BoundShimManager:
         transient_state: RunContext[Any],
     ) -> None:
         """Notify bound shims that one run has ended."""
-        sessions, self._started_sessions = self._started_sessions, []
+        sessions = self._started_by_run.pop(id(transient_state), [])
         errors: list[BaseException] = []
         for session in sessions:
             try:
@@ -220,7 +245,10 @@ class BoundShimManager:
         shims: list[Shim] = []
         for definition, session in zip(self._definitions, self._sessions, strict=True):
             bindings = session.inherit_tools(names)
-            if not (inherit_definitions if bindings is None else bindings):
+            if bindings is None:
+                if not inherit_definitions:
+                    continue
+            elif not bindings:
                 continue
 
             # A grandchild must use its new limits, not an older adapter's limits.
@@ -228,19 +256,17 @@ class BoundShimManager:
                 definition = definition.inner
 
             # Limit the source too, because a wrapper around it can add other tools.
+            # Intersect with any existing LimitToolsShim instead of stacking layers.
             if allowed is not None:
-                definition = LimitToolsShim(definition, allowed)
+                if isinstance(definition, LimitToolsShim):
+                    definition = LimitToolsShim(
+                        definition.inner, definition.allowed_names & allowed
+                    )
+                else:
+                    definition = LimitToolsShim(definition, allowed)
+
             shims.append(
                 _InheritedShim(definition, bindings) if bindings else definition
             )
+
         return tuple(shims)
-
-
-def _collect_runner_hooks(
-    sessions: tuple[BoundShim, ...],
-) -> tuple[RunnerHooks, ...]:
-    """Collect all shim-contributed runner hooks in session order."""
-    hooks: list[RunnerHooks] = []
-    for session in sessions:
-        hooks.extend(session.runner_hooks())
-    return tuple(hooks)

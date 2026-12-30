@@ -14,6 +14,7 @@ from .._task import Task
 from ._types import PreparedTurn
 
 type ToolSourceBinder = Callable[[ShimBindingContext], Awaitable[BoundShim]]
+"""Factory that binds one restricted dynamic tool source for a child agent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,7 +28,7 @@ class ToolSourceBinding:
     """Create fresh child state without parent leases or tool handlers."""
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ShimBindingContext:
     """Static binding data for one shim on one bound agent instance."""
 
@@ -58,8 +59,7 @@ class BoundShim:
         transient_state: RunContext[Any],
     ) -> None:
         """Handle one run start and optionally mutate the working state."""
-        _ = state
-        _ = transient_state
+        del state, transient_state
 
     async def on_input_messages(
         self, state: RunState, messages: Sequence[MessageDict]
@@ -73,7 +73,7 @@ class BoundShim:
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         """Mutate the prepared turn before one model request is built."""
-        _ = turn
+        del turn
 
     async def prepare_input(self, turn: PreparedTurn) -> None:
         """Add input to the conversation before one model request.
@@ -94,8 +94,7 @@ class BoundShim:
         messages: list[MessageDict],
     ) -> list[MessageDict] | None:
         """Optionally replace the canonical message list for one turn."""
-        _ = turn
-        _ = messages
+        del turn, messages
         return None
 
     async def validate_request(
@@ -118,7 +117,8 @@ class BoundShim:
 
         On success, this runs after the run loop writes the turn to the
         conversation, and `error` is `None`. On failure, the conversation does not
-        have the turn.
+        have the turn; `messages` is empty when failure occurs before message
+        rendering (during `prepare_turn`, `prepare_input`, or `prepare_request`).
         """
         del turn, messages, error
 
@@ -128,8 +128,7 @@ class BoundShim:
         response: ModelResponse,
     ) -> None:
         """Handle one completed model response and update shim state."""
-        _ = turn
-        _ = response
+        del turn, response
 
     async def on_run_end(
         self,
@@ -137,8 +136,7 @@ class BoundShim:
         transient_state: RunContext[Any],
     ) -> None:
         """Handle the end of one run."""
-        _ = result
-        _ = transient_state
+        del result, transient_state
 
     def inherit_tools(
         self, names: frozenset[str]
@@ -158,20 +156,25 @@ class BoundShim:
         return ()
 
 
+_BOUND_SHIM_CALLBACKS = frozenset(
+    name
+    for name, member in vars(BoundShim).items()
+    if not name.startswith("_") and callable(member)
+)
+"""Public lifecycle callback names defined on `BoundShim`."""
+
+
 class DelegatingBoundShim(BoundShim):
     """Bound shim that delegates every callback to an inner bound shim.
 
     Wrapping a framework bound shim — to inject run state, redact arguments, or
     observe a lifecycle — otherwise forces a subclass that forwards every
-    callback by hand. That boilerplate is silently incomplete the moment the
-    framework adds a callback: the new callback falls through to the no-op
-    ``BoundShim`` default and never reaches the wrapped shim.
+    callback by hand. That boilerplate becomes silently incomplete whenever the
+    framework adds a callback: the new callback would fall through to the no-op
+    `BoundShim` default and never reach the wrapped shim.
 
     Subclass this base and override only the callbacks that change. Every other
-    callback, including callbacks added in future releases, forwards to
-    ``inner`` automatically. ``test_delegating_bound_shim_covers_every_callback``
-    pins this guarantee so a newly added ``BoundShim`` callback cannot silently
-    bypass delegation.
+    callback forwards to `inner` automatically.
 
     Typical usage example:
 
@@ -258,77 +261,7 @@ class DelegatingBoundShim(BoundShim):
         return self._inner.runner_hooks()
 
 
-class _ForwardingBoundShim(BoundShim):
-    """Default bound adapter that forwards callbacks to one shim definition."""
-
-    def __init__(self, shim: "Shim") -> None:
-        self._shim = shim
-
-    async def on_run_start(
-        self,
-        state: RunState,
-        transient_state: RunContext[Any],
-    ) -> None:
-        await self._shim.on_run_start(state, transient_state)
-
-    async def on_input_messages(
-        self, state: RunState, messages: Sequence[MessageDict]
-    ) -> None:
-        await self._shim.on_input_messages(state, messages)
-
-    async def prepare_turn(self, turn: PreparedTurn) -> None:
-        await self._shim.prepare_turn(turn)
-
-    async def prepare_input(self, turn: PreparedTurn) -> None:
-        await self._shim.prepare_input(turn)
-
-    async def prepare_request(self, turn: PreparedTurn) -> None:
-        await self._shim.prepare_request(turn)
-
-    async def transform_messages(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-    ) -> list[MessageDict] | None:
-        return await self._shim.transform_messages(turn, messages)
-
-    async def validate_request(
-        self, turn: PreparedTurn, messages: list[MessageDict]
-    ) -> None:
-        await self._shim.validate_request(turn, messages)
-
-    async def on_request_prepared(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-        error: BaseException | None,
-    ) -> None:
-        await self._shim.on_request_prepared(turn, messages, error)
-
-    async def on_model_response(
-        self,
-        turn: PreparedTurn,
-        response: ModelResponse,
-    ) -> None:
-        await self._shim.on_model_response(turn, response)
-
-    async def on_run_end(
-        self,
-        result: RunResult | None,
-        transient_state: RunContext[Any],
-    ) -> None:
-        await self._shim.on_run_end(result, transient_state)
-
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        return self._shim.inherit_tools(names)
-
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return self._shim.runner_hooks()
-
-
-class Shim(abc.ABC):
+class Shim(BoundShim, abc.ABC):
     """Definition-time contract for one harness shim.
 
     Most shims should subclass this one type only and override whichever
@@ -336,7 +269,9 @@ class Shim(abc.ABC):
     creates a simple forwarding bound session automatically.
 
     Override `bind(...)` only when the shim needs private per-agent in-memory
-    state or custom bind-time setup.
+    state or custom bind-time setup. Do not acquire unreleased external
+    resources inside `bind(...)`; open and release run-scoped resources in
+    `on_run_start(...)` and `on_run_end(...)`.
     """
 
     @property
@@ -347,103 +282,8 @@ class Shim(abc.ABC):
 
     async def bind(self, context: ShimBindingContext) -> BoundShim:
         """Bind the shim to one concrete agent instance."""
-        _ = context
-        return _ForwardingBoundShim(self)
-
-    async def on_run_start(
-        self,
-        state: RunState,
-        transient_state: RunContext[Any],
-    ) -> None:
-        """Handle one run start and optionally mutate the working state."""
-        _ = state
-        _ = transient_state
-
-    async def on_input_messages(
-        self, state: RunState, messages: Sequence[MessageDict]
-    ) -> None:
-        """Handle native steering input after it is committed to history.
-
-        Called only for delivered input, not pending steering receipts or
-        application-injected history. Messages follow their delivery order.
-        """
-        del state, messages
-
-    async def prepare_turn(self, turn: PreparedTurn) -> None:
-        """Mutate the prepared turn before one model request is built."""
-        _ = turn
-
-    async def prepare_input(self, turn: PreparedTurn) -> None:
-        """Add input to the conversation before one model request.
-
-        Called after all shims prepare the turn. If no shim adds input to a
-        conversation that ends with the final answer of the model, the run returns
-        that answer, and the harness does not call `prepare_request`.
-        """
-        del turn
-
-    async def prepare_request(self, turn: PreparedTurn) -> None:
-        """Prepare history after all turn preparation and input is complete."""
-        del turn
-
-    async def transform_messages(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-    ) -> list[MessageDict] | None:
-        """Optionally replace the canonical message list for one turn."""
-        _ = turn
-        _ = messages
-        return None
-
-    async def validate_request(
-        self, turn: PreparedTurn, messages: list[MessageDict]
-    ) -> None:
-        """Check the final request without mutation; raise to reject it."""
-        del turn, messages
-
-    async def on_request_prepared(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-        error: BaseException | None,
-    ) -> None:
-        """Observe the result of one request preparation.
-
-        On success, this runs after the run loop writes the turn to the
-        conversation, and `error` is `None`. On failure, the conversation does not
-        have the turn.
-        """
-        del turn, messages, error
-
-    async def on_model_response(
-        self,
-        turn: PreparedTurn,
-        response: ModelResponse,
-    ) -> None:
-        """Handle one completed model response and update shim state."""
-        _ = turn
-        _ = response
-
-    async def on_run_end(
-        self,
-        result: RunResult | None,
-        transient_state: RunContext[Any],
-    ) -> None:
-        """Handle the end of one run."""
-        _ = result
-        _ = transient_state
-
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        """Return restricted child source bindings, or normal inheritance."""
-        del names
-        return None
-
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        """Return additional runner hooks for this shim definition."""
-        return ()
+        del context
+        return DelegatingBoundShim(self)
 
 
 class DelegatingShim(Shim):
@@ -452,16 +292,11 @@ class DelegatingShim(Shim):
     This is the bind-time analog of `DelegatingBoundShim`. Wrapping a framework
     shim at the definition level — to add bind-time setup, a paired catalog, or
     a wrapped bound session — otherwise forces a subclass that re-forwards
-    `name`, `bind`, and every lifecycle callback by hand, with the same silent
-    drift problem when the framework adds a callback.
+    `name`, `bind`, and every lifecycle callback by hand.
 
-    Subclass this base and override only what changes. `bind` forwards to the
-    inner shim by default; override it to wrap the inner bound session, usually
-    by returning a `DelegatingBoundShim` subclass around
-    ``await self.inner.bind(context)``. ``name`` and every lifecycle callback
-    forward to ``inner`` automatically, including callbacks added in future
-    releases. ``test_delegating_shim_covers_every_callback`` pins this
-    guarantee.
+    Subclass this base and override `bind` to wrap the inner bound session in a
+    `DelegatingBoundShim` subclass around `await self.inner.bind(context)`.
+    `name` and every lifecycle callback forward to `inner` automatically.
 
     Typical usage example:
 
@@ -469,6 +304,21 @@ class DelegatingShim(Shim):
           async def bind(self, context: ShimBindingContext) -> BoundShim:
               return _RunStateInjectingBoundShim(await self.inner.bind(context))
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+
+        # Because `DelegatingShim.bind` returns `self.inner.bind(context)`
+        # directly, overriding lifecycle callbacks on a subclass without
+        # overriding `bind` would be silently ignored at runtime.
+        overridden_callbacks = _BOUND_SHIM_CALLBACKS.intersection(cls.__dict__)
+        if overridden_callbacks and "bind" not in cls.__dict__:
+            names = ", ".join(sorted(overridden_callbacks))
+            raise TypeError(
+                f"{cls.__name__} overrides {names} without overriding `bind()`. "
+                "Override `bind()` and wrap `await self.inner.bind(context)` in a "
+                "`DelegatingBoundShim` subclass instead."
+            )
 
     def __init__(self, inner: Shim) -> None:
         """Wrap one inner shim definition for delegate-by-default forwarding.
