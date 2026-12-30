@@ -3,14 +3,7 @@
 from collections.abc import Mapping, Sequence
 
 from agentlane.harness import RunState
-from agentlane.harness.shims import (
-    BoundShim,
-    DelegatingBoundShim,
-    PreparedTurn,
-    Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
-)
+from agentlane.harness.shims import PreparedTurn, Shim, ShimWrapper
 from agentlane.harness.tools import HarnessToolsShim
 from agentlane.models import internal_message
 
@@ -21,7 +14,7 @@ from ._tools import communication_tools
 from ._types import DEFAULT_MAX_UPDATE_CHARS, Position
 
 
-class CommunicationShim(Shim):
+class CommunicationShim(ShimWrapper):
     """Give one agent the communication tools and its updates.
 
     Before each model call, the shim asks the server what is new for the agent.
@@ -70,26 +63,56 @@ class CommunicationShim(Shim):
         if max_update_chars < 1:
             raise ValueError("max_update_chars must be at least 1")
 
+        super().__init__(
+            HarnessToolsShim(
+                communication_tools(client, author=agent, known_agents=known_agents),
+                name="communication",
+            )
+        )
         self._client = client
         self._agent = agent
         self._max_update_chars = max_update_chars
-        self._tools = HarnessToolsShim(
-            communication_tools(client, author=agent, known_agents=known_agents),
-            name="communication",
+        self._position_key = _position_key(agent)
+
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        """Add what is new to the end of the conversation."""
+        await super().prepare_input(turn)
+
+        position = _read_position(turn.run_state, self._position_key)
+
+        # A board problem must not end the work of the agent. The position does
+        # not move, so the next request asks for the same messages again.
+        try:
+            update = await self._client.read_update(
+                self._agent,
+                after=position,
+                max_chars=self._max_update_chars,
+            )
+        except Error:
+            return
+
+        # The position moves only if the conversation gets this turn.
+        turn.set_shim_state(self._position_key, update.position.model_dump())
+        if update.is_empty:
+            return
+
+        # Mark the message as host context, so that compaction does not take it
+        # for the request of the user.
+        text = render_update(update, agent=self._agent)
+        turn.append_history_item(
+            internal_message({"role": "user", "content": text}, origin="communication")
         )
 
-    @property
-    def name(self) -> str:
-        return self._tools.name
+    def for_child(
+        self,
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        """Keep helpers off the board; they would receive its full history."""
+        del visible_tools, inherit_all
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        return _BoundCommunicationShim(
-            await self._tools.bind(context),
-            client=self._client,
-            agent=self._agent,
-            max_update_chars=self._max_update_chars,
-            position_key=_position_key(self._agent),
-        )
+        return None
 
 
 async def read_mentioned(
@@ -144,59 +167,3 @@ def _read_position(state: RunState, key: str) -> Position:
 def _position_key(agent: str) -> str:
     """Name the place of an agent's position in the state of its run."""
     return f"communication:{agent}:position"
-
-
-class _BoundCommunicationShim(DelegatingBoundShim):
-    """Add updates to one conversation; the inner shim supplies the tools."""
-
-    def __init__(
-        self,
-        inner: BoundShim,
-        *,
-        client: Client,
-        agent: str,
-        max_update_chars: int,
-        position_key: str,
-    ) -> None:
-        super().__init__(inner)
-        self._client = client
-        self._agent = agent
-        self._max_update_chars = max_update_chars
-        self._position_key = position_key
-
-    async def prepare_input(self, turn: PreparedTurn) -> None:
-        """Add what is new to the end of the conversation."""
-        await super().prepare_input(turn)
-
-        position = _read_position(turn.run_state, self._position_key)
-
-        # A board problem must not end the work of the agent. The position does
-        # not move, so the next request asks for the same messages again.
-        try:
-            update = await self._client.read_update(
-                self._agent,
-                after=position,
-                max_chars=self._max_update_chars,
-            )
-        except Error:
-            return
-
-        # The position moves only if the conversation gets this turn.
-        turn.set_shim_state(self._position_key, update.position.model_dump())
-        if update.is_empty:
-            return
-
-        # Mark the message as host context, so that compaction does not take it
-        # for the request of the user.
-        text = render_update(update, agent=self._agent)
-        turn.append_history_item(
-            internal_message({"role": "user", "content": text}, origin="communication")
-        )
-
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        """Keep helpers off the board; they would receive its full history."""
-        del names
-
-        return ()

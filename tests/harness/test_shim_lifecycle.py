@@ -6,17 +6,17 @@ from typing import Any
 
 import pytest
 
-from agentlane.harness import AgentDescriptor, RunResult, RunState
+from agentlane.harness import AgentDescriptor, RunResult
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
     ExcludeToolsShim,
     PreparedTurn,
     Shim,
+    ShimRun,
     ToolNameCollisionError,
 )
 from agentlane.harness.tools import HarnessToolDefinition, HarnessToolsShim
 from agentlane.models import Tools, ToolSpec
-from agentlane.models.run import RunContext
 
 from .tools_test_utils import (
     SequenceModel,
@@ -61,23 +61,20 @@ class _LifecycleShim(Shim):
     def name(self) -> str:
         return self.label
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.calls.append(f"{self.label}:start")
         if self.fail_start:
             raise ValueError("primary startup failure")
+        return self
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         del turn
         if self.fail_prepare:
             raise ValueError("primary preparation failure")
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
-        del result, transient_state
+    async def on_run_end(self, result: RunResult | None) -> None:
+        del result
         self.calls.append(f"{self.label}:end")
         if self.fail_cleanup:
             raise RuntimeError("secondary cleanup failure")
@@ -134,7 +131,6 @@ async def test_partial_startup_cleans_started_shims_and_preserves_primary_error(
         "failed:start",
         "first:end",
         "second:end",
-        "failed:end",
     ]
     assert not model.calls
 

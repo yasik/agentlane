@@ -28,11 +28,9 @@ from agentlane.harness import (
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
-    BoundShim,
-    DelegatingBoundShim,
     PreparedTurn,
     Shim,
-    ShimBindingContext,
+    ShimRun,
 )
 from agentlane.harness.tools import HarnessToolsShim, plan_tool
 from agentlane.messaging import AgentId
@@ -51,7 +49,6 @@ from agentlane.models import (
     Tools,
     internal_message,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import (
     BaseAgent,
     CancellationToken,
@@ -552,45 +549,29 @@ class _FirstTurnShim(Shim):
     def name(self) -> str:
         return "first-turn"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        del context
-        return _BoundFirstTurnShim(self)
-
-    def fail_once(self, callback: _Callback) -> None:
-        if callback == self.fails_in and not self.failed:
-            self.failed = True
-            raise ConnectionError("no connection")
-
-
-class _BoundFirstTurnShim(DelegatingBoundShim):
-    def __init__(self, shim: _FirstTurnShim) -> None:
-        super().__init__(BoundShim())
-        self._shim = shim
+    async def prepare_turn(self, turn: PreparedTurn) -> None:
+        turn.on_prepared(lambda _messages, error: self.reported.append(error))
 
     async def prepare_input(self, turn: PreparedTurn) -> None:
         if turn.turn_count == 1:
             turn.append_history_item("note")
-        self._shim.fail_once("prepare_input")
+        self.fail_once("prepare_input")
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
         if turn.turn_count == 1:
             turn.append_system_instruction("Use the tools.")
-        self._shim.fail_once("prepare_request")
+        self.fail_once("prepare_request")
 
     async def validate_request(
         self, turn: PreparedTurn, messages: list[MessageDict]
     ) -> None:
         del turn, messages
-        self._shim.fail_once("validate_request")
+        self.fail_once("validate_request")
 
-    async def on_request_prepared(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-        error: BaseException | None,
-    ) -> None:
-        del turn, messages
-        self._shim.reported.append(error)
+    def fail_once(self, callback: _Callback) -> None:
+        if callback == self.fails_in and not self.failed:
+            self.failed = True
+            raise ConnectionError("no connection")
 
 
 @pytest.mark.asyncio
@@ -652,8 +633,8 @@ class _FailToBind(Shim):
     def name(self) -> str:
         return "fail"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        del context
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         raise ValueError("no connection")
 
 
@@ -1226,12 +1207,11 @@ async def test_failed_preparation_keeps_the_state_of_a_finished_tool() -> None:
             if tool_call.id == "plan":
                 finished.set()
 
-    class FailSecondTurn(_FirstTurnShim):
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            del context
-            return BoundFailSecondTurn()
+    class FailSecondTurn(Shim):
+        @property
+        def name(self) -> str:
+            return "fail-second-turn"
 
-    class BoundFailSecondTurn(BoundShim):
         async def prepare_request(self, turn: PreparedTurn) -> None:
             if turn.turn_count == 2:
                 preparing.set()
@@ -1249,7 +1229,7 @@ async def test_failed_preparation_keeps_the_state_of_a_finished_tool() -> None:
     agent = _agent(
         model,
         HarnessToolsShim([plan_tool()]),
-        FailSecondTurn(fails_in="prepare_request"),
+        FailSecondTurn(),
         hooks=WaitForPlan(),
     )
 
@@ -1314,12 +1294,11 @@ async def test_cancellation_before_a_request_does_not_count_the_turn(
         def name(self) -> str:
             return "cancel-at-start"
 
-        async def on_run_start(
-            self, state: RunState, transient_state: RunContext[Any]
-        ) -> None:
-            del state, transient_state
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             if cancelled_in == "on_run_start":
                 token.cancel()
+            return self
 
     class CancelInPreparation(_FirstTurnShim):
         def fail_once(self, callback: _Callback) -> None:
@@ -1377,6 +1356,9 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
         def name(self) -> str:
             return "blocked"
 
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.on_prepared(lambda _messages, error: self.reported.append(error))
+
         async def prepare_input(self, turn: PreparedTurn) -> None:
             turn.append_history_item("note")
             await self.block("prepare_input")
@@ -1396,15 +1378,6 @@ async def test_cancellation_interrupts_a_blocked_preparation(blocked_in: str) ->
         ) -> None:
             del turn, messages
             await self.block("validate_request")
-
-        async def on_request_prepared(
-            self,
-            turn: PreparedTurn,
-            messages: list[MessageDict],
-            error: BaseException | None,
-        ) -> None:
-            del turn, messages
-            self.reported.append(error)
 
         async def block(self, callback: str) -> None:
             if callback == blocked_in:
@@ -1663,14 +1636,10 @@ async def test_stopped_run_starts_no_other_call_of_a_sequential_round() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keep", [0, 1])
 async def test_shim_that_removes_tool_calls_controls_what_runs(keep: int) -> None:
-    class GuardShim(Shim, BoundShim):
+    class GuardShim(Shim):
         @property
         def name(self) -> str:
             return "guard"
-
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            del context
-            return self
 
         async def on_model_response(
             self, turn: PreparedTurn, response: ModelResponse
@@ -1724,18 +1693,17 @@ async def test_handoff_fails_while_a_background_call_is_open() -> None:
     assert len(model.calls) == 1
 
 
-class _BrokenShim(Shim, BoundShim):
+class _BrokenShim(Shim):
     """Fail while the harness prepares a child agent."""
 
     @property
     def name(self) -> str:
         return "broken"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        del context
-        return self
-
-    def inherit_tools(self, names: frozenset[str]) -> tuple[()]:
+    def for_child(
+        self, *, visible_tools: frozenset[str], inherit_all: bool
+    ) -> Shim | None:
+        del visible_tools, inherit_all
         raise ConnectionError("no catalog")
 
 
@@ -2106,16 +2074,15 @@ async def test_cancellation_in_the_success_report_keeps_the_turn() -> None:
         async def prepare_input(self, turn: PreparedTurn) -> None:
             turn.append_history_item("note")
 
-        async def on_request_prepared(
-            self,
-            turn: PreparedTurn,
-            messages: list[MessageDict],
-            error: BaseException | None,
-        ) -> None:
-            del turn, messages
-            if error is None:
-                self.entered.set()
-                await asyncio.Event().wait()
+            async def on_prepared(
+                messages: list[MessageDict], error: BaseException | None
+            ) -> None:
+                del messages
+                if error is None:
+                    self.entered.set()
+                    await asyncio.Event().wait()
+
+            turn.on_prepared(on_prepared)
 
     model = _model("run", make_assistant_response("must not run"))
     shim = BlockedReport()
@@ -2154,12 +2121,11 @@ async def test_change_to_a_turn_after_its_request_has_no_effect() -> None:
 async def test_cancelled_preparation_does_not_restore_ephemeral_messages() -> None:
     """These messages belong to one run, so the next run must not get them."""
 
-    class EphemeralShim(_FirstTurnShim):
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            del context
-            return BoundEphemeralShim()
+    class EphemeralShim(Shim):
+        @property
+        def name(self) -> str:
+            return "ephemeral"
 
-    class BoundEphemeralShim(BoundShim):
         async def prepare_request(self, turn: PreparedTurn) -> None:
             if turn.turn_count == 1:
                 note: MessageDict = {"role": "user", "content": "temporary"}
@@ -2171,7 +2137,7 @@ async def test_cancelled_preparation_does_not_restore_ephemeral_messages() -> No
 
     token = CancellationToken()
     model = _model("run", _call("echo"))
-    agent = _agent(model, EphemeralShim(fails_in="prepare_request"))
+    agent = _agent(model, EphemeralShim())
 
     with pytest.raises(AgentRunError) as caught:
         await agent.run("work", cancellation_token=token)

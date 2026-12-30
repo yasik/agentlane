@@ -212,26 +212,6 @@ def coerce_runner_hooks(
     return _MergedRunnerHooks(flattened_hooks)
 
 
-def runner_hooks_without(
-    hooks: RunnerHooks,
-    excluded: Sequence[RunnerHooks],
-) -> RunnerHooks:
-    """Return ``hooks`` without the given hook instances.
-
-    Args:
-        hooks: Normalized hooks from ``coerce_runner_hooks``.
-        excluded: Hook instances to remove, compared by identity.
-
-    Returns:
-        RunnerHooks: The remaining hooks, in their original order.
-    """
-    excluded_ids = {id(hook) for hook in excluded}
-
-    return coerce_runner_hooks(
-        [hook for hook in runner_hook_leaves(hooks) if id(hook) not in excluded_ids]
-    )
-
-
 def runner_hook_leaves(hooks: RunnerHooks) -> tuple[RunnerHooks, ...]:
     """Return the hook instances in ``hooks``, with merged hooks expanded.
 

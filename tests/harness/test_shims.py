@@ -10,16 +10,12 @@ from agentlane.harness._run import RunHistoryItem
 from agentlane.harness._tooling import merge_tools
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
-    BoundShim,
-    DelegatingShim,
     ExcludeToolsShim,
     LimitToolsShim,
     PreparedTurn,
     Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
+    ShimRun,
 )
-from agentlane.harness.shims._manager import BoundShimManager
 from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
@@ -30,7 +26,6 @@ from agentlane.models import (
     ToolExecutionContext,
     Tools,
 )
-from agentlane.models.run import DefaultRunContext, RunContext
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
 
@@ -224,9 +219,13 @@ class _PersistCounterShim(Shim):
         turn.run_state.shim_state["persist-counter"] = count + 1
 
 
-class _PrivateCounterBoundShim(BoundShim):
+class _PrivateCounterRun(Shim):
     def __init__(self) -> None:
         self._count = 0
+
+    @property
+    def name(self) -> str:
+        return "private-counter"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self._count += 1
@@ -240,9 +239,9 @@ class _PrivateCounterShim(Shim):
     def name(self) -> str:
         return "private-counter"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        _ = context
-        return _PrivateCounterBoundShim()
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
+        return _PrivateCounterRun()
 
 
 class _FailAfterMutationShim(Shim):
@@ -398,7 +397,7 @@ def test_default_agent_shim_state_persists_across_runs() -> None:
     asyncio.run(scenario())
 
 
-def test_default_agent_bound_shims_are_isolated_per_agent_instance() -> None:
+def test_default_agent_per_run_shims_are_isolated_per_run_and_agent() -> None:
     async def scenario() -> None:
         shared_shim = _PrivateCounterShim()
         runtime = SingleThreadedRuntimeEngine()
@@ -436,9 +435,11 @@ def test_default_agent_bound_shims_are_isolated_per_agent_instance() -> None:
         await agent_b.send_message("first", recipient=agent_b.id)
         await agent_a.send_message("second", recipient=agent_a.id)
 
+        # Each run opens an isolated per-run shim session; cross-run state
+        # lives in RunState.shim_state instead of in-memory attributes.
         assert model_a.calls[0][0]["content"] == "Base\nprivate-count=1"
         assert model_b.calls[0][0]["content"] == "Base\nprivate-count=1"
-        assert model_a.calls[1][0]["content"] == "Base\nprivate-count=2"
+        assert model_a.calls[1][0]["content"] == "Base\nprivate-count=1"
 
     asyncio.run(scenario())
 
@@ -484,11 +485,12 @@ async def test_limit_tools_shim_does_not_reserve_blocked_names_or_leak_inheritan
                 require_unique_names=True,
             )
 
-        def inherit_tools(
-            self, names: frozenset[str]
-        ) -> tuple[ToolSourceBinding, ...] | None:
-            seen_inherited.append(names)
-            return ()
+        def for_child(
+            self, *, visible_tools: frozenset[str], inherit_all: bool
+        ) -> Shim | None:
+            del inherit_all
+            seen_inherited.append(visible_tools)
+            return None
 
     class LaterSource(Shim):
         @property
@@ -498,30 +500,25 @@ async def test_limit_tools_shim_does_not_reserve_blocked_names_or_leak_inheritan
         async def prepare_turn(self, turn: PreparedTurn) -> None:
             turn.add_tools((named_tool("blocked"),), require_unique_names=True)
 
-    engine = SingleThreadedRuntimeEngine()
-    agent = Agent(
-        engine,
-        Runner(),
-        bind_id=AgentId.from_values("limit-test", "1"),
-        descriptor=AgentDescriptor(name="limit-test"),
-    )
     limited = LimitToolsShim(UniqueSource(), ("allowed",))
-    manager = await BoundShimManager.bind(
-        shims=(limited, LaterSource()), context=ShimBindingContext(task=agent)
-    )
     state = RunState(instructions="Base", history=[], responses=[])
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
-    await manager.prepare_turn(turn)
+    await limited.prepare_turn(turn)
+    await LaterSource().prepare_turn(turn)
 
     assert turn.tools is not None
     assert {tool.name for tool in turn.tools.normalized_tools} == {"allowed", "blocked"}
-    assert limited.inherit_tools(frozenset({"allowed", "blocked"})) == ()
-    assert manager.sessions[0].inherit_tools(frozenset({"allowed", "blocked"})) == ()
-    assert seen_inherited == [frozenset({"allowed"}), frozenset({"allowed"})]
+    assert (
+        limited.for_child(
+            visible_tools=frozenset({"allowed", "blocked"}), inherit_all=False
+        )
+        is None
+    )
+    assert seen_inherited == [frozenset({"allowed"})]
 
 
-def test_shims_reject_bare_strings_and_dead_delegating_overrides() -> None:
+def test_shims_reject_bare_strings() -> None:
     class DummyShim(Shim):
         @property
         def name(self) -> str:
@@ -532,54 +529,37 @@ def test_shims_reject_bare_strings_and_dead_delegating_overrides() -> None:
     with pytest.raises(TypeError, match="not a string"):
         LimitToolsShim(DummyShim(), "bash")
 
-    with pytest.raises(TypeError, match="without overriding `bind\\(\\)`"):
 
-        class _DeadOverride(DelegatingShim):
-            async def prepare_turn(self, turn: PreparedTurn) -> None:
-                del turn
+def test_direct_runner_run_executes_agent_shims() -> None:
+    async def scenario() -> None:
+        model = _SequenceModel([make_assistant_response("done")])
+        runtime = SingleThreadedRuntimeEngine()
+        agent = Agent(
+            runtime,
+            Runner(),
+            bind_id=AgentId.from_values("direct-runner", "1"),
+            descriptor=AgentDescriptor(
+                name="DirectRunner",
+                model=model,
+                instructions="Base",
+                shims=(_AppendInstructionShim("direct", "Direct line"),),
+            ),
+        )
+        state = RunState(
+            instructions="Base",
+            history=[{"role": "user", "content": "hi"}],
+            responses=[],
+        )
 
-        del _DeadOverride
+        result = await Runner().run(agent, state)
 
+        assert result.final_output == "done"
+        assert model.calls[0][0] == {
+            "role": "system",
+            "content": "Base\nDirect line",
+        }
 
-@pytest.mark.asyncio
-async def test_bound_shim_manager_tracks_started_sessions_per_run_and_validates_lengths() -> (
-    None
-):
-    ended: list[int] = []
-
-    class TrackingShim(Shim):
-        @property
-        def name(self) -> str:
-            return "track"
-
-        async def on_run_end(
-            self, result: Any, transient_state: RunContext[Any]
-        ) -> None:
-            del result
-            ended.append(id(transient_state))
-
-    with pytest.raises(ValueError, match="same length"):
-        BoundShimManager((BoundShim(),), ())
-
-    engine = SingleThreadedRuntimeEngine()
-    agent = Agent(
-        engine,
-        Runner(),
-        bind_id=AgentId.from_values("concurrent-runs", "1"),
-        descriptor=AgentDescriptor(name="concurrent-runs"),
-    )
-    manager = await BoundShimManager.bind(
-        shims=(TrackingShim(),), context=ShimBindingContext(task=agent)
-    )
-    state = RunState(instructions="Base", history=[], responses=[])
-    t1, t2 = DefaultRunContext(), DefaultRunContext()
-
-    await manager.on_run_start(state, t1)
-    await manager.on_run_start(state, t2)
-    await manager.on_run_end(None, t1)
-    await manager.on_run_end(None, t2)
-
-    assert ended == [id(t1), id(t2)]
+    asyncio.run(scenario())
 
 
 def test_prepared_turn_exclusions_and_instruction_edge_cases() -> None:

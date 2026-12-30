@@ -43,7 +43,6 @@ from agentlane.models import (
     Tool,
     Tools,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 
 
@@ -845,9 +844,8 @@ async def test_interrupted_run_joins_tools_before_shim_cleanup(cancel: bool) -> 
         def name(self) -> str:
             return "cleanup"
 
-        async def on_run_end(
-            self, result: RunResult | None, transient_state: RunContext[Any]
-        ) -> None:
+        async def on_run_end(self, result: RunResult | None) -> None:
+            del result
             assert stopped.is_set()
             cleanup.append("end")
 
@@ -1065,20 +1063,14 @@ async def test_automatic_successor_defers_compaction_until_tool_result_submissio
             self, turn: PreparedTurn, messages: list[MessageDict]
         ) -> list[MessageDict]:
             transformed_turns.append(turn.turn_count)
+            turn.on_prepared(
+                lambda _messages, _error: reported_turns.append(turn.turn_count)
+            )
 
             return [
                 *messages,
                 {"role": "user", "content": "Transient request context"},
             ]
-
-        async def on_request_prepared(
-            self,
-            turn: PreparedTurn,
-            messages: list[MessageDict],
-            error: BaseException | None,
-        ) -> None:
-            del messages, error
-            reported_turns.append(turn.turn_count)
 
     def estimate(messages: Sequence[MessageDict]) -> int:
         return sum(

@@ -5,21 +5,19 @@ import json
 import time
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import cast
 
 from agentlane.models import (
     MessageDict,
     MessageRole,
-    Model,
     ModelResponse,
     get_usage_totals,
     internal_message,
     is_internal_message,
 )
-from agentlane.models.run import RunContext
 
 from .._run import RunState
-from ..shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
+from ..shims import PreparedTurn, Shim, ShimRun
 from ._config import CompactionShimConfig
 from ._constants import (
     FAILURE_SKIP,
@@ -43,13 +41,6 @@ from ._types import (
     OnCompact,
     TokenEstimator,
 )
-
-
-@runtime_checkable
-class _ModelBackedTask(Protocol):
-    @property
-    def model(self) -> Model[ModelResponse] | None:
-        """Return the model used by the runner."""
 
 
 class CompactionShim(Shim):
@@ -87,52 +78,13 @@ class CompactionShim(Shim):
         """Return the trigger and failure configuration."""
         return self._config
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        """Bind this shim to the model exposed by one harness agent."""
-        if not isinstance(context.task, _ModelBackedTask):
-            raise TypeError("CompactionShim requires a task with a model.")
-
-        model = context.task.model
-        if model is None:
-            raise TypeError("CompactionShim requires a task with a configured model.")
-
-        return _BoundCompactionShim(
-            config=self._config,
-            compactor=self._compactor,
-            estimator=self._estimator,
-            model=model,
-            on_compact=self._on_compact,
-        )
-
-
-class _BoundCompactionShim(BoundShim):
-    """Bound compaction session for one model-backed harness agent."""
-
-    def __init__(
-        self,
-        *,
-        config: CompactionShimConfig,
-        compactor: Compactor,
-        estimator: TokenEstimator,
-        model: Model[ModelResponse],
-        on_compact: OnCompact | None,
-    ) -> None:
-        self._config = config
-        self._compactor = compactor
-        self._estimator = estimator
-        self._model = model
-        self._on_compact = on_compact
-        self._pending_report: CompactionReport | None = None
-        self._pending_notice: MessageDict | None = None
-
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
+    async def open_run(self, run: ShimRun) -> Shim:
         """Capture the latest human request once for this invocation."""
-        del transient_state
         await self.on_input_messages(
-            state, render_request_messages(None, state.history)
+            run.state, render_request_messages(None, run.state.history)
         )
+
+        return self
 
     async def on_input_messages(
         self, state: RunState, messages: Sequence[MessageDict]
@@ -152,12 +104,12 @@ class _BoundCompactionShim(BoundShim):
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         """Set the main output allowance before request preparation."""
-        self._pending_report = None
-        self._pending_notice = None
         _normalize_output_limits(turn, self._config)
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
         """Select and compact after all shims have contributed current state."""
+        if turn.run is None:
+            raise TypeError("CompactionShim requires an active ShimRun with a model.")
 
         # The shim runs before the runner builds the next request. All accounting
         # must therefore use the same rendered input shape that the runner would
@@ -177,7 +129,7 @@ class _BoundCompactionShim(BoundShim):
             instructions=turn.instructions,
             history=tuple(turn.history),
             signal=signal,
-            model=self._model,
+            model=turn.run.model,
             model_args=(dict(turn.model_args) if turn.model_args is not None else None),
             estimator=self._estimator,
             reason=REASON_AUTO,
@@ -223,7 +175,7 @@ class _BoundCompactionShim(BoundShim):
             if self._config.on_failure == FAILURE_SKIP:
                 return
 
-            self._pending_notice = _failure_notice(report)
+            turn.add_request_message(_failure_notice(report))
             return
 
         if report.compacted:
@@ -231,39 +183,30 @@ class _BoundCompactionShim(BoundShim):
 
         # Application message transforms can still reject the final request.
         # Report success only after the run loop writes that complete request.
-        self._pending_report = report
-
-    async def on_request_prepared(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-        error: BaseException | None,
-    ) -> None:
-        """Report the accepted replacement or the unchanged history."""
-        report = self._pending_report
-        self._pending_report = None
-        if report is None:
-            return
-
-        if error is not None:
-            report = report.rejected(
-                error,
-                items_after=len(turn.run_state.history),
-                estimated_tokens_after=self._estimator(
-                    render_request_messages(
-                        turn.run_state.instructions, turn.run_state.history
+        async def notify_outcome(
+            messages: list[MessageDict], error: BaseException | None
+        ) -> None:
+            if error is not None:
+                final_report = report.rejected(
+                    error,
+                    items_after=len(turn.run_state.history),
+                    estimated_tokens_after=self._estimator(
+                        render_request_messages(
+                            turn.run_state.instructions, turn.run_state.history
+                        )
                     )
+                    + _request_overhead(turn, self._estimator),
                 )
-                + _request_overhead(turn, self._estimator),
-            )
-        else:
-            report = report.accepted(
-                items_after=len(turn.history),
-                estimated_tokens_after=self._estimator(messages)
-                + _request_overhead(turn, self._estimator),
-            )
+            else:
+                final_report = report.accepted(
+                    items_after=len(turn.history),
+                    estimated_tokens_after=self._estimator(messages)
+                    + _request_overhead(turn, self._estimator),
+                )
 
-        await _notify_compaction(self._on_compact, report)
+            await _notify_compaction(self._on_compact, final_report)
+
+        turn.on_prepared(notify_outcome)
 
     async def validate_request(
         self, turn: PreparedTurn, messages: list[MessageDict]
@@ -279,19 +222,6 @@ class _BoundCompactionShim(BoundShim):
                 f"({required} estimated tokens including tools and output > "
                 f"{self._config.context_window}). Original history was preserved."
             )
-
-    async def transform_messages(
-        self,
-        turn: PreparedTurn,
-        messages: list[MessageDict],
-    ) -> list[MessageDict] | None:
-        """Inject a non-persisted compaction failure notice for this turn."""
-        del turn
-        notice, self._pending_notice = self._pending_notice, None
-        if notice is None:
-            return None
-
-        return [*messages, notice]
 
 
 def _context_signal(

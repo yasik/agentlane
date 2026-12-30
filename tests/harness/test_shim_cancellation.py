@@ -21,8 +21,7 @@ from agentlane.harness import (
     Task,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import PreparedTurn, Shim
-from agentlane.models.run import RunContext
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 
 from .tools_test_utils import (
@@ -59,15 +58,14 @@ class _LifecycleShim(Shim):
     def name(self) -> str:
         return self._label
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.tasks.append(asyncio.current_task())
         self._calls.append(f"{self.name}:start")
         await self._wait("start")
         if self._fail_start:
             raise ValueError("primary startup failure")
+        return self
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         del turn
@@ -75,10 +73,8 @@ class _LifecycleShim(Shim):
         self._calls.append(f"{self.name}:prepare")
         await self._wait("prepare")
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
-        del result, transient_state
+    async def on_run_end(self, result: RunResult | None) -> None:
+        del result
         self.tasks.append(asyncio.current_task())
         self._calls.append(f"{self.name}:end")
         await self._wait("end")
@@ -105,24 +101,28 @@ class _ContextShim(_LifecycleShim):
         self._context_token: Token[str] | None = None
         self.values: list[str] = []
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
+    async def open_run(self, run: ShimRun) -> Shim:
         self._context_token = self._value.set("active")
-        await super().on_run_start(state, transient_state)
+        try:
+            return await super().open_run(run)
+        except BaseException:
+            self._reset_context()
+            raise
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self.values.append(self._value.get())
         await super().prepare_turn(turn)
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
+    async def on_run_end(self, result: RunResult | None) -> None:
+        self._reset_context()
+        await super().on_run_end(result)
+
+    def _reset_context(self) -> None:
         self.values.append(self._value.get())
         assert self._context_token is not None
         self._value.reset(self._context_token)
+        self._context_token = None
         self.values.append(self._value.get())
-        await super().on_run_end(result, transient_state)
 
 
 class _TaskGroupShim(_LifecycleShim):
@@ -132,23 +132,20 @@ class _TaskGroupShim(_LifecycleShim):
         self._child_release = asyncio.Event()
         self.child_closed = False
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        await super().open_run(run)
         self._group = anyio.create_task_group()
         await self._group.__aenter__()
         self._group.start_soon(self._child)
+        return self
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
+    async def on_run_end(self, result: RunResult | None) -> None:
         assert self._group is not None
         self._child_release.set()
         try:
             await self._group.__aexit__(None, None, None)
         finally:
-            await super().on_run_end(result, transient_state)
+            await super().on_run_end(result)
 
     async def _child(self) -> None:
         try:
@@ -182,11 +179,10 @@ class _AwaitObserverShim(_LifecycleShim):
         super().__init__("observer", calls)
         self._token = token
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        await super().open_run(run)
         await self._token.observing.wait()
+        return self
 
 
 class _EndHooks(RunnerHooks):
@@ -293,7 +289,8 @@ async def test_shared_runtime_reuses_worker_after_shim_token_cancellation(
         shim.release.set()
         result = await asyncio.wait_for(agent.run("retry"), 1)
         assert result.final_output == "recovered"
-        assert calls.count("context:end") == 3
+        expected_ends = 1 if phase == "start" else 3
+        assert calls.count("context:end") == expected_ends
         assert shim.values[-1] == "unset"
     finally:
         await runtime.stop()
@@ -398,7 +395,6 @@ async def test_primary_startup_error_survives_nested_cleanup_cancellation(
         "first:start",
         "failed:start",
         "first:end",
-        "failed:end",
         "hook:end",
     ]
     assert not model.calls
@@ -440,7 +436,7 @@ async def test_token_cancellation_interrupts_shim_work_and_waits_for_cleanup(
 
     assert blocked.settled
     assert [call for call in calls if call.endswith(":end")] == (
-        ["first:end", "blocked:end", "hook:end"]
+        ["first:end", "hook:end"]
         if phase == "start"
         else ["first:end", "blocked:end", "last:end", "hook:end"]
     )
@@ -637,13 +633,18 @@ async def test_finished_shim_work_does_not_link_cleanup_to_cancelled_token(
     before = asyncio.all_tasks()
     calls: list[str] = []
     token = CancellationToken()
-    shim = _LifecycleShim("cleanup", calls, wait_at="end", fail_start=fail_start)
+    shim = _LifecycleShim("cleanup", calls, wait_at="end")
+    shims: tuple[Shim, ...] = (
+        (shim, _LifecycleShim("failed", calls, fail_start=True))
+        if fail_start
+        else (shim,)
+    )
     model_type = SequenceModel if mode == "run" else StreamingSequenceModel
     agent = DefaultAgent(
         descriptor=AgentDescriptor(
             name="fixture",
             model=model_type([make_assistant_response("done")]),
-            shims=(shim,),
+            shims=shims,
         )
     )
     task = asyncio.create_task(_run(agent, mode, token))

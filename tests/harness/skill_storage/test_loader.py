@@ -10,13 +10,14 @@ import pytest
 from pydantic import BaseModel
 from pytest import MonkeyPatch
 
-from agentlane.harness import RunState, Task
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness import RunState
+from agentlane.harness.shims import PreparedTurn, ShimRun
 from agentlane.harness.skills import FilesystemSkillLoader, SkillsShim
 from agentlane.messaging import AgentId
 from agentlane.models import Tool
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 
+from ..tools_test_utils import SequenceModel
 from ._reader import MemorySkillReader
 
 
@@ -160,14 +161,16 @@ def test_activate_injected_skill_renders_paths_for_the_same_reader(
         shim = SkillsShim(
             loader=FilesystemSkillLoader(roots=("skills",), reader=skill_reader)
         )
-        task = Task(
-            SingleThreadedRuntimeEngine(),
-            bind_id=AgentId.from_values("skill-test", "agent"),
-        )
-        bound = await shim.bind(ShimBindingContext(task=task))
         state = RunState(instructions=None, history=[], responses=[], turn_count=1)
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await bound.prepare_turn(turn)
+        run = ShimRun(
+            agent_id=AgentId.from_values("skill-test", "agent"),
+            agent_name="skill-test",
+            model=SequenceModel([]),
+            state=state,
+        )
+        active = await shim.open_run(run)
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+        await active.prepare_turn(turn)
         assert turn.tools is not None
         tool = turn.tools.tools[0]
         assert isinstance(tool, Tool)

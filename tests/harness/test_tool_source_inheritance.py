@@ -1,7 +1,6 @@
 """Generic dynamic tool inheritance through child agents and wrapper chains."""
 
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any, TypeGuard, cast
 
 import pytest
@@ -22,14 +21,11 @@ from agentlane.harness import (
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
-    BoundShim,
-    DelegatingBoundShim,
-    DelegatingShim,
     ExcludeToolsShim,
     PreparedTurn,
     Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
+    ShimRun,
+    ShimWrapper,
 )
 from agentlane.models import (
     MessageDict,
@@ -42,7 +38,6 @@ from agentlane.models import (
     Tools,
     ToolSpec,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 
 from .tools_test_utils import (
@@ -59,7 +54,6 @@ from .tools_test_utils import (
 class _SourceRun:
     task_id: str
     state: RunState | None = None
-    transient_state: RunContext[Any] | None = None
     started: int = 0
     ended: int = 0
 
@@ -73,27 +67,28 @@ class _ToolCatalog:
     calls: list[str] = field(default_factory=list[str])
 
 
-@dataclass
-class _BoundSource(BoundShim):
-    source: object
-    catalog: _ToolCatalog
-    prefixes: tuple[str, ...]
-    session: _SourceRun
-    allowed_names: frozenset[str] | None = None
-    visible_names: frozenset[str] = frozenset()
-
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
+class _ActiveSource(Shim):
+    def __init__(
+        self,
+        catalog: _ToolCatalog,
+        prefixes: tuple[str, ...],
+        session: _SourceRun,
+        allowed_names: frozenset[str] | None = None,
     ) -> None:
-        self.session.started += 1
-        self.session.state = state
-        self.session.transient_state = transient_state
+        self.catalog = catalog
+        self.prefixes = prefixes
+        self.session = session
+        self.allowed_names = allowed_names
+        self.visible_names: frozenset[str] = frozenset()
+
+    @property
+    def name(self) -> str:
+        return "tool-source"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         assert self.session.started == 1
         assert self.session.ended == 0
         assert turn.run_state is self.session.state
-        assert turn.transient_state is self.session.transient_state
         names = frozenset(
             f"{prefix}__{name}"
             for prefix in self.prefixes
@@ -128,61 +123,41 @@ class _BoundSource(BoundShim):
             handler=handler,
         )
 
-    def inherit_tools(self, names: frozenset[str]) -> tuple[ToolSourceBinding, ...]:
-        allowed = names & self.visible_names
+    def for_child(
+        self, *, visible_tools: frozenset[str], inherit_all: bool
+    ) -> Shim | None:
+        del inherit_all
+        allowed = visible_tools & self.visible_names
         if not allowed:
-            return ()
+            return None
 
-        bind = partial(
-            _bind_source,
-            source=self.source,
-            catalog=self.catalog,
-            prefixes=self.prefixes,
-            names=allowed,
-        )
-        return (ToolSourceBinding(source=self.source, bind=bind),)
+        return _SourceShim(self.catalog, self.prefixes, allowed_names=allowed)
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
+    async def on_run_end(self, result: RunResult | None) -> None:
         del result
-        assert transient_state is self.session.transient_state
         self.session.ended += 1
 
 
-async def _bind_source(
-    context: ShimBindingContext,
-    *,
-    source: object,
-    catalog: _ToolCatalog,
-    prefixes: tuple[str, ...],
-    names: frozenset[str] | None = None,
-) -> BoundShim:
-    session = _SourceRun(str(context.task.task_id))
-    catalog.sessions.append(session)
-    return _BoundSource(source, catalog, prefixes, session, names)
-
-
 class _SourceShim(Shim):
-    def __init__(self, catalog: _ToolCatalog, prefixes: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        catalog: _ToolCatalog,
+        prefixes: tuple[str, ...],
+        *,
+        allowed_names: frozenset[str] | None = None,
+    ) -> None:
         self.catalog = catalog
         self.prefixes = prefixes
+        self.allowed_names = allowed_names
 
     @property
     def name(self) -> str:
         return "tool-source"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        for binding in context.tool_source_bindings:
-            if binding.source is self:
-                return await binding.bind(context)
-
-        if context.tool_source_bindings:
-            return BoundShim()
-
-        return await _bind_source(
-            context, source=self, catalog=self.catalog, prefixes=self.prefixes
-        )
+    async def open_run(self, run: ShimRun) -> Shim:
+        session = _SourceRun(str(run.agent_id), state=run.state, started=1)
+        self.catalog.sessions.append(session)
+        return _ActiveSource(self.catalog, self.prefixes, session, self.allowed_names)
 
 
 def _source(catalog: _ToolCatalog, *, name: str = "remote") -> Shim:
@@ -435,11 +410,10 @@ class _GrowCatalog(Shim):
     def name(self) -> str:
         return "grow-catalog"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.catalog.tools["remote"] = ("read", "write", "new")
+        return self
 
 
 @pytest.mark.asyncio
@@ -506,7 +480,6 @@ class _WrapperSession:
     label: str
     task_id: str
     state: RunState | None = None
-    transient_state: RunContext[Any] | None = None
     started: int = 0
     ended: int = 0
     prepared: int = 0
@@ -537,28 +510,34 @@ def _is_source_tool(tool: ToolSpec[Any]) -> TypeGuard[Tool[Any, Any]]:
     return isinstance(tool, Tool) and "__" in tool.name
 
 
-class _AuditedBoundShim(DelegatingBoundShim):
+class _AuditedShim(ShimWrapper):
     def __init__(
-        self, inner: BoundShim, session: _WrapperSession, audit: _WrapperAudit
+        self,
+        inner: Shim,
+        label: str,
+        audit: _WrapperAudit,
+        *,
+        session: _WrapperSession | None = None,
     ) -> None:
         super().__init__(inner)
-        self.session = session
+        self.label = label
         self.audit = audit
+        self.session = session
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        assert self.session.started == 0
-        self.session.started += 1
-        self.session.state = state
-        self.session.transient_state = transient_state
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        session = _WrapperSession(
+            self.label, str(run.agent_id), state=run.state, started=1
+        )
+        self.audit.sessions.append(session)
+        run.add_hook(_WrapperHooks(session))
+        active_inner = await self.inner.open_run(run)
+        return _AuditedShim(active_inner, self.label, self.audit, session=session)
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
+        assert self.session is not None
         assert self.session.started == 1
         assert self.session.ended == 0
         assert turn.run_state is self.session.state
-        assert turn.transient_state is self.session.transient_state
         self.session.prepared += 1
         await super().prepare_turn(turn)
         if turn.tools is not None:
@@ -572,18 +551,21 @@ class _AuditedBoundShim(DelegatingBoundShim):
             )
 
     def _guard_tool(self, tool: Tool[Any, Any]) -> Tool[Any, Any]:
+        assert self.session is not None
+        session = self.session
+
         async def guarded(
             args: BaseModel,
             token: CancellationToken,
             context: ToolExecutionContext,
         ) -> object:
-            assert self.session.started == 1
-            assert self.session.ended == 0
-            assert self.session.prepared > 0
-            assert context.run_id == self.session.task_id
+            assert session.started == 1
+            assert session.ended == 0
+            assert session.prepared > 0
+            assert context.run_id == session.task_id
             assert context.run_state is not None
-            assert tool.name in self.session.hook_calls
-            self.session.guarded_calls.append(context)
+            assert tool.name in session.hook_calls
+            session.guarded_calls.append(context)
             if context.agent_name in self.audit.denied_agents:
                 return ToolFailure(
                     text="Wrapper denied this remote operation.",
@@ -599,36 +581,21 @@ class _AuditedBoundShim(DelegatingBoundShim):
     async def transform_messages(
         self, turn: PreparedTurn, messages: list[MessageDict]
     ) -> list[MessageDict] | None:
+        assert self.session is not None
         self.session.transformed += 1
         return await super().transform_messages(turn, messages)
 
     async def on_model_response(
         self, turn: PreparedTurn, response: ModelResponse
     ) -> None:
+        assert self.session is not None
         self.session.responses += 1
         await super().on_model_response(turn, response)
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
-        assert transient_state is self.session.transient_state
+    async def on_run_end(self, result: RunResult | None) -> None:
+        assert self.session is not None
         self.session.ended += 1
-        await super().on_run_end(result, transient_state)
-
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return (*super().runner_hooks(), _WrapperHooks(self.session))
-
-
-class _AuditedShim(DelegatingShim):
-    def __init__(self, inner: Shim, label: str, audit: _WrapperAudit) -> None:
-        super().__init__(inner)
-        self.label = label
-        self.audit = audit
-
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        session = _WrapperSession(self.label, str(context.task.task_id))
-        self.audit.sessions.append(session)
-        return _AuditedBoundShim(await self.inner.bind(context), session, self.audit)
+        await super().on_run_end(result)
 
 
 def _wrapped_source(
@@ -645,7 +612,6 @@ def _assert_wrappers_rebound(audit: _WrapperAudit, *, agent_count: int) -> None:
         sessions = [session for session in audit.sessions if session.label == label]
         assert len({session.task_id for session in sessions}) == agent_count
         assert len({id(session.state) for session in sessions}) == agent_count
-        assert len({id(session.transient_state) for session in sessions}) == agent_count
         for session in sessions:
             assert session.started == session.ended == 1
             assert session.prepared == session.transformed == session.responses

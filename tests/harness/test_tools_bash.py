@@ -23,7 +23,7 @@ from agentlane.harness import (
     ToolOutcome,
     tool_outcome,
 )
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     BashExecutionRequest,
     BashExecutionResult,
@@ -687,7 +687,6 @@ def test_bash_tool_executes_through_runner_tool_loop(tmp_path: Path) -> None:
 def test_bash_tool_prompt_snippet_through_harness_tools_shim() -> None:
     async def scenario() -> str:
         shim = HarnessToolsShim((bash_tool(),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = RunState(
             instructions="Base",
             history=[],
@@ -699,8 +698,8 @@ def test_bash_tool_prompt_snippet_through_harness_tools_shim() -> None:
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
         return cast(str, turn.instructions)
 
     instructions = asyncio.run(scenario())

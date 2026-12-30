@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable, Iterable, Sequence
 from itertools import chain
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 from pydantic import ValidationError
 
@@ -14,13 +14,12 @@ from agentlane.harness.filesystem import (
     WritableFileSystem,
 )
 from agentlane.models import MessageDict, ToolCall
-from agentlane.models.run import RunContext
 
 from .._constants import DEFAULT_AGENT_TOOL_NAME
 from .._render import render_request_messages
-from .._run import RunHistoryItem, RunState, ShimState
+from .._run import RunHistoryItem, RunState
 from .._types import PreservedContext
-from ..shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
+from ..shims import PreparedTurn, Shim, ShimRun
 from ._agent import agent_tool
 from ._bash import bash_tool
 from ._bash_executor import BashExecutor
@@ -67,85 +66,64 @@ _BASE_TOOL_NAME_SET = frozenset(BASE_TOOL_NAMES)
 type _BaseToolFactory = Callable[[], HarnessToolDefinition]
 
 
-class _BoundHarnessToolsShim(BoundShim):
-    """Bound shim session that contributes tools and prompt metadata."""
+class _HarnessToolsRun(Shim):
+    """Per-run harness tools session binding stateful tools to `run.state`."""
+
+    __slots__ = (
+        "_definition",
+        "_definitions",
+        "_prompt_guidelines",
+        "_shim_name",
+        "_state",
+    )
 
     def __init__(
         self,
         *,
+        definition: "HarnessToolsShim",
         shim_name: str,
         definitions: tuple[HarnessToolDefinition, ...],
         prompt_guidelines: tuple[str, ...],
+        state: RunState,
     ) -> None:
+        self._definition = definition
         self._shim_name = shim_name
-        self._current_run_state: RunState | None = None
-        self._definitions = tuple(
-            self._bind_definition(definition) for definition in definitions
-        )
+        self._state = state
+        self._definitions = tuple(self._bind_definition(item) for item in definitions)
         self._prompt_guidelines = prompt_guidelines
 
-    async def on_run_start(
-        self,
-        state: RunState,
-        transient_state: RunContext[Any],
-    ) -> None:
-        del transient_state
-        self._current_run_state = state
+    @property
+    def name(self) -> str:
+        return self._shim_name
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        self._current_run_state = turn.run_state
-        tool_specs = tuple(definition.tool for definition in self._definitions)
-        turn.add_tools(tool_specs)
-
-        # Publish current state without editing history. Compaction decides
-        # whether selected blocks already carry it before summarization.
-        snapshot = turn.run_state.shim_state.get(plan_state_key(self._shim_name))
-        if snapshot is not None:
-            # Only the last plan invocation can represent current state. After
-            # compaction, an earlier equal update can survive a later correction.
-            turn.add_preserved_context(
-                PreservedContext(
-                    origin=f"{self._shim_name}:plan",
-                    content=(
-                        "Current task plan (supersedes historical write_plan calls):\n"
-                    )
-                    + json.dumps(snapshot, sort_keys=True),
-                    represented_by=_current_plan_representation(snapshot, turn.history),
-                )
-            )
+        _prepare_harness_tools_turn(
+            turn,
+            shim_name=self._shim_name,
+            definitions=self._definitions,
+        )
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        if turn.turn_count != 1:
-            return
-
-        # Other shims can remove tools in `prepare_turn`. Describe only the tools
-        # that the model gets, because a call to a different one fails the run.
-        tools = turn.tools.normalized_tools if turn.tools else ()
-        visible = {tool.name for tool in tools}
-        prompt_block = render_harness_tools_prompt(
-            definitions=[
-                definition
-                for definition in self._definitions
-                if definition.tool.name in visible
-            ],
+        _prepare_harness_tools_request(
+            turn,
+            definitions=self._definitions,
             prompt_guidelines=self._prompt_guidelines,
         )
-        if prompt_block is None:
-            return
 
-        turn.append_system_instruction(prompt_block)
-
-    def _require_shim_state(self) -> ShimState:
-        """Return the persisted shim state for the current run."""
-        if self._current_run_state is None:
-            raise RuntimeError("HarnessToolsShim tool execution requires run state.")
-        return self._current_run_state.shim_state
+    def for_child(
+        self,
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        del visible_tools
+        return self._definition if inherit_all else None
 
     def _bind_definition(
         self,
         definition: HarnessToolDefinition,
     ) -> HarnessToolDefinition:
-        """Attach shim-owned state to stateful first-party tools."""
+        """Attach per-run shim state to stateful first-party tools."""
         if definition.tool.name != PLAN_TOOL_NAME:
             return definition
 
@@ -157,7 +135,7 @@ class _BoundHarnessToolsShim(BoundShim):
 
     def _persist_plan(self, snapshot: dict[str, object]) -> None:
         """Persist the latest plan snapshot in shim-owned state."""
-        self._require_shim_state()[plan_state_key(self._shim_name)] = snapshot
+        self._state.shim_state[plan_state_key(self._shim_name)] = snapshot
 
 
 class HarnessToolsShim(Shim):
@@ -173,19 +151,94 @@ class HarnessToolsShim(Shim):
         self._definitions = tuple(definitions)
         self._name = name
         self._prompt_guidelines = tuple(prompt_guidelines)
+        self._has_stateful_tools = any(
+            definition.tool.name == PLAN_TOOL_NAME for definition in self._definitions
+        )
         _validate_unique_tool_names(self._definitions)
 
     @property
     def name(self) -> str:
         return self._name
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        del context
-        return _BoundHarnessToolsShim(
+    async def open_run(self, run: ShimRun) -> Shim:
+        if not self._has_stateful_tools:
+            return self
+
+        return _HarnessToolsRun(
+            definition=self,
             shim_name=self._name,
             definitions=self._definitions,
             prompt_guidelines=self._prompt_guidelines,
+            state=run.state,
         )
+
+    async def prepare_turn(self, turn: PreparedTurn) -> None:
+        _prepare_harness_tools_turn(
+            turn,
+            shim_name=self._name,
+            definitions=self._definitions,
+        )
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        _prepare_harness_tools_request(
+            turn,
+            definitions=self._definitions,
+            prompt_guidelines=self._prompt_guidelines,
+        )
+
+
+def _prepare_harness_tools_turn(
+    turn: PreparedTurn,
+    *,
+    shim_name: str,
+    definitions: tuple[HarnessToolDefinition, ...],
+) -> None:
+    """Contribute tools and any persisted task-plan preservation entry."""
+    tool_specs = tuple(definition.tool for definition in definitions)
+    turn.add_tools(tool_specs)
+
+    # Publish current state without editing history. Compaction decides
+    # whether selected blocks already carry it before summarization.
+    snapshot = turn.run_state.shim_state.get(plan_state_key(shim_name))
+    if snapshot is not None:
+        # Only the last plan invocation can represent current state. After
+        # compaction, an earlier equal update can survive a later correction.
+        turn.add_preserved_context(
+            PreservedContext(
+                origin=f"{shim_name}:plan",
+                content=(
+                    "Current task plan (supersedes historical write_plan calls):\n"
+                )
+                + json.dumps(snapshot, sort_keys=True),
+                represented_by=_current_plan_representation(snapshot, turn.history),
+            )
+        )
+
+
+def _prepare_harness_tools_request(
+    turn: PreparedTurn,
+    *,
+    definitions: tuple[HarnessToolDefinition, ...],
+    prompt_guidelines: tuple[str, ...],
+) -> None:
+    """Append visible tool prompt guidance on the first turn of a run."""
+    if turn.turn_count != 1:
+        return
+
+    # Other shims can remove tools in `prepare_turn`. Describe only the tools
+    # that the model gets, because a call to a different one fails the run.
+    tools = turn.tools.normalized_tools if turn.tools else ()
+    visible = {tool.name for tool in tools}
+    prompt_block = render_harness_tools_prompt(
+        definitions=[
+            definition for definition in definitions if definition.tool.name in visible
+        ],
+        prompt_guidelines=prompt_guidelines,
+    )
+    if prompt_block is None:
+        return
+
+    turn.append_system_instruction(prompt_block)
 
 
 def _current_plan_representation(

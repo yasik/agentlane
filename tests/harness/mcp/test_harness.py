@@ -32,14 +32,11 @@ from agentlane.harness.mcp import (
 )
 from agentlane.harness.mcp._client import MCPClientLease
 from agentlane.harness.shims import (
-    BoundShim,
-    DelegatingBoundShim,
-    DelegatingShim,
     ExcludeToolsShim,
     PreparedTurn,
     Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
+    ShimRun,
+    ShimWrapper,
 )
 from agentlane.models import (
     MessageDict,
@@ -52,7 +49,6 @@ from agentlane.models import (
     Tools,
     ToolSpec,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 
 from ..tools_test_utils import (
@@ -509,17 +505,13 @@ class _StartupFailure(Shim):
     def name(self) -> str:
         return "startup-failure"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.calls.append("start")
         raise ValueError("primary startup failure")
 
-    async def on_run_end(
-        self, result: object, transient_state: RunContext[Any]
-    ) -> None:
-        del result, transient_state
+    async def on_run_end(self, result: object) -> None:
+        del result
         self.calls.append("end")
         if self.fail_cleanup:
             raise RuntimeError("secondary cleanup failure")
@@ -541,7 +533,7 @@ async def test_mcp_startup_failure_releases_leases_and_preserves_primary_error()
     )
     with pytest.raises(RuntimeError, match="primary startup failure"):
         await agent.run("test")
-    assert calls == ["start", "end"]
+    assert calls == ["start"]
     assert len(manager.leases) == 1
     assert manager.leases[0].released
     assert not model.calls
@@ -593,10 +585,8 @@ class _CleanupFailure(Shim):
     def name(self) -> str:
         return "cleanup-failure"
 
-    async def on_run_end(
-        self, result: object, transient_state: RunContext[Any]
-    ) -> None:
-        del result, transient_state
+    async def on_run_end(self, result: object) -> None:
+        del result
         raise RuntimeError("first cleanup failure")
 
 
@@ -615,7 +605,7 @@ async def test_cleanup_failure_does_not_skip_later_mcp_cleanup() -> None:
     with pytest.raises(RuntimeError, match="primary startup failure"):
         await agent.run("test")
     assert manager.leases[0].released
-    assert calls == ["start", "end"]
+    assert calls == ["start"]
 
 
 class _GrowCatalog(Shim):
@@ -626,11 +616,10 @@ class _GrowCatalog(Shim):
     def name(self) -> str:
         return "grow-catalog"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.manager.remote_tools["remote"] = ("read", "write", "new")
+        return self
 
 
 @pytest.mark.asyncio
@@ -729,7 +718,6 @@ class _WrapperSession:
     label: str
     task_id: str
     state: RunState | None = None
-    transient_state: RunContext[Any] | None = None
     started: int = 0
     ended: int = 0
     prepared: int = 0
@@ -760,28 +748,34 @@ def _is_remote_tool(tool: ToolSpec[Any]) -> TypeGuard[Tool[Any, Any]]:
     return isinstance(tool, Tool) and "__" in tool.name
 
 
-class _AuditedBoundShim(DelegatingBoundShim):
+class _AuditedShim(ShimWrapper):
     def __init__(
-        self, inner: BoundShim, session: _WrapperSession, audit: _WrapperAudit
+        self,
+        inner: Shim,
+        label: str,
+        audit: _WrapperAudit,
+        *,
+        session: _WrapperSession | None = None,
     ) -> None:
         super().__init__(inner)
-        self.session = session
+        self.label = label
         self.audit = audit
+        self.session = session
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        assert self.session.started == 0
-        self.session.started += 1
-        self.session.state = state
-        self.session.transient_state = transient_state
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        session = _WrapperSession(
+            self.label, str(run.agent_id), state=run.state, started=1
+        )
+        self.audit.sessions.append(session)
+        run.add_hook(_WrapperHooks(session))
+        active_inner = await self.inner.open_run(run)
+        return _AuditedShim(active_inner, self.label, self.audit, session=session)
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
+        assert self.session is not None
         assert self.session.started == 1
         assert self.session.ended == 0
         assert turn.run_state is self.session.state
-        assert turn.transient_state is self.session.transient_state
         self.session.prepared += 1
         await super().prepare_turn(turn)
         if turn.tools is not None:
@@ -796,18 +790,21 @@ class _AuditedBoundShim(DelegatingBoundShim):
             )
 
     def _guard_tool(self, tool: Tool[Any, Any]) -> Tool[Any, Any]:
+        assert self.session is not None
+        session = self.session
+
         async def guarded(
             args: BaseModel,
             token: CancellationToken,
             context: ToolExecutionContext,
         ) -> object:
-            assert self.session.started == 1
-            assert self.session.ended == 0
-            assert self.session.prepared > 0
-            assert context.run_id == self.session.task_id
+            assert session.started == 1
+            assert session.ended == 0
+            assert session.prepared > 0
+            assert context.run_id == session.task_id
             assert context.run_state is not None
-            assert tool.name in self.session.hook_calls
-            self.session.guarded_calls.append(context)
+            assert tool.name in session.hook_calls
+            session.guarded_calls.append(context)
             if context.agent_name in self.audit.denied_agents:
                 return ToolFailure(
                     text="Wrapper denied this remote operation.",
@@ -823,36 +820,21 @@ class _AuditedBoundShim(DelegatingBoundShim):
     async def transform_messages(
         self, turn: PreparedTurn, messages: list[MessageDict]
     ) -> list[MessageDict] | None:
+        assert self.session is not None
         self.session.transformed += 1
         return await super().transform_messages(turn, messages)
 
     async def on_model_response(
         self, turn: PreparedTurn, response: ModelResponse
     ) -> None:
+        assert self.session is not None
         self.session.responses += 1
         await super().on_model_response(turn, response)
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
-        assert transient_state is self.session.transient_state
+    async def on_run_end(self, result: RunResult | None) -> None:
+        assert self.session is not None
         self.session.ended += 1
-        await super().on_run_end(result, transient_state)
-
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return (*super().runner_hooks(), _WrapperHooks(self.session))
-
-
-class _AuditedShim(DelegatingShim):
-    def __init__(self, inner: Shim, label: str, audit: _WrapperAudit) -> None:
-        super().__init__(inner)
-        self.label = label
-        self.audit = audit
-
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        session = _WrapperSession(self.label, str(context.task.task_id))
-        self.audit.sessions.append(session)
-        return _AuditedBoundShim(await self.inner.bind(context), session, self.audit)
+        await super().on_run_end(result)
 
 
 def _wrapped_mcp(
@@ -875,7 +857,6 @@ def _assert_wrappers_rebound(audit: _WrapperAudit, *, agent_count: int) -> None:
         sessions = [session for session in audit.sessions if session.label == label]
         assert len({session.task_id for session in sessions}) == agent_count
         assert len({id(session.state) for session in sessions}) == agent_count
-        assert len({id(session.transient_state) for session in sessions}) == agent_count
         for session in sessions:
             assert session.started == session.ended == 1
             assert session.prepared == session.transformed == session.responses
@@ -1123,47 +1104,45 @@ async def test_nested_mcp_wrappers_preserve_restriction_through_grandchild() -> 
 
 @pytest.mark.asyncio
 async def test_composite_mcp_wrappers_do_not_restore_an_excluded_leaf_source() -> None:
-    class CombinedBound(BoundShim):
-        def __init__(self, sessions: tuple[BoundShim, ...]) -> None:
-            self.sessions = sessions
-
-        async def on_run_start(
-            self, state: RunState, transient_state: RunContext[Any]
-        ) -> None:
-            for session in self.sessions:
-                await session.on_run_start(state, transient_state)
-
-        async def prepare_turn(self, turn: PreparedTurn) -> None:
-            for session in self.sessions:
-                await session.prepare_turn(turn)
-
-        async def on_run_end(
-            self, result: RunResult | None, transient_state: RunContext[Any]
-        ) -> None:
-            for session in self.sessions:
-                await session.on_run_end(result, transient_state)
-
-        def inherit_tools(self, names: frozenset[str]) -> tuple[ToolSourceBinding, ...]:
-            return tuple(
-                binding
-                for session in self.sessions
-                for binding in session.inherit_tools(names) or ()
-            )
-
     manager = _FakeManager()
     audit = _WrapperAudit()
     included = _mcp(manager, name="remote")
     excluded = _mcp(manager, name="unrelated")
 
     class CombinedMCPShim(Shim):
+        def __init__(self, children: tuple[Shim, ...]) -> None:
+            self.children = children
+
         @property
         def name(self) -> str:
             return "combined-mcp"
 
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            return CombinedBound(
-                (await included.bind(context), await excluded.bind(context))
+        async def open_run(self, run: ShimRun) -> Shim:
+            opened = tuple([await child.open_run(run) for child in self.children])
+            return CombinedMCPShim(opened)
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            for child in self.children:
+                await child.prepare_turn(turn)
+
+        async def on_run_end(self, result: RunResult | None) -> None:
+            for child in self.children:
+                await child.on_run_end(result)
+
+        def for_child(
+            self, *, visible_tools: frozenset[str], inherit_all: bool
+        ) -> Shim | None:
+            kept = tuple(
+                sub
+                for child in self.children
+                if (
+                    sub := child.for_child(
+                        visible_tools=visible_tools, inherit_all=inherit_all
+                    )
+                )
+                is not None
             )
+            return CombinedMCPShim(kept) if kept else None
 
     child_model = SequenceModel(
         [
@@ -1183,7 +1162,9 @@ async def test_composite_mcp_wrappers_do_not_restore_an_excluded_leaf_source() -
         ]
     )
     wrapped = _AuditedShim(
-        _AuditedShim(CombinedMCPShim(), "inner", audit), "outer", audit
+        _AuditedShim(CombinedMCPShim((included, excluded)), "inner", audit),
+        "outer",
+        audit,
     )
     await DefaultAgent(
         descriptor=AgentDescriptor(

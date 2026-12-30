@@ -16,7 +16,7 @@ from agentlane.harness import (
     RunStream,
     Task,
 )
-from agentlane.harness.shims import BoundShim, Shim, ShimBindingContext
+from agentlane.harness.shims import Shim, ShimRun
 from agentlane.models import (
     MessageDict,
     Model,
@@ -225,11 +225,12 @@ async def test_inputs_keep_their_order_during_the_setup_of_the_shims() -> None:
         def name(self) -> str:
             return "slow-setup"
 
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             for _ in range(5):
                 await asyncio.sleep(0)
 
-            return await super().bind(context)
+            return self
 
     hooks = _Calls()
     agent = _agent(hooks, SlowSetup())
@@ -256,12 +257,13 @@ async def test_a_failed_setup_fails_the_input_and_the_next_one_tries_again(
         def name(self) -> str:
             return "fails-once"
 
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             self.attempts += 1
             if self.attempts == 1:
                 raise ValueError("setup failed")
 
-            return await super().bind(context)
+            return self
 
     agent = _agent(_Calls(), FailsOnce())
     with pytest.raises(ValueError, match="setup failed"):

@@ -7,7 +7,7 @@ from typing import Never, cast
 import pytest
 from pydantic import BaseModel
 
-from agentlane.harness import RunState, Task
+from agentlane.harness import RunState
 from agentlane.harness.filesystem import (
     DirectoryEntry,
     FilePathResolver,
@@ -16,15 +16,15 @@ from agentlane.harness.filesystem import (
     MountedReader,
     SkillReader,
 )
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, ShimRun
 from agentlane.harness.skills import FilesystemSkillLoader, SkillsShim
 from agentlane.harness.tools import HarnessToolsShim, ToolPermissionDecision, read_tool
 from agentlane.messaging import AgentId
 from agentlane.models import Tool
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 
 from ..tool_storage.conftest import RecordingPolicy
-from ..tools_test_utils import run_tool
+from ..tools_test_utils import SequenceModel, run_tool
 from ._reader import MemorySkillReader
 
 
@@ -318,17 +318,17 @@ def test_single_read_tool_reads_activated_local_and_remote_resources(
         tools_shim = HarnessToolsShim(
             (read_tool(reader=reader, cwd="/tenant/sessions/current"),)
         )
-        context = ShimBindingContext(
-            task=Task(
-                SingleThreadedRuntimeEngine(),
-                bind_id=AgentId.from_values("mounted-test", "agent"),
-            )
-        )
         state = RunState(instructions=None, history=[], responses=[], turn_count=1)
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+        run = ShimRun(
+            agent_id=AgentId.from_values("mounted-test", "agent"),
+            agent_name="mounted-test",
+            model=SequenceModel([]),
+            state=state,
+        )
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
         for shim in (skills, tools_shim):
-            bound = await shim.bind(context)
-            await bound.prepare_turn(turn)
+            active = await shim.open_run(run)
+            await active.prepare_turn(turn)
 
         assert turn.tools is not None
         assert sorted(tool.name for tool in turn.tools.normalized_tools) == [

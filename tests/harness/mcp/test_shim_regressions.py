@@ -2,7 +2,6 @@
 
 import asyncio
 from collections import Counter
-from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -10,7 +9,7 @@ from typing import cast
 import pytest
 from pydantic import BaseModel
 
-from agentlane.harness import AgentDescriptor, RunState, Task
+from agentlane.harness import AgentDescriptor, RunState
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.filesystem import FileWriter, LocalFileSystem
 from agentlane.harness.mcp import (
@@ -26,19 +25,16 @@ from agentlane.harness.mcp import (
     _shim as mcp_shim,  # pyright: ignore[reportPrivateUsage]
 )
 from agentlane.harness.mcp._client import MCPClientLease
-from agentlane.harness.mcp._shim import (
-    _BoundMCPToolsShim,  # pyright: ignore[reportPrivateUsage]
-)
+from agentlane.harness.mcp._shim import _MCPRun  # pyright: ignore[reportPrivateUsage]
 from agentlane.harness.shims import (
-    BoundShim,
     PreparedTurn,
-    ShimBindingContext,
+    ShimRun,
     ToolNameCollisionError,
 )
 from agentlane.harness.tools import HarnessToolDefinition, HarnessToolsShim
+from agentlane.messaging import AgentId
 from agentlane.models import Tool, ToolExecutionContext, Tools
-from agentlane.models.run import RunContext
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 
 from ..tools_test_utils import (
     EmptyToolArgs,
@@ -126,13 +122,13 @@ def _state() -> RunState:
     return RunState(instructions=None, history=[], responses=[])
 
 
-def _binding() -> ShimBindingContext:
-    return ShimBindingContext(task=Task(engine=SingleThreadedRuntimeEngine()))
-
-
-@dataclass(init=False)
-class _EqualMCPToolsShim(MCPToolsShim):
-    """Distinct definitions can compare equal and have no hash."""
+def _shim_run(state: RunState | None = None) -> ShimRun:
+    return ShimRun(
+        agent_id=AgentId.from_values("mcp-test", "1"),
+        agent_name="mcp-test",
+        model=SequenceModel([]),
+        state=state or _state(),
+    )
 
 
 @pytest.mark.parametrize(
@@ -154,38 +150,35 @@ def test_storage_rejects_incomplete_or_invalid_configuration(
 
 
 @pytest.mark.asyncio
-async def test_inherited_binding_scope_omits_unselected_mcp_source() -> None:
+async def test_for_child_omits_unselected_mcp_source() -> None:
     manager = _SourceManager()
-    included = _EqualMCPToolsShim(
-        servers=(_server("included"),), client_manager=manager
-    )
-    excluded = _EqualMCPToolsShim(
-        servers=(_server("excluded"),), client_manager=manager
-    )
-    assert included == excluded
-    assert type(included).__hash__ is None
-    context = RunContext[object](context=None)
-    parent = await included.bind(_binding())
-    children: list[BoundShim] = []
+    included = MCPToolsShim(servers=(_server("included"),), client_manager=manager)
+    excluded = MCPToolsShim(servers=(_server("excluded"),), client_manager=manager)
+    parent_included = await included.open_run(_shim_run())
+    parent_excluded = await excluded.open_run(_shim_run())
+    child = None
     try:
-        await parent.on_run_start(_state(), context)
-        bindings = parent.inherit_tools(frozenset({"included__read"}))
-        assert bindings
-        child_context = replace(_binding(), tool_source_bindings=bindings)
-        for source in (included, excluded):
-            child = await source.bind(child_context)
-            children.append(child)
-            await child.on_run_start(_state(), context)
+        assert (
+            parent_excluded.for_child(
+                visible_tools=frozenset({"included__read"}), inherit_all=False
+            )
+            is None
+        )
+        child_def = parent_included.for_child(
+            visible_tools=frozenset({"included__read"}), inherit_all=False
+        )
+        assert child_def is not None
+        child = await child_def.open_run(_shim_run())
         turn = PreparedTurn(run_state=_state(), tools=None, model_args=None)
-        for child in children:
-            await child.prepare_turn(turn)
+        await child.prepare_turn(turn)
         assert turn.tools is not None
         assert {tool.name for tool in turn.tools.normalized_tools} == {"included__read"}
-        assert manager.attempts == {"included": 2}
+        assert manager.attempts == {"included": 2, "excluded": 1}
     finally:
-        for child in children:
-            await child.on_run_end(None, context)
-        await parent.on_run_end(None, context)
+        if child is not None:
+            await child.on_run_end(None)
+        await parent_excluded.on_run_end(None)
+        await parent_included.on_run_end(None)
         await manager.aclose()
     assert all(lease.released for lease in manager.leases)
 
@@ -220,17 +213,15 @@ async def test_initial_optional_connection_failure_recovers_after_backoff(
     monkeypatch.setattr(mcp_shim, "time", SimpleNamespace(monotonic=lambda: now))
     manager = _SourceManager()
     manager.failures["optional"] = ConnectionError("temporary transport failure")
+    state = _state()
     bound = cast(
-        _BoundMCPToolsShim,
+        _MCPRun,
         await MCPToolsShim(
             servers=(_server("optional", required=False), _server("healthy")),
             client_manager=manager,
-        ).bind(_binding()),
+        ).open_run(_shim_run(state)),
     )
-    state = _state()
-    context = RunContext[object](context=None)
     try:
-        await bound.on_run_start(state, context)
         assert {tool.name for tool in bound.tools} == {"healthy__read"}
         assert manager.attempts["optional"] == 1
         manager.failures.clear()
@@ -247,7 +238,7 @@ async def test_initial_optional_connection_failure_recovers_after_backoff(
             "healthy__read",
         }
     finally:
-        await bound.on_run_end(None, context)
+        await bound.on_run_end(None)
         await manager.aclose()
 
 
@@ -261,13 +252,11 @@ async def test_optional_nontransient_failure_is_not_retried(
 ) -> None:
     manager = _SourceManager()
     manager.failures["optional"] = failure
+    state = _state()
     bound = await MCPToolsShim(
         servers=(_server("optional", required=False),), client_manager=manager
-    ).bind(_binding())
-    state = _state()
-    context = RunContext[object](context=None)
+    ).open_run(_shim_run(state))
     try:
-        await bound.on_run_start(state, context)
         manager.failures.clear()
         for _ in range(3):
             await bound.prepare_turn(
@@ -275,7 +264,7 @@ async def test_optional_nontransient_failure_is_not_retried(
             )
         assert manager.attempts["optional"] == 1
     finally:
-        await bound.on_run_end(None, context)
+        await bound.on_run_end(None)
         await manager.aclose()
 
 
@@ -284,16 +273,15 @@ async def test_inherited_tools_acquire_only_their_owning_servers() -> None:
     manager = _SourceManager()
     parent = await MCPToolsShim(
         servers=(_server("needed"), _server("unrelated")), client_manager=manager
-    ).bind(_binding())
-    context = RunContext[object](context=None)
+    ).open_run(_shim_run())
     child = None
     try:
-        await parent.on_run_start(_state(), context)
         manager.failures["unrelated"] = ConnectionError("no child access")
-        inherited = parent.inherit_tools(frozenset({"needed__read"}))
-        assert inherited is not None and len(inherited) == 1
-        child = await inherited[0].bind(_binding())
-        await child.on_run_start(_state(), context)
+        child_def = parent.for_child(
+            visible_tools=frozenset({"needed__read"}), inherit_all=False
+        )
+        assert child_def is not None
+        child = await child_def.open_run(_shim_run())
         turn = PreparedTurn(run_state=_state(), tools=None, model_args=None)
         await child.prepare_turn(turn)
         assert turn.tools is not None
@@ -301,8 +289,8 @@ async def test_inherited_tools_acquire_only_their_owning_servers() -> None:
         assert manager.attempts == {"needed": 2, "unrelated": 1}
     finally:
         if child is not None:
-            await child.on_run_end(None, context)
-        await parent.on_run_end(None, context)
+            await child.on_run_end(None)
+        await parent.on_run_end(None)
         await manager.aclose()
     assert all(lease.released for lease in manager.leases)
 
@@ -314,14 +302,12 @@ async def test_source_startup_concurrency_is_bounded() -> None:
         servers=tuple(_server(f"source_{index}") for index in range(12)),
         client_manager=manager,
         max_concurrent_discoveries=3,
-    ).bind(_binding())
-    context = RunContext[object](context=None)
+    ).open_run(_shim_run())
     try:
-        await bound.on_run_start(_state(), context)
         assert manager.peak_active == 3
         assert len(manager.leases) == 12
     finally:
-        await bound.on_run_end(None, context)
+        await bound.on_run_end(None)
         await manager.aclose()
 
 
@@ -347,15 +333,15 @@ async def test_required_failure_cancels_pending_discovery_and_releases_leases() 
             return await super()._acquire(server, context)
 
     manager = BlockingManager()
-    bound = await MCPToolsShim(
+    shim = MCPToolsShim(
         servers=tuple(_server(name) for name in ("healthy", "blocked", "failed")),
         client_manager=manager,
         max_concurrent_discoveries=2,
-    ).bind(_binding())
+    )
     try:
         async with asyncio.timeout(1):
             with pytest.raises(ConnectionError, match="required server"):
-                await bound.on_run_start(_state(), RunContext[object](context=None))
+                await shim.open_run(_shim_run())
         assert canceled.is_set()
         assert manager.leases and all(lease.released for lease in manager.leases)
     finally:

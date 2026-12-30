@@ -10,7 +10,7 @@ import pytest
 from mcp import types
 from mcp.server import MCPServer as SDKServer
 
-from agentlane.harness import RunState, Task
+from agentlane.harness import RunState
 from agentlane.harness.mcp import (
     MCPAccessToken,
     MCPAuthorizationContext,
@@ -24,11 +24,12 @@ from agentlane.harness.mcp import (
 )
 from agentlane.harness.mcp._auth import product_bearer_auth
 from agentlane.harness.mcp._result import render_mcp_result
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, ShimRun
+from agentlane.messaging import AgentId
 from agentlane.models import ToolFailure
-from agentlane.models.run import DefaultRunContext
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 
+from ..tools_test_utils import SequenceModel
 from .helpers import acquire_lease, http_server
 
 
@@ -229,19 +230,21 @@ async def test_local_shim_manager_can_run_twice_without_persisting_runtime_state
             ),
         )
     )
-    bound = await shim.bind(
-        ShimBindingContext(task=Task(engine=SingleThreadedRuntimeEngine()))
-    )
     state = RunState(instructions=None, history=[], responses=[])
+    run = ShimRun(
+        agent_id=AgentId.from_values("mcp-test", "1"),
+        agent_name="mcp-test",
+        model=SequenceModel([]),
+        state=state,
+    )
 
     for _ in range(2):
-        transient = DefaultRunContext()
-        await bound.on_run_start(state, transient)
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await bound.prepare_turn(turn)
+        active = await shim.open_run(run)
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+        await active.prepare_turn(turn)
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["math__add"]
-        await bound.on_run_end(None, transient)
+        await active.on_run_end(None)
 
     assert dict(state.shim_state) == {}
 

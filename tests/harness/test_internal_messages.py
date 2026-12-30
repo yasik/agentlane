@@ -26,7 +26,7 @@ from agentlane.harness.compaction import (
     render_request_messages,
     render_summary_item,
 )
-from agentlane.harness.shims import Shim
+from agentlane.harness.shims import Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.messaging import AgentId
 from agentlane.models import (
@@ -40,7 +40,6 @@ from agentlane.models import (
     is_internal_message,
     provider_messages,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
 
@@ -323,11 +322,9 @@ class _ViewContextShim(Shim):
     def name(self) -> str:
         return "ui-view"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del transient_state
-        state.append_history_items([_view_note()])
+    async def open_run(self, run: ShimRun) -> Shim:
+        run.state.append_history_items([_view_note()])
+        return self
 
 
 def test_ephemeral_marker_copies_internal_message_with_lifetime_flag() -> None:

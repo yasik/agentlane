@@ -37,8 +37,7 @@ from ._run import RunFailure, RunHistoryItem, RunInput, RunResult, RunState
 from ._stream import RunStream
 from ._task import Task
 from ._tooling import inherited_tool_names, merge_tools, resolve_tools
-from .shims import Shim
-from .shims._manager import BoundShimManager
+from .shims import LimitToolsShim, Shim
 
 if TYPE_CHECKING:
     from .tools._approvals import ToolApprovalEvent
@@ -154,11 +153,6 @@ class Agent(Task):
         return self._descriptor.shims
 
     @property
-    def bound_shim_manager(self) -> BoundShimManager | None:
-        """Return the bound shim manager for this agent instance, if any."""
-        return self._lifecycle.bound_shim_manager
-
-    @property
     def handoffs(self) -> tuple[AgentDescriptor, ...] | None:
         """Return predefined delegated child agent descriptors."""
         return self._descriptor.handoffs
@@ -259,6 +253,7 @@ class Agent(Task):
         visible_tools: Tools,
         hooks: RunnerHooks,
         inherit_shims: bool = False,
+        active_shims: Sequence[Shim] | None = None,
     ) -> Self:
         """Create an agent that this agent delegates to, under its own id.
 
@@ -273,6 +268,8 @@ class Agent(Task):
                 inherits a tool of a shim only if the tool is visible.
             hooks: Hooks for the runs of the child.
             inherit_shims: Whether the child also gets the shims that add no tools.
+            active_shims: Active per-run shims of the parent, when delegating
+                from a live `RunLoop`. Defaults to `self.shims`.
         """
         if not isinstance(self._engine, RuntimeEngine):
             raise RuntimeError(
@@ -280,16 +277,18 @@ class Agent(Task):
                 "runtime factory registration."
             )
 
-        # The shims of this agent give the child only the tools that it can use.
+        # Let each parent shim produce its child definition under the policy's
+        # visible tool names and cap any remaining shim tool additions.
         allowed = inherited_tool_names(descriptor.tools)
-        names = frozenset(tool.name for tool in visible_tools.normalized_tools)
-        shims = tuple(self.shims or ()) if inherit_shims else ()
-        if self.bound_shim_manager is not None:
-            shims = self.bound_shim_manager.child_shims(
-                names,
-                inherit_definitions=inherit_shims,
-                allowed=allowed,
-            )
+        visible = frozenset(tool.name for tool in visible_tools.normalized_tools)
+        child_visible = visible if allowed is None else visible & allowed
+        parent_shims = self.shims or () if active_shims is None else active_shims
+        shims = _child_shims(
+            parent_shims,
+            visible_tools=child_visible,
+            inherit_all=inherit_shims,
+            allowed_tools=allowed,
+        )
 
         # Bind the child to its own id. Parallel children share a runtime type,
         # so a factory for the type would give each one the last descriptor.
@@ -347,3 +346,36 @@ class Agent(Task):
         return await self._enqueue_input(
             payload, cancellation_token=context.cancellation_token
         )
+
+
+def _child_shims(
+    parent_shims: Sequence[Shim],
+    *,
+    visible_tools: frozenset[str],
+    inherit_all: bool,
+    allowed_tools: frozenset[str] | None,
+) -> tuple[Shim, ...]:
+    """Build inherited child shims and apply any tool-policy cap without stacking."""
+    inherited: list[Shim] = []
+    for shim in parent_shims:
+        child = shim.for_child(
+            visible_tools=visible_tools,
+            inherit_all=inherit_all,
+        )
+        if child is None:
+            continue
+
+        if allowed_tools is not None:
+            if isinstance(child, LimitToolsShim):
+                narrowed = child.allowed_names & allowed_tools
+                child = (
+                    child
+                    if narrowed == child.allowed_names
+                    else LimitToolsShim(child.inner, narrowed)
+                )
+            else:
+                child = LimitToolsShim(child, allowed_tools)
+
+        inherited.append(child)
+
+    return tuple(inherited)

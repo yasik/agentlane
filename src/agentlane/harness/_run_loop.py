@@ -5,7 +5,6 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, cast
 
 from strenum import LowercaseStrEnum
@@ -31,7 +30,6 @@ from agentlane.models import (
     provider_messages,
     retry_on_errors,
 )
-from agentlane.models.run import DefaultRunContext
 from agentlane.runtime import CancellationToken
 from agentlane.tracing import GenerationSpanData, Span, agent_span, generation_span
 
@@ -55,7 +53,7 @@ from ._handoff import (
     delegated_result_text,
     require_handoff_result,
 )
-from ._hooks import RunnerHooks, runner_hooks_without
+from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._lifecycle import (
     AgentDescriptor,
     AgentTool,
@@ -72,7 +70,7 @@ from ._run import (
     steering_insert_offset,
 )
 from ._stream_base import BaseRunStream
-from .shims import PreparedTurn
+from .shims import PreparedTurn, Shim, ShimRun
 
 _HANDOFF_TOOLS = (HandoffTool, DefaultHandoffTool)
 """Declarative tool types that transfer control of a run to another agent."""
@@ -241,10 +239,12 @@ class RunLoop:
         self._model = agent.model
         self._state = state
         self._config = config
+        self._base_hooks = hooks
         self._hooks = hooks
         self._cancellation_token = cancellation_token
         self._stream = stream
-        self._shims = agent.bound_shim_manager
+        self._shim_run: ShimRun | None = None
+        self._active_shims: list[Shim] = []
 
         # A child run has no stream of events, but it inherits the event hooks
         # of its parent.
@@ -253,14 +253,13 @@ class RunLoop:
         # The executor owns the full tool-call lifecycle for this run.
         self._executor = ToolExecutor(
             cancellation_token=cancellation_token,
-            on_tool_start=partial(hooks.on_tool_call_start, agent),
-            on_tool_end=partial(hooks.on_tool_call_end, agent),
+            on_tool_start=self._on_tool_call_start,
+            on_tool_end=self._on_tool_call_end,
             context=ToolExecutionContext(
                 run_id=str(agent.task_id), agent_name=agent.name, run_state=state
             ),
             tracing=agent.model.tracing,
         )
-        self._transient_state = DefaultRunContext()
 
         self._request_messages: list[MessageDict] = []
 
@@ -311,16 +310,38 @@ class RunLoop:
         finally:
             await self._finish_run(model_scope, result, run_error)
 
+    async def _on_tool_call_start(self, call: ToolCall) -> None:
+        await self._hooks.on_tool_call_start(self._agent, call)
+
+    async def _on_tool_call_end(self, call: ToolCall, result: object) -> None:
+        await self._hooks.on_tool_call_end(self._agent, call, result)
+
     async def _start(self, model_scope: AsyncExitStack) -> Model[ModelResponse]:
         # Open the model session before binding controls or starting the run.
         model = await model_scope.enter_async_context(self._model.open_run())
         if self._stream is not None:
             self._stream.bind_steering(model.steer)
 
-        # Notify hooks and shims before the first prepared turn.
+        # Open shims for this run and merge any run-scoped hooks they register.
+        self._shim_run = ShimRun(
+            agent_id=self._agent.id,
+            agent_name=self._agent.name,
+            model=self._model,
+            state=self._state,
+        )
+        try:
+            for shim in self._agent.shims or ():
+                active = await shim.open_run(self._shim_run)
+                self._active_shims.append(active)
+        finally:
+            if self._shim_run.hooks:
+                self._hooks = coerce_runner_hooks(
+                    self._base_hooks, self._shim_run.hooks
+                )
+                self._event_emitters = run_event_emitters(self._hooks)
+
+        # Notify hooks before the first prepared turn.
         await self._hooks.on_agent_start(self._agent, self._state)
-        if self._shims is not None:
-            await self._shims.on_run_start(self._state, self._transient_state)
         self._emit_snapshot(RunStateSnapshotBoundary.RUN_START)
 
         return model
@@ -423,14 +444,23 @@ class RunLoop:
             run_state=self._state,
             tools=self._agent.tools,
             model_args=None if model_args is None else dict(model_args),
-            transient_state=self._transient_state,
+            run=self._shim_run,
         )
 
         # Let shims adjust the turn and add input to it.
-        if self._shims is not None:
-            await self._shims.prepare_turn(
-                turn, is_successor=self._inherited_turn is not None
-            )
+        if self._active_shims:
+            try:
+                for shim in self._active_shims:
+                    await shim.prepare_turn(turn)
+                turn.apply_tool_exclusions()
+
+                if self._inherited_turn is None:
+                    for shim in self._active_shims:
+                        await shim.prepare_input(turn)
+                    turn.apply_tool_exclusions()
+            except BaseException as exc:
+                await turn.notify_prepared([], exc)
+                raise
 
         return turn
 
@@ -444,8 +474,14 @@ class RunLoop:
                 if inherited is not None and current is not None
                 else None
             )
-        elif self._shims is not None:
-            await self._shims.prepare_request(turn)
+        elif self._active_shims:
+            try:
+                for shim in self._active_shims:
+                    await shim.prepare_request(turn)
+                turn.apply_tool_exclusions()
+            except BaseException as exc:
+                await turn.notify_prepared([], exc)
+                raise
 
         # Remove exhausted tools before the next model request.
         if turn.tools is not None:
@@ -474,23 +510,37 @@ class RunLoop:
         # that input as if this were another request to the provider.
         if self._inherited_turn is not None:
             messages = self._request_messages
+            self._raise_if_cancelled()
+            self._state.apply(turn)
+            self._emit_snapshot(RunStateSnapshotBoundary.TURN_PREPARED)
         else:
             messages = render_request_messages(turn.instructions, turn.history)
-            if self._shims is not None:
-                messages = await self._shims.transform_messages(turn, messages)
+            if turn.request_messages:
+                messages.extend(turn.request_messages)
+
+            try:
+                for shim in self._active_shims:
+                    updated = await shim.transform_messages(turn, messages)
+                    if updated is not None:
+                        messages = updated
+
+                for shim in self._active_shims:
+                    await shim.validate_request(turn, messages)
+
+                # The request is complete. This is the one place that writes a turn to
+                # the conversation, and a cancelled run must not write one.
+                self._raise_if_cancelled()
+                self._state.apply(turn)
+            except BaseException as exc:
+                await turn.notify_prepared(messages, exc)
+                raise
+
             self._request_messages = messages
+            self._emit_snapshot(RunStateSnapshotBoundary.TURN_PREPARED)
 
-        # The request is complete. This is the one place that writes a turn to
-        # the conversation, and a cancelled run must not write one.
-        self._raise_if_cancelled()
-        self._state.apply(turn)
-
-        self._emit_snapshot(RunStateSnapshotBoundary.TURN_PREPARED)
-
-        # Shims learn of a prepared request only after the conversation has it,
-        # so a shim can then remove the input from its source.
-        if self._shims is not None and self._inherited_turn is None:
-            await self._shims.notify_request_prepared(turn, messages, None)
+            # Shims learn of a prepared request only after the conversation has it,
+            # so a shim can then remove the input from its source.
+            await turn.notify_prepared(messages, None)
 
         # Record the model round separately from the agent's tools and other work.
         with model_span:
@@ -555,8 +605,8 @@ class RunLoop:
         hook_failed = False
         try:
             await self._hooks.on_llm_end(self._agent, response)
-            if self._shims is not None:
-                await self._shims.on_model_response(turn, response)
+            for shim in self._active_shims:
+                await shim.on_model_response(turn, response)
         except BaseException:
             hook_failed = True
             raise
@@ -569,8 +619,9 @@ class RunLoop:
 
         # Capture steering only after delivery. A queued receipt does not
         # mean the model has received the new request.
-        if completed.input_messages and self._shims is not None:
-            await self._shims.on_input_messages(self._state, completed.input_messages)
+        if completed.input_messages:
+            for shim in self._active_shims:
+                await shim.on_input_messages(self._state, completed.input_messages)
 
         # A steered response can need results that the run does not know.
         if not self._executor.knows(completed.required_tool_call_ids):
@@ -823,9 +874,9 @@ class RunLoop:
         except BaseException as exc:
             cleanup_errors.append(exc)
 
-        if self._shims is not None:
+        for shim in self._active_shims:
             try:
-                await self._shims.on_run_end(result, self._transient_state)
+                await shim.on_run_end(result)
             except BaseException as exc:
                 cleanup_errors.append(exc)
 
@@ -974,10 +1025,8 @@ class RunLoop:
 
                     # This provider event confirms delivery during the stream.
                     # Save the request now so later compaction preserves it.
-                    if self._shims is not None:
-                        await self._shims.on_input_messages(
-                            self._state, event.input_messages
-                        )
+                    for shim in self._active_shims:
+                        await shim.on_input_messages(self._state, event.input_messages)
 
                 # Start a complete async call before waiting for more model output.
                 if event.async_tool_call is not None:
@@ -1179,17 +1228,16 @@ class RunLoop:
         visible_tools: Tools,
         inherit_shims: bool = False,
     ) -> Agent:
-        # Pass run hooks to delegated children. Shim hooks follow shim
+        # Pass base run hooks to delegated children. Shim hooks follow shim
         # inheritance instead, so a child that inherits a shim does not get
         # its hooks twice.
-        shim_hooks = self._shims.runner_hooks if self._shims is not None else ()
-
         return self._agent.bind_child(
             child_id,
             descriptor,
             visible_tools=visible_tools,
             inherit_shims=inherit_shims,
-            hooks=runner_hooks_without(self._hooks, shim_hooks),
+            hooks=self._base_hooks,
+            active_shims=self._active_shims,
         )
 
     async def _send(self, child: Agent, run_input: RunInput) -> DeliveryOutcome:

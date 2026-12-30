@@ -64,8 +64,7 @@ from ._run import (
 from ._stream import RunStream
 from ._task import Task
 from ._tooling import INHERIT_TOOLS, ToolConfig
-from .shims import Shim, ShimBindingContext
-from .shims._manager import BoundShimManager
+from .shims import Shim
 
 if TYPE_CHECKING:
     from .tools._approvals import ToolApprovalEvent
@@ -414,15 +413,13 @@ class AgentLifecycle[AgentT: Task]:
     ) -> None:
         """Initialize lifecycle state for one agent instance."""
         self._descriptor = descriptor
-        self._configured_hooks = hooks
+        self._hooks = coerce_runner_hooks(hooks)
 
         # A baseline is a frozen state, so it holds no ephemeral context. A
         # state that is not frozen stays with the caller, unchanged.
         self._run_state = run_state.as_frozen() if run_state is not None else None
 
         self._run_failure: RunFailure | None = None
-        self._bound_shim_manager: BoundShimManager | None = None
-        self._resolved_hooks: RunnerHooks | None = None
 
         # One run holds this lock. `asyncio.Lock` serves the inputs that wait in
         # the order of their arrival.
@@ -449,16 +446,6 @@ class AgentLifecycle[AgentT: Task]:
         """Return the error and the conversation of the last run if it failed."""
         return self._run_failure
 
-    @property
-    def bound_shim_manager(self) -> BoundShimManager | None:
-        """Return the already-bound shim manager, if any."""
-        return self._bound_shim_manager
-
-    @property
-    def resolved_hooks(self) -> RunnerHooks | None:
-        """Return the cached resolved runner hooks, if already bound."""
-        return self._resolved_hooks
-
     async def enqueue_input(
         self,
         *,
@@ -469,13 +456,12 @@ class AgentLifecycle[AgentT: Task]:
     ) -> RunResult:
         """Wait for the earlier inputs, run one input, and return its result."""
         return await self._run_input(
-            agent,
             run_input,
             cancellation_token,
             lambda state: runner.run(
                 agent=agent,
                 state=state,
-                hooks=self._resolved_hooks,
+                hooks=self._hooks,
                 cancellation_token=cancellation_token,
             ),
         )
@@ -490,14 +476,13 @@ class AgentLifecycle[AgentT: Task]:
     ) -> RunStream:
         """Queue one streamed run input and return its live stream handle."""
         return self._start_stream(
-            agent,
             RunStream,
             run_input,
             cancellation_token,
             lambda state, token: runner.run_stream(
                 agent=agent,
                 state=state,
-                hooks=self._resolved_hooks,
+                hooks=self._hooks,
                 cancellation_token=token,
             ),
         )
@@ -513,38 +498,20 @@ class AgentLifecycle[AgentT: Task]:
     ) -> RunEventStream:
         """Queue one event-streamed run input and return its live stream handle."""
         return self._start_stream(
-            agent,
             RunEventStream,
             run_input,
             cancellation_token,
             lambda state, token: runner.run_events(
                 agent=agent,
                 state=state,
-                hooks=self._resolved_hooks,
+                hooks=self._hooks,
                 approval_events=approval_events,
                 cancellation_token=token,
             ),
         )
 
-    async def _bind_extensions(self, agent: AgentT) -> None:
-        """Bind the shims and compose the hooks before the first run."""
-        if self._bound_shim_manager is not None:
-            return
-
-        self._bound_shim_manager = await BoundShimManager.bind(
-            shims=self._descriptor.shims,
-            context=ShimBindingContext(
-                task=agent,
-            ),
-        )
-        self._resolved_hooks = coerce_runner_hooks(
-            self._configured_hooks,
-            self._bound_shim_manager.runner_hooks,
-        )
-
     def _start_stream[StreamT: (RunStream, RunEventStream)](
         self,
-        agent: AgentT,
         stream_type: type[StreamT],
         run_input: RunInput,
         cancellation_token: CancellationToken | None,
@@ -565,7 +532,7 @@ class AgentLifecycle[AgentT: Task]:
 
         async def run() -> None:
             try:
-                result = await self._run_input(agent, run_input, token, relay)
+                result = await self._run_input(run_input, token, relay)
             except BaseException as exc:
                 # An input that did not run must not report the failure of the
                 # run before it.
@@ -588,7 +555,6 @@ class AgentLifecycle[AgentT: Task]:
 
     async def _run_input(
         self,
-        agent: AgentT,
         run_input: RunInput,
         cancellation_token: CancellationToken | None,
         execute: Callable[[RunState], Awaitable[RunResult]],
@@ -609,7 +575,6 @@ class AgentLifecycle[AgentT: Task]:
                 if cancellation_token is not None and cancellation_token.is_cancelled:
                     raise asyncio.CancelledError
 
-                await self._bind_extensions(agent)
                 result = await execute(state)
 
                 # A runner can return a different final state than the branch

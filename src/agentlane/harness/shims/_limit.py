@@ -2,18 +2,11 @@
 
 from collections.abc import Iterable
 
-from ._base import (
-    BoundShim,
-    DelegatingBoundShim,
-    DelegatingShim,
-    Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
-)
+from ._base import Shim, ShimWrapper
 from ._types import PreparedTurn
 
 
-class LimitToolsShim(DelegatingShim):
+class LimitToolsShim(ShimWrapper):
     """Let another shim add only the named tools.
 
     `RESTRICT_TOOLS` selects from the tools of a descriptor. A shim adds its tools
@@ -41,20 +34,6 @@ class LimitToolsShim(DelegatingShim):
         """Return the tool names that the wrapped shim is permitted to add."""
         return self._names
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        return _BoundLimitToolsShim(await super().bind(context), self._names)
-
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        return super().inherit_tools(names & self._names)
-
-
-class _BoundLimitToolsShim(DelegatingBoundShim):
-    def __init__(self, inner: BoundShim, names: frozenset[str]) -> None:
-        super().__init__(inner)
-        self._names = names
-
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         with turn.limit_added_tools(self._names):
             await super().prepare_turn(turn)
@@ -67,7 +46,13 @@ class _BoundLimitToolsShim(DelegatingBoundShim):
         with turn.limit_added_tools(self._names):
             await super().prepare_request(turn)
 
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        return super().inherit_tools(names & self._names)
+    def for_child(
+        self,
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        return super().for_child(
+            visible_tools=visible_tools & self._names,
+            inherit_all=inherit_all,
+        )

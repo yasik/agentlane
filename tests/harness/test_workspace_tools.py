@@ -4,7 +4,7 @@ from typing import cast
 
 from pydantic import BaseModel
 
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     BashExecutionRequest,
     BashExecutionResult,
@@ -24,7 +24,6 @@ def test_workspace_tools_shim_renders_workspace_relative_guidance(
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         shim = WorkspaceToolsShim(workspace, include=("write",))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -32,8 +31,8 @@ def test_workspace_tools_shim_renders_workspace_relative_guidance(
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["write"]
@@ -53,7 +52,6 @@ def test_workspace_tools_shim_write_uses_workspace_relative_path(
         workspace = tmp_path / "workspace"
         workspace.mkdir()
         shim = WorkspaceToolsShim(workspace, include=("write",))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -61,7 +59,7 @@ def test_workspace_tools_shim_write_uses_workspace_relative_path(
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
+        await shim.prepare_turn(turn)
 
         assert turn.tools is not None
         write_spec = turn.tools.normalized_tools[0]
@@ -115,7 +113,6 @@ def test_workspace_tools_shim_forwards_custom_bash_executor(
             bash_executor=executor,
             include=("bash",),
         )
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -123,7 +120,7 @@ def test_workspace_tools_shim_forwards_custom_bash_executor(
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
+        await shim.prepare_turn(turn)
 
         assert turn.tools is not None
         bash_spec = turn.tools.normalized_tools[0]

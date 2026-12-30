@@ -5,7 +5,7 @@ from typing import cast
 import pytest
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     FIND_DEFAULT_LIMIT,
     TEXT_MAX_BYTES,
@@ -314,7 +314,6 @@ def test_find_tool_runs_through_runner_tool_execution(tmp_path: Path) -> None:
 def test_find_tool_prompt_snippet_through_harness_tools_shim(tmp_path: Path) -> None:
     async def scenario() -> None:
         shim = HarnessToolsShim((find_tool(cwd=tmp_path),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
 
         turn = PreparedTurn(
@@ -322,8 +321,8 @@ def test_find_tool_prompt_snippet_through_harness_tools_shim(tmp_path: Path) -> 
             tools=None,
             model_args=None,
         )
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["find"]

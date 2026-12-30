@@ -1,7 +1,7 @@
 import asyncio
 import json
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -19,7 +19,7 @@ from agentlane.harness.compaction import (
     DefaultCompactorConfig,
     render_request_messages,
 )
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, ShimRun
 from agentlane.harness.tools import (
     PLAN_TOOL_NAME,
     PLAN_UPDATED_MESSAGE,
@@ -37,7 +37,6 @@ from agentlane.models import (
     get_content_or_none,
     is_internal_message,
 )
-from agentlane.models.run import DefaultRunContext
 from agentlane.runtime import CancellationToken
 from agentlane.tracing import Span
 
@@ -56,7 +55,6 @@ async def test_plan_representation_uses_final_invocation_within_message(
     last_arguments: str,
 ) -> None:
     shim = HarnessToolsShim((plan_tool(),))
-    bound = await shim.bind(cast(ShimBindingContext, object()))
     state = run_state(turn_count=3)
     current = {"plan": [{"step": "Verify", "status": "pending"}]}
     final = (
@@ -77,7 +75,7 @@ async def test_plan_representation_uses_final_invocation_within_message(
     state.shim_state["harness-tools:plan"] = {"explanation": None, **current}
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
-    await bound.prepare_turn(turn)
+    await shim.prepare_turn(turn)
 
     expected = (
         tuple(render_request_messages(None, [response]))
@@ -228,12 +226,18 @@ def test_plan_tool_sanitizes_unexpected_error_text() -> None:
 def test_plan_tool_persists_latest_plan_through_harness_tools_shim() -> None:
     async def scenario() -> None:
         shim = HarnessToolsShim((plan_tool(),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
-        await bound.on_run_start(state, DefaultRunContext())
+        active = await shim.open_run(
+            ShimRun(
+                agent_id=AgentId.from_values("plan-test", "1"),
+                agent_name="plan-test",
+                model=SequenceModel([]),
+                state=state,
+            )
+        )
 
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await bound.prepare_turn(turn)
+        await active.prepare_turn(turn)
         assert turn.tools is not None
         bound_plan = turn.tools.executable_tools[0]
         args_model = bound_plan.args_type()
@@ -362,7 +366,6 @@ def test_plan_tool_emits_structured_plan_updated_run_event() -> None:
 def test_plan_tool_prompt_metadata_renders_through_shim() -> None:
     async def scenario() -> None:
         shim = HarnessToolsShim((plan_tool(),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -370,8 +373,8 @@ def test_plan_tool_prompt_metadata_renders_through_shim() -> None:
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert isinstance(turn.instructions, str)
         assert "- write_plan: Write or update the task plan" in turn.instructions
@@ -481,7 +484,6 @@ def test_plan_preservation_during_compaction_after_json_restore_keeps_prefix() -
 def test_plan_prepare_contributes_latest_state_without_changing_history() -> None:
     async def scenario() -> None:
         shim = HarnessToolsShim((plan_tool(),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state(turn_count=3)
         state.append_history_items(
             [
@@ -504,7 +506,7 @@ def test_plan_prepare_contributes_latest_state_without_changing_history() -> Non
         state.shim_state["harness-tools:plan"] = latest
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
-        await bound.prepare_turn(turn)
+        await shim.prepare_turn(turn)
 
         assert not any(is_internal_message(item) for item in state.history)
         assert len(turn.preserved_context) == 1
@@ -516,7 +518,7 @@ def test_plan_prepare_contributes_latest_state_without_changing_history() -> Non
             + json.dumps(latest, sort_keys=True)
         )
         assert (
-            await bound.transform_messages(
+            await shim.transform_messages(
                 turn, render_request_messages(None, state.history)
             )
             is None

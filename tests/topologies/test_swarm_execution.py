@@ -29,9 +29,8 @@ from agentlane.harness import (
     Task,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import BoundShim, Shim, ShimBindingContext
+from agentlane.harness.shims import Shim, ShimRun
 from agentlane.models import MessageDict, ModelResponse, Tools
-from agentlane.models.run import RunContext
 from agentlane.topologies import OnFailure, SwarmResult, SwarmStatus
 from agentlane.topologies._swarm_execution import NewInputs, Peer, run_peers
 
@@ -203,8 +202,8 @@ async def test_lost_peer_keeps_the_conversation_of_a_failure_before_its_run() ->
         def name(self) -> str:
             return "no-server"
 
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            del context
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             raise LookupError("The server is not available.")
 
     result = await _run(
@@ -325,13 +324,12 @@ async def test_answer_of_a_failed_run_is_only_in_the_conversation(
         def name(self) -> str:
             return "hold-second-run"
 
-        async def on_run_start(
-            self, state: RunState, transient_state: RunContext[Any]
-        ) -> None:
-            del state, transient_state
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             self.runs += 1
             if self.runs == 2:
                 await asyncio.Event().wait()
+            return self
 
     async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
         del name

@@ -28,14 +28,13 @@ from agentlane.harness import (
     ToolConfig,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import PreparedTurn, Shim
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.harness.tools import (
     HarnessToolDefinition,
     HarnessToolsShim,
     agent_tool,
 )
 from agentlane.models import MessageDict, ModelResponse, ToolCall, Tools
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 from agentlane.topologies import create_centralized
 from agentlane.tracing import Span
@@ -138,14 +137,12 @@ async def test_extra_delegations_wait_for_a_free_worker_slot() -> None:
         def name(self) -> str:
             return "hold-worker"
 
-        async def on_run_start(
-            self, state: RunState, transient_state: RunContext[Any]
-        ) -> None:
-            del transient_state
-            if state.instructions == "Worker guidance.":
-                started.append(str(state.history[-1]))
+        async def open_run(self, run: ShimRun) -> Shim:
+            if run.state.instructions == "Worker guidance.":
+                started.append(str(run.state.history[-1]))
                 first_started.set()
                 await release.wait()
+            return self
 
     lead = SequenceModel(
         [

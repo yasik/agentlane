@@ -35,7 +35,7 @@ from agentlane.harness import (
     RunState,
     Task,
 )
-from agentlane.harness.shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.models import (
     MessageDict,
@@ -47,7 +47,6 @@ from agentlane.models import (
     ToolExecutionContext,
     Tools,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 from agentlane.topologies import (
     SwarmStatus,
@@ -157,11 +156,10 @@ class _HoldPeer(Shim):
     def name(self) -> str:
         return "hold-peer"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         await asyncio.Event().wait()
+        return self
 
 
 async def _answer_at_once(call: int) -> ModelResponse:
@@ -905,10 +903,8 @@ async def test_answer_of_a_run_with_a_failed_cleanup_is_in_the_conversation(
         def name(self) -> str:
             return "broken-cleanup"
 
-        async def on_run_end(
-            self, result: RunResult | None, transient_state: RunContext[Any]
-        ) -> None:
-            del result, transient_state
+        async def on_run_end(self, result: RunResult | None) -> None:
+            del result
             raise OSError("The disk is full.")
 
     peers = _peers(_PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once}))
@@ -940,8 +936,8 @@ async def test_failure_outside_the_run_has_the_original_error(
         def name(self) -> str:
             return "no-server"
 
-        async def bind(self, context: ShimBindingContext) -> BoundShim:
-            del context
+        async def open_run(self, run: ShimRun) -> Shim:
+            del run
             raise LookupError("The server is not available.")
 
     class FullStore(JsonFileStateStore):

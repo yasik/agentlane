@@ -1,16 +1,83 @@
-"""Shared shim context and turn-preparation types."""
+"""Shared per-run context and turn-preparation types for shims."""
 
-from collections.abc import Generator, Sequence
-from contextlib import contextmanager
+import inspect
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from contextlib import contextmanager, suppress
 from typing import Any
 
-from agentlane.models import Tools, ToolSpec, render_instruction_text
-from agentlane.models.run import DefaultRunContext, RunContext
+from agentlane.messaging import AgentId
+from agentlane.models import (
+    MessageDict,
+    Model,
+    ModelResponse,
+    Tools,
+    ToolSpec,
+    render_instruction_text,
+)
 
+from .._hooks import RunnerHooks
 from .._run import RunHistoryItem, RunInstructions, RunState
 from .._tooling import merge_tools
 from .._types import PreservedContext
 from ._errors import ToolNameCollisionError
+
+type RequestPreparedCallback = Callable[
+    [list[MessageDict], BaseException | None], Awaitable[None] | None
+]
+"""Callback invoked after one prepared turn commits or fails.
+
+Receives the rendered request messages (empty if failure occurred before
+rendering) and `None` on commit or the failing exception on rollback.
+"""
+
+
+class ShimRun:
+    """Explicit per-run context owned by `RunLoop` and passed to each shim."""
+
+    __slots__ = ("_agent_id", "_agent_name", "_hooks", "_model", "_state")
+
+    def __init__(
+        self,
+        *,
+        agent_id: AgentId,
+        agent_name: str,
+        model: Model[ModelResponse],
+        state: RunState,
+    ) -> None:
+        self._agent_id = agent_id
+        self._agent_name = agent_name
+        self._model = model
+        self._state = state
+        self._hooks: list[RunnerHooks] = []
+
+    @property
+    def agent_id(self) -> AgentId:
+        """Runtime identity of the running agent."""
+        return self._agent_id
+
+    @property
+    def agent_name(self) -> str:
+        """Logical name of the running agent."""
+        return self._agent_name
+
+    @property
+    def model(self) -> Model[ModelResponse]:
+        """Configured model client for this run."""
+        return self._model
+
+    @property
+    def state(self) -> RunState:
+        """Working run state owned by this run."""
+        return self._state
+
+    @property
+    def hooks(self) -> tuple[RunnerHooks, ...]:
+        """Runner hooks registered by shims for this run only."""
+        return tuple(self._hooks)
+
+    def add_hook(self, hook: RunnerHooks) -> None:
+        """Register a runner hook scoped to this run only."""
+        self._hooks.append(hook)
 
 
 class PreparedTurn:
@@ -29,12 +96,14 @@ class PreparedTurn:
         "_history",
         "_instructions",
         "_model_args",
+        "_prepared_callbacks",
         "_preserved_context",
+        "_request_messages",
+        "_run",
         "_run_state",
         "_shim_state_updates",
         "_tool_limit_scopes",
         "_tools",
-        "_transient_state",
         "_turn_count",
         "_unique_tool_names",
     )
@@ -44,16 +113,15 @@ class PreparedTurn:
         run_state: RunState,
         tools: Tools | None,
         model_args: dict[str, object] | None,
-        transient_state: RunContext[Any] | None = None,
+        *,
+        run: ShimRun | None = None,
         preserved_context: Sequence[PreservedContext] = (),
     ) -> None:
         """Create a working draft for the next turn of `run_state`."""
         self._run_state = run_state
+        self._run = run
         self._tools = tools
         self._model_args = None if model_args is None else dict(model_args)
-        self._transient_state: RunContext[Any] = (
-            transient_state if transient_state is not None else DefaultRunContext()
-        )
         self._preserved_context = list(preserved_context)
 
         # Start the draft from the conversation. This turn is the next one.
@@ -61,6 +129,8 @@ class PreparedTurn:
         self._history = list(run_state.history)
         self._turn_count = run_state.turn_count + 1
         self._shim_state_updates: dict[str, object] = {}
+        self._request_messages: list[MessageDict] = []
+        self._prepared_callbacks: list[RequestPreparedCallback] = []
 
         self._excluded_tool_names: set[str] = set()
         self._unique_tool_names: set[str] = set()
@@ -70,6 +140,11 @@ class PreparedTurn:
             else set()
         )
         self._tool_limit_scopes: list[tuple[frozenset[str], frozenset[str]]] = []
+
+    @property
+    def run(self) -> ShimRun | None:
+        """Active per-run context, or `None` in isolated unit tests."""
+        return self._run
 
     @property
     def run_state(self) -> RunState:
@@ -85,11 +160,6 @@ class PreparedTurn:
     def model_args(self) -> dict[str, object] | None:
         """Effective provider/model arguments for this turn."""
         return self._model_args
-
-    @property
-    def transient_state(self) -> RunContext[Any]:
-        """Per-run transient state shared across shim callbacks."""
-        return self._transient_state
 
     @property
     def preserved_context(self) -> list[PreservedContext]:
@@ -115,6 +185,11 @@ class PreparedTurn:
     def shim_state_updates(self) -> dict[str, object]:
         """Shim state values that apply only if the conversation gets this turn."""
         return self._shim_state_updates
+
+    @property
+    def request_messages(self) -> tuple[MessageDict, ...]:
+        """One-turn non-persisted messages appended to the rendered request."""
+        return tuple(self._request_messages)
 
     @contextmanager
     def limit_added_tools(self, allowed: frozenset[str]) -> Generator[None]:
@@ -272,3 +347,47 @@ class PreparedTurn:
     def replace_history(self, items: Sequence[RunHistoryItem]) -> None:
         """Replace the history of this turn with the items, in a new list."""
         self._history = list(items)
+
+    def add_request_message(self, message: MessageDict) -> None:
+        """Append one non-persisted message to the model request for this turn only."""
+        self._request_messages.append(message)
+
+    def on_prepared(self, callback: RequestPreparedCallback) -> None:
+        """Register a callback invoked once this turn commits or rolls back."""
+        self._prepared_callbacks.append(callback)
+
+    async def notify_prepared(
+        self,
+        messages: list[MessageDict],
+        error: BaseException | None,
+    ) -> None:
+        """Run and clear all callbacks registered with `on_prepared(...)`."""
+        callbacks, self._prepared_callbacks = self._prepared_callbacks, []
+        if not callbacks:
+            return
+
+        # On failure, notify every observer without replacing the primary error.
+        if error is not None:
+            observer_errors: list[str] = []
+            for callback in callbacks:
+                try:
+                    result = callback(messages, error)
+                    if inspect.isawaitable(result):
+                        await result
+                except BaseException as observer_error:
+                    observer_errors.append(type(observer_error).__name__)
+
+            if observer_errors:
+                error.add_note(
+                    "Request-prepared observers also failed: "
+                    + ", ".join(observer_errors)
+                )
+            return
+
+        # On success, observer errors cannot reverse an accepted request, while
+        # cancellation still propagates.
+        for callback in callbacks:
+            with suppress(Exception):
+                result = callback(messages, None)
+                if inspect.isawaitable(result):
+                    await result

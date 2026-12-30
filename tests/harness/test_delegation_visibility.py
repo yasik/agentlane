@@ -21,7 +21,7 @@ from agentlane.harness import (
 )
 from agentlane.harness._handoff import delegated_result_text
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import PreparedTurn, Shim
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.messaging import DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import (
@@ -66,8 +66,9 @@ class _HookShim(Shim):
     def name(self) -> str:
         return "hook-shim"
 
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return (self._hooks,)
+    async def open_run(self, run: ShimRun) -> Shim:
+        run.add_hook(self._hooks)
+        return self
 
 
 def _call(name: str, arguments: str) -> ModelResponse:

@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 import pytest
 
-from agentlane.harness import AgentDescriptor, RunHistoryItem, RunState, Task
+from agentlane.harness import AgentDescriptor, RunHistoryItem, RunState
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
     DEFAULT_COMPACTION_PROMPT,
@@ -20,7 +20,8 @@ from agentlane.harness.compaction import (
     render_request_messages,
     render_summary_item,
 )
-from agentlane.harness.shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
+from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
     Model,
@@ -29,7 +30,7 @@ from agentlane.models import (
     internal_message,
     provider_messages,
 )
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 from agentlane.tracing import Span
 
 from .tools_test_utils import (
@@ -40,16 +41,6 @@ from .tools_test_utils import (
 )
 
 _TOKEN_PATTERN = re.compile(r"\[t=(\d+)]")
-
-
-class _ModelTask(Task):
-    def __init__(self, model: Model[ModelResponse] | None) -> None:
-        super().__init__(SingleThreadedRuntimeEngine())
-        self._model = model
-
-    @property
-    def model(self) -> Model[ModelResponse] | None:
-        return self._model
 
 
 class _RecordingCompactor:
@@ -93,16 +84,28 @@ def _token_estimator(messages: Sequence[MessageDict]) -> int:
     )
 
 
-def _turn(history: list[RunHistoryItem]) -> PreparedTurn:
+def _turn(
+    history: list[RunHistoryItem],
+    *,
+    model: Model[ModelResponse] | None = None,
+) -> PreparedTurn:
+    state = RunState(
+        instructions="Base instruction [t=1]",
+        history=history,
+        responses=[],
+        turn_count=2,
+    )
+    run = ShimRun(
+        agent_id=AgentId.from_values("compaction-test", "1"),
+        agent_name="compaction-test",
+        model=model or _UnusedModel([]),
+        state=state,
+    )
     return PreparedTurn(
-        run_state=RunState(
-            instructions="Base instruction [t=1]",
-            history=history,
-            responses=[],
-            turn_count=2,
-        ),
+        run_state=state,
         tools=None,
         model_args={"temperature": 0.2},
+        run=run,
     )
 
 
@@ -147,9 +150,9 @@ def _response_without_choices() -> ModelResponse:
 async def _bound_shim(
     shim: CompactionShim,
     model: Model[ModelResponse] | None = None,
-) -> BoundShim:
-    task = _ModelTask(model or _UnusedModel([]))
-    return await shim.bind(ShimBindingContext(task=task))
+) -> CompactionShim:
+    del model
+    return shim
 
 
 @pytest.mark.asyncio
@@ -218,8 +221,7 @@ async def test_compaction_shim_installs_result_and_reports_attempt() -> None:
     assert request.signal.trigger_tokens == 5
     assert request.signal.source == "estimate"
 
-    await bound.on_request_prepared(
-        turn,
+    await turn.notify_prepared(
         render_request_messages(turn.instructions, turn.history),
         None,
     )
@@ -340,7 +342,7 @@ async def test_compaction_shim_runs_default_compactor_when_no_compactor_is_suppl
         CompactionShimConfig(context_window=10_000, trigger_tokens=5),
         estimator=_token_estimator,
     )
-    turn = _turn(history)
+    turn = _turn(history, model=model)
     bound = await _bound_shim(shim, model)
 
     await bound.prepare_turn(turn)
@@ -376,20 +378,13 @@ async def test_compaction_shim_skips_failed_compaction_when_configured() -> None
     await bound.prepare_request(turn)
 
     assert turn.history == history
-    await bound.on_request_prepared(
-        turn,
+    await turn.notify_prepared(
         render_request_messages(turn.instructions, turn.history),
         None,
     )
     assert reports[0].compacted is False
     assert reports[0].error == "summary failed"
-    assert (
-        await bound.transform_messages(
-            turn,
-            [{"role": "user", "content": "next prompt"}],
-        )
-        is None
-    )
+    assert turn.request_messages == ()
 
 
 @pytest.mark.asyncio
@@ -439,16 +434,15 @@ async def test_compaction_shim_injects_failed_compaction_notice_by_default() -> 
 
     await bound.prepare_turn(turn)
     await bound.prepare_request(turn)
-    transformed = await bound.transform_messages(turn, messages)
 
     assert turn.history == [{"role": "user", "content": "old [t=8]"}]
     assert reports[0].compacted is False
     assert reports[0].error == "summary failed"
-    assert transformed is not None
-    assert transformed[:-1] == messages
-    assert transformed[-1]["role"] == "user"
-    assert "Context compaction failed" in str(transformed[-1]["content"])
-    assert "summary failed" in str(transformed[-1]["content"])
+    assert len(turn.request_messages) == 1
+    notice = turn.request_messages[0]
+    assert notice["role"] == "user"
+    assert "Context compaction failed" in str(notice["content"])
+    assert "summary failed" in str(notice["content"])
     assert await bound.transform_messages(turn, messages) is None
 
 
@@ -475,8 +469,7 @@ async def test_compaction_shim_reports_noop_result_without_replacing_history() -
 
     await bound.prepare_turn(turn)
     await bound.prepare_request(turn)
-    await bound.on_request_prepared(
-        turn,
+    await turn.notify_prepared(
         render_request_messages(turn.instructions, turn.history),
         None,
     )
@@ -523,8 +516,7 @@ async def test_compaction_shim_keeps_successful_replacement_when_observer_fails(
     await bound.prepare_request(turn)
 
     assert turn.history == [summary]
-    await bound.on_request_prepared(
-        turn,
+    await turn.notify_prepared(
         render_request_messages(turn.instructions, turn.history),
         None,
     )
@@ -567,21 +559,13 @@ async def test_compaction_shim_skips_malformed_compactor_result_when_configured(
 
 
 @pytest.mark.asyncio
-async def test_compaction_shim_requires_model_backed_task() -> None:
+async def test_compaction_shim_requires_active_shim_run() -> None:
     shim = CompactionShim(CompactionShimConfig(context_window=20, trigger_tokens=5))
-    task = Task(SingleThreadedRuntimeEngine())
+    state = RunState(instructions="Base", history=[], responses=[])
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
-    with pytest.raises(TypeError, match="task with a model"):
-        await shim.bind(ShimBindingContext(task=task))
-
-
-@pytest.mark.asyncio
-async def test_compaction_shim_requires_configured_model() -> None:
-    shim = CompactionShim(CompactionShimConfig(context_window=20, trigger_tokens=5))
-    task = _ModelTask(None)
-
-    with pytest.raises(TypeError, match="configured model"):
-        await shim.bind(ShimBindingContext(task=task))
+    with pytest.raises(TypeError, match="ShimRun"):
+        await shim.prepare_request(turn)
 
 
 @pytest.mark.asyncio
