@@ -6,13 +6,17 @@ import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from typing import Any, overload
 
+import httpx2
 import pytest
 from mcp import types
+from pydantic import AnyUrl
 
-from agentlane.harness.mcp import MCPResultPolicy
+from agentlane.harness.mcp import MCPFailureKind, MCPResultPolicy
 from agentlane.harness.mcp import _result as mcp_result
+from agentlane.harness.mcp._output import validate_result_storage
 from agentlane.harness.mcp._redaction import redact_known_secrets
 from agentlane.harness.mcp._result import render_mcp_result
+from agentlane.harness.mcp._sdk import exception_kind
 from agentlane.models import ToolFailure
 
 
@@ -420,3 +424,51 @@ def test_nested_json_text_parses_within_the_input_budget(
         types.CallToolResult(content=[types.TextContent(text=text)]), MCPResultPolicy()
     )
     assert sum(parsed) <= 64 * 1024
+
+
+def test_malformed_content_blocks_are_dropped_instead_of_crashing() -> None:
+    rendered = render_mcp_result(
+        {"content": [{"missing_type": "x"}, {"type": "text", "other": "y"}]},
+        MCPResultPolicy(),
+    )
+    assert isinstance(rendered, str)
+    payload = json.loads(rendered)
+    assert payload["content"] == []
+    assert payload["truncated"] is True
+
+
+def test_inline_rendering_preserves_anyurl_and_case_insensitive_url_redaction() -> None:
+    rendered = render_mcp_result(
+        {
+            "content": [
+                {
+                    "type": "resource_link",
+                    "name": "doc",
+                    "uri": AnyUrl("HTTPS://user:pass@example.com/a?token=secret"),
+                }
+            ]
+        },
+        MCPResultPolicy(),
+    )
+    assert isinstance(rendered, str)
+    payload = json.loads(rendered)
+    uri = payload["content"][0]["uri"]
+    assert uri.startswith("https://example.com/a")
+    assert "pass" not in uri
+    assert "secret" not in uri
+    assert payload.get("truncated") is not True
+
+
+def test_http_status_error_is_protocol_not_transport_and_empty_dir_rejected() -> None:
+    request = httpx2.Request("POST", "https://example.com/mcp")
+    response = httpx2.Response(404, request=request)
+    status_err = httpx2.HTTPStatusError("not found", request=request, response=response)
+
+    assert exception_kind(status_err) is MCPFailureKind.PROTOCOL
+    assert exception_kind(httpx2.ConnectError("down")) is MCPFailureKind.TRANSPORT
+
+    with pytest.raises(ValueError, match="non-empty directory"):
+        validate_result_storage(object(), "   ", 512)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="at least 1"):
+        MCPResultPolicy(max_content_blocks=True)

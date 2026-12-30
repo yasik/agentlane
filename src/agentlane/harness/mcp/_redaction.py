@@ -31,7 +31,11 @@ _SECRET_KEYS = frozenset(
         "x_goog_api_key",
     }
 )
-_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
+"""Normalized JSON property names whose values are always redacted."""
+
+_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+"""Matches HTTP/HTTPS URLs (case-insensitive scheme) in untrusted text."""
+
 _KEY_VALUE_PATTERN = re.compile(
     r'"(?P<key>[^"\\]{1,128})"\s*:\s*(?P<value>"(?:[^"\\]|\\.)*"?|[^\s,}\]]+)'
 )
@@ -68,22 +72,29 @@ def _redact_url(match: re.Match[str]) -> str:
 
 def redact_known_secrets(value: object, secrets: Collection[str]) -> object:
     """Copy catalog values without changing schema property names."""
+    ordered = tuple(
+        sorted((secret for secret in secrets if secret), key=len, reverse=True)
+    )
+
+    return _redact_node(value, ordered)
+
+
+def _redact_node(value: object, ordered_secrets: tuple[str, ...]) -> object:
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
         return {
-            key: redact_known_secrets(item, secrets) for key, item in mapping.items()
+            key: _redact_node(item, ordered_secrets) for key, item in mapping.items()
         }
 
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return [
-            redact_known_secrets(item, secrets)
+            _redact_node(item, ordered_secrets)
             for item in cast(Sequence[object], value)
         ]
 
     if isinstance(value, str):
-        for secret in sorted(secrets, key=len, reverse=True):
-            if secret:
-                value = value.replace(secret, "[redacted]")
+        for secret in ordered_secrets:
+            value = value.replace(secret, "[redacted]")
 
         return _URL_PATTERN.sub(_redact_url, value)
 

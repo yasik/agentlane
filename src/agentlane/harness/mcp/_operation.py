@@ -4,26 +4,42 @@ import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from functools import cache
 
 from ._errors import MCPFailureKind
 from ._types import MCPAuthorizationContext
 
 
-@dataclass(slots=True)
 class MCPOperation:
     """Non-persisted outcome metadata for one SDK operation."""
 
-    authorization_context: MCPAuthorizationContext | None = field(
-        default=None, repr=False
+    __slots__ = (
+        "_authorization_context",
+        "_authorization_generation",
+        "_expected_authorization_generation",
+        "_failure_kind",
     )
-    """Caller identity inherited by nested operations and SDK worker tasks."""
 
-    expected_authorization_generation: int | None = None
-    """Authorization required before the first HTTP tool request is sent."""
+    def __init__(
+        self,
+        *,
+        authorization_context: MCPAuthorizationContext | None = None,
+        expected_authorization_generation: int | None = None,
+    ) -> None:
+        self._authorization_context = authorization_context
+        self._expected_authorization_generation = expected_authorization_generation
+        self._failure_kind: MCPFailureKind | None = None
+        self._authorization_generation: int | None = None
 
-    _failure_kind: MCPFailureKind | None = field(default=None, init=False)
-    _authorization_generation: int | None = field(default=None, init=False)
+    @property
+    def authorization_context(self) -> MCPAuthorizationContext | None:
+        """Caller identity inherited by nested operations and SDK worker tasks."""
+        return self._authorization_context
+
+    @property
+    def expected_authorization_generation(self) -> int | None:
+        """Authorization required before the first HTTP tool request is sent."""
+        return self._expected_authorization_generation
 
     @property
     def failure_kind(self) -> MCPFailureKind | None:
@@ -70,6 +86,7 @@ class MCPOperation:
 _operation: ContextVar[MCPOperation | None] = ContextVar(
     "agentlane_mcp_operation", default=None
 )
+"""Active MCP operation metadata scoped to the current async task context."""
 
 
 def current_mcp_operation() -> MCPOperation | None:
@@ -84,6 +101,8 @@ class _SDKLogFilter(logging.Filter):
 
 
 _sdk_log_filter = _SDKLogFilter()
+"""Filter that suppresses verbose SDK logs while an MCP operation is active."""
+
 _SDK_LOG_NAMES = (
     "mcp.client.client",
     "mcp.client.streamable_http",
@@ -101,6 +120,14 @@ _SDK_LOG_NAMES = (
     "httpcore2.proxy",
     "httpcore2.socks",
 )
+"""Logger names silenced during scoped MCP operations to prevent secret leakage."""
+
+
+@cache
+def _install_sdk_log_filters() -> None:
+    """Attach the scoped SDK log filter once instead of on every operation."""
+    for name in _SDK_LOG_NAMES:
+        logging.getLogger(name).addFilter(_sdk_log_filter)
 
 
 @contextmanager
@@ -116,8 +143,7 @@ def mcp_operation(
     Logger filters affect only this scope and leave application configuration
     and other SDK clients unchanged.
     """
-    for name in _SDK_LOG_NAMES:
-        logging.getLogger(name).addFilter(_sdk_log_filter)
+    _install_sdk_log_filters()
 
     parent = current_mcp_operation()
     if authorization_context is None and parent is not None:

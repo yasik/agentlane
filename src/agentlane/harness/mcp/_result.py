@@ -3,8 +3,9 @@
 import json
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from math import isfinite
-from typing import Protocol, cast
+from typing import Protocol, Self, cast
 
 from pydantic import AnyUrl, BaseModel
 
@@ -15,8 +16,14 @@ from ._redaction import is_secret_key, redact_known_secrets, redact_secret_pairs
 from ._types import MCPResultPolicy
 
 _OMISSION = "[omitted: exceeds processing limit]"
+"""Placeholder inserted when a value exceeds node, depth, or size budgets."""
+
 _MAX_NODES = 4096
+"""Maximum JSON/model nodes visited while rendering one MCP result."""
+
 _MAX_DEPTH = 32
+"""Maximum nesting depth traversed while rendering one MCP result."""
+
 _MAX_INPUT_CHARS = 8 * 1024 * 1024
 """Bound text processed when preparing a saved result."""
 
@@ -39,6 +46,43 @@ class _Result:
     structured_content: object
     is_error: bool
 
+    @classmethod
+    def from_raw(cls, value: object) -> Self:
+        """Normalize a raw dict or SDK `CallToolResult` into a `_Result`."""
+        if isinstance(value, Mapping):
+            raw = cast(Mapping[str, object], value)
+            content = raw.get("content", [])
+            return cls(
+                content=_sequence(content),
+                structured_content=raw.get(
+                    "structuredContent", raw.get("structured_content")
+                ),
+                is_error=raw.get("isError", raw.get("is_error", False)) is True,
+            )
+
+        source = cast(_SDKResult, value)
+        return cls(source.content, source.structured_content, source.is_error)
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedStorageResult:
+    """Sanitized full text, inline preview, and metadata for result storage."""
+
+    text: str
+    """Full sanitized JSON text prepared for file storage."""
+
+    preview: str
+    """Bounded inline JSON preview for the model conversation."""
+
+    complete: bool
+    """Whether sanitization completed without hitting processing limits."""
+
+    is_error: bool
+    """Whether the MCP server marked this result as an error."""
+
+    fits_inline: bool
+    """Whether `preview` contains the full result within policy limits."""
+
 
 def render_mcp_result(
     result: object,
@@ -47,7 +91,7 @@ def render_mcp_result(
     secrets: Collection[str] = (),
 ) -> str | ToolFailure:
     """Render sanitized text within the model response limits."""
-    source = read_result(result)
+    source = _Result.from_raw(result)
     renderer = _Renderer(policy.max_text_chars, secrets)
     text = _json(
         renderer.result(
@@ -61,10 +105,11 @@ def render_mcp_result(
     return result_response(text, source.is_error)
 
 
-def render_mcp_storage_text(
-    source: _Result, policy: MCPResultPolicy, *, secrets: Collection[str]
-) -> tuple[str, str, bool]:
-    """Return saved text, preview text and whether processing was complete."""
+def prepare_mcp_storage_result(
+    result: object, policy: MCPResultPolicy, *, secrets: Collection[str]
+) -> PreparedStorageResult:
+    """Prepare sanitized full text and bounded preview from a raw MCP result."""
+    source = _Result.from_raw(result)
     renderer = _Renderer(_MAX_INPUT_CHARS, secrets, resource_text=True)
     safe = renderer.result(
         source,
@@ -77,7 +122,7 @@ def render_mcp_storage_text(
 
     # Select the preview from sanitized content without parsing text or
     # redacting it again. Keep the inline structured and resource conventions.
-    safe_source = read_result(safe)
+    safe_source = _Result.from_raw(safe)
 
     # Keep exact-fit results intact; only overflow needs a bounded preview.
     preview_limit = (
@@ -85,14 +130,28 @@ def render_mcp_storage_text(
         if len(text) > policy.max_text_chars
         else _MAX_SERIALIZED_CHARS
     )
-    preview = _Renderer(preview_limit, (), sanitized=True).result(
-        safe_source,
-        max_chars=preview_limit,
-        max_blocks=policy.max_content_blocks,
-        include_structured=policy.include_structured_content,
+    preview = _json(
+        _Renderer(preview_limit, (), sanitized=True).result(
+            safe_source,
+            max_chars=preview_limit,
+            max_blocks=policy.max_content_blocks,
+            include_structured=policy.include_structured_content,
+        )
+    )
+    complete = not renderer.truncated
+    fits_inline = (
+        complete
+        and max(len(text), len(preview)) <= policy.max_text_chars
+        and len(source.content) <= policy.max_content_blocks
     )
 
-    return text, _json(preview), not renderer.truncated
+    return PreparedStorageResult(
+        text=text,
+        preview=preview,
+        complete=complete,
+        is_error=source.is_error,
+        fits_inline=fits_inline,
+    )
 
 
 def result_response(text: str, is_error: bool) -> str | ToolFailure:
@@ -106,22 +165,6 @@ def result_response(text: str, is_error: bool) -> str | ToolFailure:
         )
 
     return text
-
-
-def read_result(value: object) -> _Result:
-    if isinstance(value, Mapping):
-        raw = cast(Mapping[str, object], value)
-        content = raw.get("content", [])
-        return _Result(
-            content=_sequence(content),
-            structured_content=raw.get(
-                "structuredContent", raw.get("structured_content")
-            ),
-            is_error=raw.get("isError", raw.get("is_error", False)) is True,
-        )
-
-    source = cast(_SDKResult, value)
-    return _Result(source.content, source.structured_content, source.is_error)
 
 
 def _parse_json(text: str) -> object:
@@ -331,7 +374,7 @@ class _Renderer:
                 charged=charged,
             )
 
-        if self._resource_text and isinstance(value, AnyUrl):
+        if isinstance(value, AnyUrl):
             value = str(value)
 
         if isinstance(value, str):
@@ -370,7 +413,9 @@ class _Renderer:
             )
 
         if value is None or isinstance(value, (bool, int, float)):
-            if isinstance(value, int) and value.bit_length() > available * 3:
+            # Decimal digits are ~log10(2) * bits (~0.301 * bits), so 4 bits per
+            # digit safely avoids omitting valid small integers while rejecting huge ones.
+            if isinstance(value, int) and value.bit_length() > available * 4:
                 return self._omission(available)
 
             if isinstance(value, float) and not isfinite(value):
@@ -437,7 +482,8 @@ class _Renderer:
                 continue
 
             encoded_key = _json(safe_key)
-            remaining = available - used - len(encoded_key) - 1 - bool(parts)
+            comma = 1 if parts else 0
+            remaining = available - used - len(encoded_key) - 1 - comma
             if remaining < 2:
                 self._truncated = True
                 break
@@ -463,14 +509,13 @@ class _Renderer:
                 break
 
             item, size = rendered
-            used += len(encoded_key) + 1 + size + bool(parts)
+            used += len(encoded_key) + 1 + size + (1 if parts else 0)
             parts[safe_key] = item
             kept.add(alias)
 
-        if (
-            block
-            and not self._sanitized
-            and ("type" not in kept or (kind == "text" and "text" not in kept))
+        if block and (
+            (not self._sanitized and "type" not in kept)
+            or (kind == "text" and "text" not in kept)
         ):
             self._truncated = True
             return None
@@ -481,11 +526,21 @@ class _Renderer:
     def _content_fields(
         fields: Iterator[tuple[str, str]], *, text: bool
     ) -> Iterator[tuple[str, str]]:
-        yield "type", "type"
-        if text:
-            yield "text", "text"
+        # Promote `type` (and `text` for text blocks) only when present in the
+        # block so malformed payloads never trigger KeyError or AttributeError.
+        all_fields = list(fields)
+        type_field = next((pair for pair in all_fields if pair[1] == "type"), None)
+        text_field = (
+            next((pair for pair in all_fields if pair[1] == "text"), None)
+            if text
+            else None
+        )
+        if type_field is not None:
+            yield type_field
+        if text_field is not None:
+            yield text_field
 
-        for name, alias in fields:
+        for name, alias in all_fields:
             if alias != "type" and not (text and alias == "text"):
                 yield name, alias
 
@@ -494,18 +549,19 @@ class _Renderer:
     ) -> tuple[list[object], int]:
         parts: list[object] = []
         used = 2
-        for index in range(len(value)):
-            remaining = available - used - bool(parts)
+        for entry in value:
+            comma = 1 if parts else 0
+            remaining = available - used - comma
             if self._nodes <= 0 or remaining < 2:
                 self._truncated = True
                 break
 
-            rendered = self._value(value[index], remaining, depth + 1, charged=charged)
+            rendered = self._value(entry, remaining, depth + 1, charged=charged)
             if rendered is None:
                 break
 
             item, size = rendered
-            used += size + bool(parts)
+            used += size + comma
             parts.append(item)
 
         return parts, used
@@ -521,15 +577,14 @@ class _Renderer:
         parts: list[object] = []
         used = 2
         kept = 0
-        for index in range(min(len(value), max_blocks)):
-            block = value[index]
-
+        for block in islice(value, max_blocks):
             # A skipped text block is a repeated copy, not an omitted block.
             if skip_text and _block_type(block) == "text":
                 kept += 1
                 continue
 
-            remaining = available - used - bool(parts)
+            comma = 1 if parts else 0
+            remaining = available - used - comma
             if self._nodes <= 0 or remaining < 2:
                 self._truncated = True
                 break
@@ -539,7 +594,7 @@ class _Renderer:
                 break
 
             item, size = rendered
-            used += size + bool(parts)
+            used += size + comma
             parts.append(item)
             kept += 1
 

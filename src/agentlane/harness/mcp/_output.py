@@ -1,8 +1,9 @@
 """Save oversized MCP results for later reads."""
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from pathlib import PurePosixPath
+from typing import cast
 from uuid import uuid4
 
 from agentlane.models import ToolFailure
@@ -11,8 +12,7 @@ from .._storage_write import write_content
 from ..filesystem import FileWriter
 from ._redaction import redact_known_secrets, redact_secret_pairs
 from ._result import (
-    read_result,
-    render_mcp_storage_text,
+    prepare_mcp_storage_result,
     result_response,
 )
 from ._types import MCPResultPolicy
@@ -21,6 +21,7 @@ _UNAVAILABLE = "\n\n[Full MCP result unavailable.]"
 """Returned when the full result cannot be saved."""
 
 _RESULT_REFERENCE = "\n\n[Full MCP result: {}]"
+"""Template appending the saved JSON-quoted path to a truncated MCP preview."""
 
 _FILE_LINE_CHARS = 4096
 """Keep saved lines within the native read tool byte limit, including UTF-8."""
@@ -37,6 +38,8 @@ def validate_result_storage(
         )
     if directory is None:
         return
+    if not directory.strip():
+        raise ValueError("MCP result storage requires a non-empty directory.")
 
     # UUID filenames have a fixed length; include JSON escaping of the directory.
     path = str(PurePosixPath(directory) / "00000000-0000-0000-0000-000000000000.txt")
@@ -56,41 +59,38 @@ async def render_mcp_result_with_storage(
     writer: FileWriter,
     directory: str | None,
 ) -> str | ToolFailure:
-    source = read_result(result)
-    is_error = source.is_error
     try:
-        text, preview, complete = render_mcp_storage_text(
-            source, policy, secrets=secrets
-        )
+        prepared = prepare_mcp_storage_result(result, policy, secrets=secrets)
     except Exception:
+        if isinstance(result, Mapping):
+            raw = cast(Mapping[str, object], result)
+            is_error = raw.get("isError", raw.get("is_error", False)) is True
+        else:
+            is_error = getattr(result, "is_error", False) is True
         return result_response(
             "[MCP result unavailable: could not prepare readable text.]", is_error
         )
 
-    if (
-        complete
-        and max(len(text), len(preview)) <= policy.max_text_chars
-        and len(source.content) <= policy.max_content_blocks
-    ):
-        return result_response(preview, is_error)
+    if prepared.fits_inline:
+        return result_response(prepared.preview, prepared.is_error)
 
-    if not complete:
+    if not prepared.complete:
         notice = "\n\n[MCP processing limit exceeded; full result not saved.]"
     else:
         try:
             notice = await _save_result(
-                text, writer=writer, directory=directory, secrets=secrets
+                prepared.text, writer=writer, directory=directory, secrets=secrets
             )
         except Exception:
             notice = _UNAVAILABLE
 
     # Truncate the preview, never the file path the model needs to read it.
     available = policy.max_text_chars - len(notice)
-    preview_text = preview[:available]
-    if len(preview) > available and available:
+    preview_text = prepared.preview[:available]
+    if len(prepared.preview) > available and available:
         preview_text = preview_text[:-1] + "…"
 
-    return result_response(preview_text + notice, is_error)
+    return result_response(preview_text + notice, prepared.is_error)
 
 
 async def _save_result(
@@ -100,8 +100,9 @@ async def _save_result(
     directory: str | None,
     secrets: Collection[str],
 ) -> str:
-    if not directory:
+    if not directory or not directory.strip():
         raise ValueError("MCP result storage requires a directory.")
+
     read_path = str(PurePosixPath(directory) / f"{uuid4()}.txt")
     if (
         redact_known_secrets(read_path, secrets) != read_path

@@ -146,18 +146,30 @@ def exception_kind(exc: BaseException) -> MCPFailureKind:
             ),
             MCPFailureKind.PROTOCOL,
         )
+
     if isinstance(exc, MCPDiscoveryError):
         return exc.failure_kind
+
     if isinstance(exc, MCPAuthorizationError):
         return MCPFailureKind.AUTHORIZATION
+
     if isinstance(exc, TimeoutError):
         return MCPFailureKind.TIMEOUT
-    if type(exc).__module__.startswith("httpx2") and isinstance(
-        exc, load_mcp_dependencies().http.TimeoutException
-    ):
-        return MCPFailureKind.TIMEOUT
-    if type(exc).__module__.startswith(("httpx2", "anyio")) or isinstance(exc, OSError):
+
+    if type(exc).__module__.startswith("httpx2"):
+        http = load_mcp_dependencies().http
+        if isinstance(exc, http.TimeoutException):
+            return MCPFailureKind.TIMEOUT
+        if isinstance(exc, http.TransportError):
+            return MCPFailureKind.TRANSPORT
+
+        # HTTP 4xx status errors and invalid URLs are protocol/config errors,
+        # unless `MCPOperation.record_http_status` already classified them.
+        return MCPFailureKind.PROTOCOL
+
+    if type(exc).__module__.startswith("anyio") or isinstance(exc, OSError):
         return MCPFailureKind.TRANSPORT
+
     if type(exc).__module__.startswith("mcp"):
         sdk = load_mcp_dependencies()
         # A lost subscription requires a fresh catalog and notification stream.
@@ -170,4 +182,5 @@ def exception_kind(exc: BaseException) -> MCPFailureKind:
             return MCPFailureKind.TRANSPORT
         if code == types.REQUEST_TIMEOUT:
             return MCPFailureKind.TIMEOUT
+
     return MCPFailureKind.PROTOCOL
