@@ -57,8 +57,9 @@ async def test_outer_timeout_respects_per_tool_retry_policy(
         return "unreachable"
 
     tool = Tool.from_function(side_effect, retry_on_timeout=retry_on_timeout)
-    result = await ToolExecutor().execute(
-        tool_calls=[
+    executor = ToolExecutor()
+    await executor.execute(
+        [
             ToolCall.model_validate(
                 {
                     "id": "call_1",
@@ -71,4 +72,4 @@ async def test_outer_timeout_respects_per_tool_retry_policy(
     )
 
     assert calls == expected_calls
-    assert "timed out" in result[0]["content"]
+    assert "timed out" in executor.take_results()[0]["content"]

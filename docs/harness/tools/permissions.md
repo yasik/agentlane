@@ -463,11 +463,10 @@ with request metadata winning on key conflicts. `skill_name` and `reason` are
 optional caller hints.
 
 At the execution boundary, a `Tool` handler receives one
-`ToolExecutionContext`. `ToolExecutor.execute(...)` accepts a mapping keyed by
-tool-call id because one executor invocation may run several tool calls in
-parallel and each call needs its own correlation. Custom executors should
-preserve that shape: accept per-call context at the batch boundary, then pass
-one `ToolExecutionContext` into each individual `Tool.run(...)` call.
+`ToolExecutionContext`. `ToolExecutor` gets the context of the run in its constructor.
+It can run several tool calls in parallel, so it adds the tool-call id of each call
+with `context.for_call(call_id)`. A custom executor must do the same: pass one
+`ToolExecutionContext` with the correct tool-call id into each `Tool.run(...)` call.
 
 Denied calls return stable tool-result text before side effects:
 
@@ -569,7 +568,7 @@ async def run_custom_tool(
 When a first-party tool runs through the default runner, permission requests
 also receive framework correlation from an explicit
 `agentlane.models.ToolExecutionContext`. The runner builds that context for
-each model tool call, `ToolExecutor` passes it to the tool handler, and the
+the run, `ToolExecutor` adds the tool-call id and passes it to the tool handler, and the
 first-party permission helper copies these fields onto `ToolPermissionRequest`
 before policy and approval evaluation:
 

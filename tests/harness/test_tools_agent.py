@@ -554,7 +554,7 @@ def test_cancelled_slot_wait_reserves_no_slot() -> None:
             await waiting
 
         # After release, exactly one slot is free again.
-        await state.release_child(child_id=first)
+        state.release_child(child_id=first)
         third = AgentId.from_values("worker", "third")
         reserved = await asyncio.wait_for(
             state.reserve_child(parent_id=root, child_id=third), timeout=1.0
@@ -571,7 +571,7 @@ def test_cancelled_slot_wait_reserves_no_slot() -> None:
         assert not blocked.done()
 
         # A release wakes the waiting call.
-        await state.release_child(child_id=third)
+        state.release_child(child_id=third)
         assert await asyncio.wait_for(blocked, timeout=1.0) is None
 
     asyncio.run(scenario())
@@ -592,9 +592,9 @@ def test_slot_waits_work_across_separate_event_loops() -> None:
         )
         await asyncio.sleep(0)
         assert not waiting.done()
-        await state.release_child(child_id=first)
+        state.release_child(child_id=first)
         assert await asyncio.wait_for(waiting, timeout=1.0) is None
-        await state.release_child(child_id=second)
+        state.release_child(child_id=second)
 
     # A runner is often reused across separate `asyncio.run(...)` calls.
     asyncio.run(wait_for_slot("one"))

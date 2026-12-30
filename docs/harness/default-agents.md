@@ -509,6 +509,7 @@ The state depends on where the run failed:
 
 - **While the harness prepared a model request:** the state does not have the changes of
   that turn. The next run prepares the turn again.
+- **After a model response:** the state has the response, also if a hook or a shim fails.
 - **During tool calls:** the state has the results of the calls that finished. Each other
   call has a note as its result, which tells the model that the tool may have run. The
   model decides if it calls the tool again. If a second call can cause damage, for example
@@ -524,7 +525,7 @@ The state depends on where the run failed:
 `fork(...)` failed, continue it with `fork(error.state)`.
 
 To change the state before you continue, call `error.state.branch()` and change the
-branch. After a failure that follows the final answer, `error.state` is a frozen
+branch. After a failure that follows the final answer, `error.state` can be a frozen
 state, which does not change.
 
 ### Limit the time of a run

@@ -56,9 +56,8 @@ arguments and cancellation token so framework correlation is passed directly
 instead of through hidden process-local state. The ergonomic function path can
 also opt in by declaring a `context` parameter; like `cancellation_token`, it
 is injected by the framework and excluded from the model-visible schema.
-`ToolExecutor.execute(...)` accepts context as a mapping keyed by model
-tool-call id so batched or parallel tool calls can each receive the right
-single-call context.
+`ToolExecutor` accepts the context of the run and adds the model tool-call id, so
+batched or parallel tool calls each receive the right single-call context.
 
 If you are defining how the framework talks to models, validates outputs, executes tools, or carries ephemeral model-call state, it belongs here.
 
@@ -73,7 +72,8 @@ Model and request primitives:
 
 - `Model`, `Factory`, `Config`, `ModelTracing`, `MessageDict` — the provider-agnostic client contract and its inputs.
 - `Tools`, `Tool`, `ToolSpec`, `ToolExecutionContext`, `as_tool` — the native tool surface and ergonomic helpers.
-- `ToolExecutor` — runs a batch of model tool calls against the executable tools in a `Tools` value.
+- `ToolExecutor` — runs model tool calls against the executable tools in a `Tools` value and tracks them in a `ToolCallLedger`.
+- `ToolCallLedger`, `ToolCallResult`, `ClosedToolCalls` — the state machine and drained outcomes of the tool calls of one run.
 - `ToolOutputAdapter`, `ChatCompletionsOutputAdapter` — format tool results into provider-shaped result messages.
 
 Prompts and output schemas:

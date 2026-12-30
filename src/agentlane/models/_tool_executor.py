@@ -2,15 +2,16 @@
 
 This module provides reusable tool execution logic that can be shared
 across different LLM clients (LiteLLM, OpenAI, Anthropic). It handles
-parallel/sequential execution and optional tracing integration.
+parallel/sequential execution, background execution, timeout retries,
+and optional tracing integration.
 """
 
 import asyncio
 import inspect
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel
 
@@ -18,157 +19,27 @@ from ..runtime import CancellationToken
 from ..tracing import Span, SpanError, function_span
 from ..util import gather_or_cancel
 from ._exceptions import ModelBehaviorError
-from ._interface import ModelTracing, Tools
+from ._interface import MessageDict, ModelTracing, Tools
 from ._tool import Tool, ToolExecutionContext
+from ._tool_ledger import ToolCallLedger
 from ._tool_output_adapter import ChatCompletionsOutputAdapter, ToolOutputAdapter
 from ._tool_result import ToolError, ToolErrorKind, ToolFailure
 from ._types import ToolCall
 
 type ToolStartCallback = Callable[[ToolCall], Awaitable[None] | None]
+"""Callback invoked immediately before a validated tool handler runs.
+
+Errors raised by this callback propagate and cancel any sibling calls in a
+parallel batch.
+"""
+
 type ToolEndCallback = Callable[[ToolCall, object], Awaitable[None] | None]
+"""Callback invoked after a tool call finishes, fails, or exhausts timeout retries.
 
-
-class ToolExecutor:
-    """Executes tool calls returned by LLM models.
-
-    This class handles the execution of tool calls, supporting both parallel
-    and sequential execution modes, with optional tracing integration.
-
-    Example:
-        ```python
-        executor = ToolExecutor()
-        tool_messages = await executor.execute(
-            tool_calls=tool_calls,
-            tools=tools,
-            parent_span=generation_span,
-            tracing=ModelTracing.ENABLED,
-        )
-        # tool_messages can be appended to the conversation
-        ```
-    """
-
-    def __init__(
-        self,
-        adapter: ToolOutputAdapter | None = None,
-    ) -> None:
-        """Initialize the tool executor.
-
-        Args:
-            adapter: The output adapter for formatting tool results.
-                Defaults to ChatCompletionsOutputAdapter if not provided.
-        """
-        self._adapter = adapter or ChatCompletionsOutputAdapter()
-
-    async def execute(
-        self,
-        *,
-        tool_calls: list[ToolCall],
-        tools: Tools,
-        parent_span: Span[Any] | None = None,
-        cancellation_token: CancellationToken | None = None,
-        on_tool_start: ToolStartCallback | None = None,
-        on_tool_end: ToolEndCallback | None = None,
-        on_tool_message: Callable[[dict[str, Any]], None] | None = None,
-        context: Mapping[str, ToolExecutionContext] | None = None,
-        tracing: ModelTracing = ModelTracing.DISABLED,
-    ) -> list[dict[str, Any]]:
-        """Execute tool calls and return messages in call order.
-
-        A tool that raises or times out produces a `ToolFailure`, and the other
-        calls continue. Cancellation, callback errors, and unknown tools raise.
-        When a parallel call raises, the executor cancels the others and waits
-        for their cleanup.
-
-        Args:
-            tool_calls: List of tool calls from the model response.
-            tools: Tools configuration containing available tools.
-            parent_span: Optional parent tracing span for function calls.
-            cancellation_token: Optional cancellation token for async operations.
-            on_tool_start: Optional callback fired immediately before one tool
-                handler invocation begins.
-            on_tool_end: Optional callback fired after one tool invocation
-                finishes, raises, or exhausts timeout retries. Parallel calls
-                fire it in completion order.
-            on_tool_message: Optional callback that gets the result message of one
-                tool before `on_tool_end`. The caller can keep it if a later callback
-                or a parallel call raises.
-            context: Optional per-tool-call framework context keyed by tool
-                call id.
-            tracing: Tracing mode for the tool-call spans. The harness runner
-                passes the model's tracing mode so tools trace with the model.
-
-        Returns:
-            List of tool result messages formatted by the adapter.
-
-        Raises:
-            ModelBehaviorError: If a tool is not registered.
-        """
-        available_tools = {tool.name: tool for tool in tools.executable_tools}
-        token = cancellation_token or CancellationToken()
-
-        async def run_call(call: ToolCall) -> dict[str, Any]:
-            function_name = call.function.name or ""
-            tool = available_tools.get(function_name)
-            if tool is None:
-                raise ModelBehaviorError(f"Tool '{function_name}' is not registered.")
-
-            # Return argument errors to the model so that it can correct the call.
-            try:
-                args = tool.parse_arguments(call.function.arguments)
-            except ModelBehaviorError as exc:
-                message = self._adapter.format_error(call.id, function_name, str(exc))
-                if on_tool_message is not None:
-                    on_tool_message(message)
-
-                return message
-
-            with function_span(
-                name=function_name,
-                inputs=(
-                    call.function.arguments or "{}" if tracing.include_data() else None
-                ),
-                parent=parent_span,
-                disabled=tracing.is_disabled(),
-            ) as span:
-                span.span_data.tool_call_id = call.id
-                await _maybe_await(on_tool_start, call)
-
-                completion = await _run_tool(
-                    tool,
-                    args,
-                    token,
-                    context=_context_for_call(call, context=context),
-                    timeout=tools.tool_call_timeout,
-                    max_retries=tools.tool_call_max_retries,
-                )
-
-                # Keep the cause of a contained exception visible in the trace.
-                if completion.exception is not None:
-                    span.set_error(
-                        _span_error(
-                            completion.exception, include_data=tracing.include_data()
-                        )
-                    )
-                if tracing.include_data():
-                    span.span_data.output = completion.text
-
-                format_message = (
-                    self._adapter.format_error
-                    if completion.failed
-                    else self._adapter.format_success
-                )
-                message = format_message(call.id, function_name, completion.text)
-                if on_tool_message is not None:
-                    on_tool_message(message)
-
-                await _maybe_await(on_tool_end, call, completion.result)
-
-            return message
-
-        if tools.parallel_tool_calls and len(tool_calls) > 1:
-            return await gather_or_cancel(run_call(call) for call in tool_calls)
-
-        return [await run_call(call) for call in tool_calls]
+Receives the original `ToolCall` and either the raw tool result or a
+`ToolFailure`. Parallel calls invoke it in completion order. Errors propagate
+after the ledger still records the tool's output.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,83 +58,373 @@ class _ToolCompletion:
     exception: Exception | None = None
     """Contained exception, for diagnostics only. The model never receives it."""
 
+    @classmethod
+    def failed_with(
+        cls,
+        message: str,
+        kind: ToolErrorKind,
+        exception: Exception | None = None,
+    ) -> Self:
+        """Build the typed failure for a call that the executor stopped."""
+        failure = ToolFailure(
+            text=f"Error: {message}",
+            error=ToolError(message=message, kind=kind.value),
+        )
 
-async def _run_tool(
-    tool: Tool[Any, Any],
-    args: BaseModel,
-    token: CancellationToken,
-    *,
-    context: ToolExecutionContext,
-    timeout: float | None,
-    max_retries: int,
-) -> _ToolCompletion:
-    """Run one tool, retry its timeouts, and contain its exceptions.
+        return cls(failure, failure.text, failed=True, exception=exception)
 
-    Every attempt runs in the task of the caller, so a retry keeps the position
-    of the call in a parallel batch. Cancellation is not contained.
+
+class ToolExecutor:
+    """Runs the tool calls of one run and records each step in a ledger.
+
+    The executor performs the work and records each start and output in its
+    `ToolCallLedger`. Retrieve formatted provider messages with `take_results()`.
+
+    Example:
+        ```python
+        executor = ToolExecutor(tracing=ModelTracing.ENABLED)
+        await executor.execute(tool_calls, tools=tools, parent_span=span)
+        messages = executor.take_results()
+        ```
     """
-    attempts = 0
-    while True:
-        attempts += 1
-        deadline = asyncio.timeout(timeout)
-        try:
-            async with deadline:
-                result = await tool.run(args, token, context=context)
 
-            return _ToolCompletion(result, tool.return_value_as_string(result))
-        except Exception as exc:
-            # A tool can raise its own TimeoutError. Only the deadline of this
-            # attempt makes the call eligible for a retry.
-            if not (isinstance(exc, TimeoutError) and deadline.expired()):
-                return _failed_completion(
+    def __init__(
+        self,
+        ledger: ToolCallLedger | None = None,
+        *,
+        adapter: ToolOutputAdapter | None = None,
+        cancellation_token: CancellationToken | None = None,
+        on_tool_start: ToolStartCallback | None = None,
+        on_tool_end: ToolEndCallback | None = None,
+        context: ToolExecutionContext | None = None,
+        tracing: ModelTracing = ModelTracing.DISABLED,
+    ) -> None:
+        """Prepare the executor of one run.
+
+        Args:
+            ledger: Optional ledger that records each start and result. Creates
+                a fresh ledger when omitted.
+            adapter: Format of the result messages returned by `take_results()`.
+                Defaults to `ChatCompletionsOutputAdapter`.
+            cancellation_token: Optional token. Tools get it and stop by themselves.
+                After its cancellation, `execute()` and `start()` launch no other call.
+            on_tool_start: Optional callback fired immediately before one tool
+                handler invocation begins.
+            on_tool_end: Optional callback fired after one tool invocation
+                finishes, raises, or exhausts timeout retries. Parallel calls
+                fire it in completion order.
+            context: Optional context of the run. Each tool gets it with the ID of
+                its own call.
+            tracing: Tracing mode for the tool-call spans.
+        """
+        self._ledger = ledger if ledger is not None else ToolCallLedger()
+        self._adapter = adapter or ChatCompletionsOutputAdapter()
+        self._token = cancellation_token or CancellationToken()
+        self._on_tool_start = on_tool_start
+        self._on_tool_end = on_tool_end
+        self._context = context or ToolExecutionContext()
+        self._tracing = tracing
+        self._background: dict[str, asyncio.Task[None]] = {}
+
+    @property
+    def ledger(self) -> ToolCallLedger:
+        """Return the ledger that tracks tool calls for this executor."""
+        return self._ledger
+
+    def take_results(self) -> list[MessageDict]:
+        """Drain finished call results from the ledger formatted for the provider."""
+        return [result.to_message(self._adapter) for result in self._ledger.drain()]
+
+    async def execute(
+        self,
+        tool_calls: Sequence[ToolCall],
+        *,
+        tools: Tools,
+        parent_span: Span[Any] | None = None,
+        timeout_exempt: Collection[str] = (),
+    ) -> None:
+        """Run tool calls and wait for their end.
+
+        A tool that raises or times out produces a `ToolFailure`, and the other
+        calls continue. Cancellation, callback errors, and unknown tools raise.
+        When a parallel call raises, the executor cancels the others and waits
+        for their cleanup.
+
+        Args:
+            tool_calls: Tool calls from the model response.
+            tools: Available tools and their execution policy.
+            parent_span: Optional parent tracing span for function calls.
+            timeout_exempt: Tool names exempt from `tools.tool_call_timeout`.
+
+        Raises:
+            ModelBehaviorError: If a tool is not registered, or if a call has the ID
+                of an open call and other arguments.
+        """
+        if not tool_calls:
+            return
+
+        # Resolve every tool before starting any call, so an unknown tool never
+        # leaves an unstarted call marked RUNNING in the ledger.
+        resolved = [(call, self._require_tool(call, tools)) for call in tool_calls]
+        exempt = set(timeout_exempt)
+        stopping = False
+
+        async def run(call: ToolCall, tool: Tool[Any, Any]) -> None:
+            nonlocal stopping
+            if stopping or self._token.is_cancelled:
+                raise asyncio.CancelledError
+
+            timeout = None if tool.name in exempt else tools.tool_call_timeout
+            self._ledger.start(call)
+            try:
+                await self._run_call(
+                    call,
+                    tool,
+                    parent_span=parent_span,
+                    timeout=timeout,
+                    max_retries=tools.tool_call_max_retries,
+                )
+            except BaseException:
+                stopping = True
+                raise
+
+        if tools.parallel_tool_calls and len(resolved) > 1:
+            await gather_or_cancel(run(call, tool) for call, tool in resolved)
+            return
+
+        for call, tool in resolved:
+            await run(call, tool)
+
+    def start(
+        self,
+        call: ToolCall,
+        *,
+        tools: Tools,
+        parent_span: Span[Any] | None = None,
+    ) -> None:
+        """Start one call in the background. A timeout does not repeat its work.
+
+        Raises:
+            asyncio.CancelledError: If the cancellation token is already cancelled.
+            ModelBehaviorError: If the tool is not registered as executable.
+            RuntimeError: If a background task for `call.id` is already active.
+        """
+        if self._token.is_cancelled:
+            raise asyncio.CancelledError
+
+        existing = self._background.get(call.id)
+        if existing is not None and not existing.done():
+            raise RuntimeError(f"Background tool call '{call.id}' is already running.")
+
+        tool = self._require_tool(call, tools)
+        self._ledger.start(call)
+        self._background[call.id] = asyncio.create_task(
+            self._run_call(
+                call,
+                tool,
+                parent_span=parent_span,
+                timeout=tools.tool_call_timeout,
+                max_retries=0,
+            )
+        )
+
+    async def wait(self, call_ids: Collection[str]) -> None:
+        """Wait for the end of these background calls.
+
+        Without IDs, wait until at least one finished result is ready to drain
+        or a background task ends. An error of a required call ends the wait
+        immediately. An error of another call raises after the wait, so that the
+        required calls keep their results. A cancellation ends only the wait,
+        not the calls; see `stop()`.
+        """
+        required = set(call_ids)
+
+        # If a required call already failed before `wait()` started, surface it
+        # now instead of blocking on other still-running required calls.
+        required_failed = any(
+            (task := self._background.get(call_id)) is not None
+            and task.done()
+            and (task.cancelled() or task.exception() is not None)
+            for call_id in required
+        )
+
+        if not required_failed:
+            running = [
+                task
+                for call_id, task in self._background.items()
+                if not task.done() and (not required or call_id in required)
+            ]
+            has_done_background = any(task.done() for task in self._background.values())
+            should_wait = bool(running) and (
+                bool(required)
+                or (not self._ledger.has_finished and not has_done_background)
+            )
+            if should_wait:
+                await asyncio.wait(
+                    running,
+                    return_when=(
+                        asyncio.FIRST_EXCEPTION if required else asyncio.FIRST_COMPLETED
+                    ),
+                )
+
+        # Reap every completed background task and retrieve every exception so
+        # asyncio never reports an unobserved task error.
+        required_error: BaseException | None = None
+        other_error: BaseException | None = None
+        for call_id, task in list(self._background.items()):
+            if not task.done():
+                continue
+
+            del self._background[call_id]
+            error = _task_error(task)
+            if error is None:
+                continue
+
+            if call_id in required and required_error is None:
+                required_error = error
+            elif other_error is None:
+                other_error = error
+
+        if required_error is not None:
+            raise required_error
+        if other_error is not None:
+            raise other_error
+
+    async def stop(self) -> None:
+        """Cancel the background calls that still run and wait for their cleanup."""
+        tasks = list(self._background.values())
+        self._background.clear()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+        # Read each error, so that asyncio does not report it as lost.
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _require_tool(call: ToolCall, tools: Tools) -> Tool[Any, Any]:
+        """Resolve one executable tool in O(1) or raise `ModelBehaviorError`."""
+        name = call.function.name or ""
+        tool = tools.executable_tool(name)
+        if tool is None:
+            raise ModelBehaviorError(f"Tool '{name}' is not registered as executable.")
+
+        return tool
+
+    async def _run_call(
+        self,
+        call: ToolCall,
+        tool: Tool[Any, Any],
+        *,
+        parent_span: Span[Any] | None,
+        timeout: float | None,
+        max_retries: int,
+    ) -> None:
+        # Return argument errors to the model so that it can correct the call.
+        try:
+            args = tool.parse_arguments(call.function.arguments)
+        except ModelBehaviorError as exc:
+            self._ledger.finish(call.id, str(exc), failed=True)
+            return
+
+        include_data = self._tracing.include_data()
+        with function_span(
+            name=tool.name,
+            inputs=call.function.arguments or "{}" if include_data else None,
+            parent=parent_span,
+            disabled=self._tracing.is_disabled(),
+        ) as span:
+            span.span_data.tool_call_id = call.id
+            await _maybe_await(self._on_tool_start, call)
+
+            completion = await self._run_tool(
+                tool,
+                args,
+                context=self._context.for_call(call.id),
+                timeout=timeout,
+                max_retries=max_retries,
+            )
+
+            # Keep the cause of a contained exception visible in the trace.
+            if completion.exception is not None:
+                span.set_error(
+                    self._span_error(completion.exception, include_data=include_data)
+                )
+            if include_data:
+                span.span_data.output = completion.text
+
+            # The call ends after its callback, but its result stays if that fails.
+            try:
+                await _maybe_await(self._on_tool_end, call, completion.result)
+            finally:
+                self._ledger.finish(call.id, completion.text, failed=completion.failed)
+
+    async def _run_tool(
+        self,
+        tool: Tool[Any, Any],
+        args: BaseModel,
+        *,
+        context: ToolExecutionContext,
+        timeout: float | None,
+        max_retries: int,
+    ) -> _ToolCompletion:
+        """Run one tool, retry its outer timeouts, and contain its exceptions.
+
+        Every attempt runs in the task of the caller, so a retry keeps the
+        position of the call in a parallel batch. Cancellation is not contained.
+        """
+        total_attempts = (max(0, max_retries) + 1) if tool.retry_on_timeout else 1
+
+        for attempt in range(1, total_attempts + 1):
+            if self._token.is_cancelled:
+                raise asyncio.CancelledError
+
+            deadline = asyncio.timeout(timeout)
+            try:
+                async with deadline:
+                    result = await tool.run(args, self._token, context=context)
+
+                return _ToolCompletion(result, tool.return_value_as_string(result))
+            except TimeoutError as exc:
+                # A tool can raise its own TimeoutError; only an expired attempt
+                # deadline is eligible for a timeout retry.
+                if not deadline.expired():
+                    return _ToolCompletion.failed_with(
+                        f"Tool '{tool.name}' failed.", ToolErrorKind.ERROR, exc
+                    )
+                if attempt == total_attempts:
+                    return _ToolCompletion.failed_with(
+                        f"Tool '{tool.name}' timed out after {timeout}s "
+                        f"({attempt} attempts).",
+                        ToolErrorKind.TIMEOUT,
+                    )
+            except Exception as exc:
+                return _ToolCompletion.failed_with(
                     f"Tool '{tool.name}' failed.", ToolErrorKind.ERROR, exc
                 )
 
-        if not tool.retry_on_timeout or attempts > max_retries:
-            return _failed_completion(
-                f"Tool '{tool.name}' timed out after {timeout}s ({attempts} attempts).",
-                ToolErrorKind.TIMEOUT,
-            )
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _span_error(exception: Exception, *, include_data: bool) -> SpanError:
+        """Describe a contained exception within the data policy of the trace."""
+        name = type(exception).__name__
+        if not include_data:
+            return SpanError(message=name)
+
+        return SpanError(
+            message=str(exception) or name,
+            data={"error": "".join(traceback.format_exception(exception))},
+        )
 
 
-def _failed_completion(
-    message: str,
-    kind: ToolErrorKind,
-    exception: Exception | None = None,
-) -> _ToolCompletion:
-    """Build the typed failure for a call that the executor stopped."""
-    failure = ToolFailure(
-        text=f"Error: {message}",
-        error=ToolError(message=message, kind=kind.value),
-    )
+def _task_error(task: asyncio.Task[None]) -> BaseException | None:
+    """Return the exception or cancellation from a completed task, or `None`."""
+    if task.cancelled():
+        return asyncio.CancelledError()
 
-    return _ToolCompletion(failure, failure.text, failed=True, exception=exception)
-
-
-def _span_error(exception: Exception, *, include_data: bool) -> SpanError:
-    """Describe a contained exception within the data policy of the trace."""
-    name = type(exception).__name__
-    if not include_data:
-        return SpanError(message=name)
-
-    return SpanError(
-        message=str(exception) or name,
-        data={"error": "".join(traceback.format_exception(exception))},
-    )
-
-
-def _context_for_call(
-    call: ToolCall,
-    *,
-    context: Mapping[str, ToolExecutionContext] | None,
-) -> ToolExecutionContext:
-    """Return explicit context for a tool call, defaulting to its call id."""
-    if context is not None:
-        call_context = context.get(call.id)
-        if call_context is not None:
-            return call_context
-
-    return ToolExecutionContext(tool_call_id=call.id)
+    return task.exception()
 
 
 async def _maybe_await(
@@ -273,6 +434,7 @@ async def _maybe_await(
     """Await an optional callback when it returns an awaitable."""
     if callback is None:
         return
+
     result = callback(*args)
     if inspect.isawaitable(result):
         await result

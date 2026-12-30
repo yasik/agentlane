@@ -318,12 +318,12 @@ def test_tool_executor_returns_chat_completion_tool_message() -> None:
     )
     executor = ToolExecutor()
 
-    messages = asyncio.run(
+    asyncio.run(
         executor.execute(
-            tool_calls=[_make_tool_call('{"text": "hello"}')],
-            tools=Tools(tools=[tool]),
+            [_make_tool_call('{"text": "hello"}')], tools=Tools(tools=[tool])
         )
     )
+    messages = executor.take_results()
 
     assert messages == [
         {
@@ -336,7 +336,7 @@ def test_tool_executor_returns_chat_completion_tool_message() -> None:
 
 
 def test_tool_executor_passes_per_call_context() -> None:
-    """ToolExecutor should pass explicit context keyed by tool call id."""
+    """ToolExecutor should pass the context of the run with the tool call id."""
     seen_contexts: list[ToolExecutionContext] = []
 
     async def context_handler(
@@ -359,15 +359,14 @@ def test_tool_executor_passes_per_call_context() -> None:
         args_model=EchoArgs,
         handler=context_handler,
     )
-    executor = ToolExecutor()
+    executor = ToolExecutor(context=context)
 
-    messages = asyncio.run(
+    asyncio.run(
         executor.execute(
-            tool_calls=[_make_tool_call('{"text": "hello"}')],
-            tools=Tools(tools=[tool]),
-            context={"call_1": context},
+            [_make_tool_call('{"text": "hello"}')], tools=Tools(tools=[tool])
         )
     )
+    messages = executor.take_results()
 
     assert messages[0]["content"] == '{"echoed":"hello"}'
     assert seen_contexts == [context]
@@ -394,12 +393,12 @@ def test_tool_executor_defaults_context_to_tool_call_id() -> None:
     )
     executor = ToolExecutor()
 
-    messages = asyncio.run(
+    asyncio.run(
         executor.execute(
-            tool_calls=[_make_tool_call('{"text": "hello"}')],
-            tools=Tools(tools=[tool]),
+            [_make_tool_call('{"text": "hello"}')], tools=Tools(tools=[tool])
         )
     )
+    messages = executor.take_results()
 
     assert messages[0]["content"] == '{"echoed":"hello"}'
     assert seen_contexts == [
@@ -410,16 +409,19 @@ def test_tool_executor_defaults_context_to_tool_call_id() -> None:
 
 
 def test_tool_executor_raises_for_unregistered_tool() -> None:
-    """Unknown tool calls should fail fast with ModelBehaviorError."""
+    """Unknown tool calls should fail fast with ModelBehaviorError without polluting the ledger."""
     executor = ToolExecutor()
 
     with pytest.raises(ModelBehaviorError, match="Tool 'echo' is not registered"):
         asyncio.run(
             executor.execute(
-                tool_calls=[_make_tool_call('{"text": "hello"}')],
+                [_make_tool_call('{"text": "hello"}')],
                 tools=Tools(tools=[]),
             )
         )
+
+    assert not executor.ledger.has_open_calls
+    assert executor.ledger.start_counts == {}
 
 
 def test_tool_executor_reports_exhausted_timeout_as_structured_failure() -> None:
@@ -440,24 +442,24 @@ def test_tool_executor_reports_exhausted_timeout_as_structured_failure() -> None
         args_model=EchoArgs,
         handler=slow_handler,
     )
-    executor = ToolExecutor()
     ended: list[object] = []
 
     async def on_tool_end(call: ToolCall, result: object) -> None:
         del call
         ended.append(result)
 
-    messages = asyncio.run(
+    executor = ToolExecutor(on_tool_end=on_tool_end)
+    asyncio.run(
         executor.execute(
-            tool_calls=[_make_tool_call('{"text": "hello"}')],
+            [_make_tool_call('{"text": "hello"}')],
             tools=Tools(
                 tools=[tool],
                 tool_call_timeout=0.01,
                 tool_call_max_retries=0,
             ),
-            on_tool_end=on_tool_end,
         )
     )
+    messages = executor.take_results()
 
     expected_text = "Error: Tool 'echo' timed out after 0.01s (1 attempts)."
     # The model-facing message stays a plain string, byte-for-byte unchanged.
@@ -629,3 +631,29 @@ def test_tool_constructor_signature_matches_known_copy_fields() -> None:
         "strict",
         "retry_on_timeout",
     }
+
+
+def test_tools_indexed_lookup_and_intersect_respect_tool_choice_none() -> None:
+    """Tools exposes O(1) first-wins lookup and preserves `tool_choice='none'`."""
+
+    async def first() -> str:
+        return "first"
+
+    async def second() -> str:
+        return "second"
+
+    spec_only = ToolSpec(name="spec_only", description="Spec", args_model=EchoArgs)
+    t_first = Tool.from_function(first, name="dup")
+    t_second = Tool.from_function(second, name="dup")
+    catalog = Tools(tools=[t_first, t_second, spec_only])
+
+    assert catalog.tool("dup") is t_first
+    assert catalog.executable_tool("dup") is t_first
+    assert catalog.tool("spec_only") is spec_only
+    assert catalog.executable_tool("spec_only") is None
+    assert catalog.tool("missing") is None
+
+    disabled_inherited = Tools(tools=[t_first], tool_choice="none")
+    intersected = catalog.intersect(disabled_inherited)
+    assert intersected.tool_choice == "none"
+    assert intersected.tools == ()

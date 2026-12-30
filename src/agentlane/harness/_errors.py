@@ -28,7 +28,7 @@ class AgentRunError(RuntimeError):
         self.state = state
         """Conversation at the failure, with all finished work. Each tool call that did
         not finish has a note as its result. After a failure that follows the final
-        answer, this is a frozen state. To change the state, call `branch()`."""
+        answer, this can be a frozen state. To change the state, call `branch()`."""
 
 
 class MaxTurnsExceededError(RuntimeError):

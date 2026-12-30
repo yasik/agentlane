@@ -141,11 +141,11 @@ async def test_normal_tool_executor_retains_guest_results_and_events(
         def on_end(_: ToolCall, result: object) -> None:
             completed.append(result)
 
-        messages = await ToolExecutor().execute(
-            tool_calls=[call],
-            tools=Tools(tools=tuple(d.tool for d in definitions)),
-            on_tool_end=on_end,
+        executor = ToolExecutor(on_tool_end=on_end)
+        await executor.execute(
+            [call], tools=Tools(tools=tuple(d.tool for d in definitions))
         )
+        messages = executor.take_results()
         assert messages[0]["tool_call_id"] == "test-call"
         assert "code 3" in messages[0]["content"]
         assert len(completed) == 1

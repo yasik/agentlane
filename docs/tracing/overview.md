@@ -33,7 +33,7 @@ point or continue into the next round. Use the tool call ID to match a tool
 span to a specific call in the model response.
 
 `ToolExecutor` uses the active model's `ModelTracing` mode when the harness
-runs tools. `ModelTracing.ENABLED_WITHOUT_DATA` records function spans with
+runs tools and helper agents. `ModelTracing.ENABLED_WITHOUT_DATA` records function spans with
 the tool name and timing, and leaves their input and output fields empty.
 
 ## Getting Started

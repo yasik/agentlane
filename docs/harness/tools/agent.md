@@ -133,3 +133,6 @@ To get the full exception and the helper's run state, use the
 
 If the arguments of a call are invalid, no helper starts. The model gets the
 validation error and can correct the call.
+
+If the harness cannot start a helper, for example because its setup raises, the model gets
+the generic failure of [a tool that raises](../../models/overview.md#tool-exceptions).

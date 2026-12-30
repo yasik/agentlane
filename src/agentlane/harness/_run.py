@@ -200,17 +200,13 @@ class RunState:
             shim_state=self.shim_state.copy(),
         )
 
-    def hand_off(
-        self, instructions: RunInstructions, items: Sequence[RunHistoryItem]
-    ) -> Self:
+    def hand_off(self, instructions: RunInstructions) -> Self:
         """Return a working state for the agent that takes over the conversation.
 
-        The new state has the instructions of that agent, and the items after the
-        history of this state. This state does not change.
+        The new state has the instructions of that agent. This state does not change.
         """
         state = self.branch()
         state.instructions = instructions
-        state.append_history_items(items)
 
         return state
 

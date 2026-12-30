@@ -677,12 +677,13 @@ async def test_owner_cancellation_during_observer_join_is_not_suppressed() -> No
     calls: list[str] = []
     token = _ObserverJoinToken()
     shim = _AwaitObserverShim(calls, token)
-    model = SequenceModel([make_assistant_response("must not run")])
+    model = SequenceModel([make_assistant_response("done")])
     agent = DefaultAgent(
         descriptor=AgentDescriptor(name="fixture", model=model, shims=(shim,))
     )
     task = asyncio.create_task(agent.run("test", cancellation_token=token))
     try:
+        # The run joins its observer after the last turn.
         await asyncio.wait_for(token.joining.wait(), 1)
         owner = shim.tasks[0]
         assert owner is not None
@@ -692,6 +693,5 @@ async def test_owner_cancellation_during_observer_join_is_not_suppressed() -> No
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert calls == ["observer:start", "observer:end"]
-    assert not model.calls
+    assert calls == ["observer:start", "observer:prepare", "observer:end"]
     await _assert_no_task_leaks(before)

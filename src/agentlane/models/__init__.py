@@ -81,6 +81,7 @@ from ._tool import (
     as_tool,
 )
 from ._tool_executor import ToolExecutor
+from ._tool_ledger import ClosedToolCalls, ToolCallLedger, ToolCallResult
 from ._tool_output_adapter import ChatCompletionsOutputAdapter, ToolOutputAdapter
 from ._tool_result import (
     PlanStepState,
@@ -168,6 +169,9 @@ __all__ = [
     "wait_with_retry_after",
     "is_retryable_by_status_code",
     "DEFAULT_RETRY_STATUS_CODES",
+    "ClosedToolCalls",
+    "ToolCallLedger",
+    "ToolCallResult",
     "ToolExecutor",
     "ToolError",
     "ToolFailure",

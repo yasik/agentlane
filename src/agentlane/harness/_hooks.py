@@ -55,8 +55,8 @@ class RunnerHooks:
         Args:
             task: Harness task or agent whose run failed.
             state: Working run state at the failure. It holds the messages and
-                responses that the run produced before the error. The tool
-                calls of an unfinished round have an error as their result.
+                responses that the run produced before the error. Each tool
+                call that did not finish has a note as its result.
                 It is the state in `AgentRunError.state`, and the harness
                 does not change it after the hooks return. A hook can keep
                 it. To change it, call `branch()`.

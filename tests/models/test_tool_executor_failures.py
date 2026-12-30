@@ -8,7 +8,13 @@ from typing import Any
 
 import pytest
 
-from agentlane.models import Tool, ToolCall, ToolExecutor, ToolFailure, Tools
+from agentlane.models import (
+    Tool,
+    ToolCall,
+    ToolExecutor,
+    ToolFailure,
+    Tools,
+)
 
 
 def _call(name: str, call_id: str = "call_1", arguments: str = "{}") -> ToolCall:
@@ -27,13 +33,14 @@ async def _execute(
 ) -> tuple[list[str], list[tuple[str, object]]]:
     """Return the message contents and the tool-end events of one batch."""
     ended: list[tuple[str, object]] = []
-    messages = await ToolExecutor().execute(
-        tool_calls=calls,
-        tools=Tools(tools=tools, parallel_tool_calls=True, **policy),
-        on_tool_end=lambda call, result: ended.append((call.id, result)),
+    executor = ToolExecutor(
+        on_tool_end=lambda call, result: ended.append((call.id, result))
+    )
+    await executor.execute(
+        calls, tools=Tools(tools=tools, parallel_tool_calls=True, **policy)
     )
 
-    return [message["content"] for message in messages], ended
+    return [message["content"] for message in executor.take_results()], ended
 
 
 @pytest.mark.asyncio
@@ -160,12 +167,15 @@ async def test_callback_error_cancels_sibling_before_raising() -> None:
     def fail_on_end(call: ToolCall, result: object) -> None:
         raise RuntimeError(f"hook failed for {call.id}: {result}")
 
+    executor = ToolExecutor(on_tool_end=fail_on_end)
     with pytest.raises(RuntimeError, match="hook failed for a"):
-        await ToolExecutor().execute(
-            tool_calls=[_call("fast", "a"), _call("slow", "b")],
+        await executor.execute(
+            [_call("fast", "a"), _call("slow", "b")],
             tools=Tools(tools=[fast, slow], parallel_tool_calls=True),
-            on_tool_end=fail_on_end,
         )
+
+    # The ledger keeps the output of the call whose callback failed.
+    assert [message["content"] for message in executor.take_results()] == ["ok"]
 
     assert cleaned_up
 

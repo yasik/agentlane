@@ -176,6 +176,31 @@ position of a parallel batch, so tool results always keep the call order. Only
 `Tools.tool_call_timeout` causes a retry. A `TimeoutError` that the tool raises
 itself is a tool failure.
 
+`Tools.tool_call_timeout` does not stop a helper agent. Pass `timeout_exempt` to
+`ToolExecutor.execute(...)` when a standalone batch includes tools that manage their own
+deadlines.
+
+### Run tools without the harness
+
+[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py) runs tool calls and
+tracks them in a [`ToolCallLedger`](../../src/agentlane/models/_tool_ledger.py). Use one
+executor for one run of your model loop:
+
+```python
+executor = ToolExecutor(on_tool_end=on_tool_end)
+
+# After each model response, add its message to `messages`. Then run its calls.
+executor.ledger.add_calls(tool_calls)
+await executor.execute(executor.ledger.not_started(), tools=tools)
+messages.extend(executor.take_results())
+```
+
+`take_results()` drains the finished results in the order of the calls and formats them
+with the executor's [`ToolOutputAdapter`](../../src/agentlane/models/_tool_output_adapter.py).
+If `execute` raises, for example because a callback fails, call `executor.ledger.close()`
+to drain the remaining open calls with an interruption note for each unfinished call, and
+format each `ToolCallResult` with `result.to_message(adapter)`.
+
 ### Sync and async tools
 
 The event loop is one thread that runs all async work in turn. Choose the
@@ -399,10 +424,10 @@ HTTP streaming or WebSocket runs. The harness dispatches a call after the SDK
 reports a complete output item, reserves its budget, and retains its call ID
 and handler. Ready results continue through the same model loop. Tools use
 the existing hooks, timeouts, authorization, and cleanup. Async calls disable
-timeout retries; a repeated call ID does not execute twice. Cancellation
-stops and joins pending calls before shim cleanup. A handoff fails while async
-results are pending. Pending work is local to the run and cannot resume from
-a saved snapshot.
+timeout retries. A repeated call ID does not execute twice while the call is
+open. Cancellation stops and joins pending calls before shim cleanup. A handoff
+fails while async results are pending. Pending work is local to the run and
+cannot resume from a saved snapshot.
 
 WebSocket mode uses harness runs or `stream_response(...)` inside
 `async with model.open_run() as active_model`. Direct `get_response(...)`

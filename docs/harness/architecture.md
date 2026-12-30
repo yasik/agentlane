@@ -100,7 +100,7 @@ Application / caller
        v                           v
 +--------------+          +-------------------+
 | ToolExecutor |          | runtime messaging |
-| local tools  |          | delegated agents  |
+| tool calls   |--------->| delegated agents  |
 +--------------+          +-------------------+
 ```
 

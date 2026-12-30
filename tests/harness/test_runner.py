@@ -626,6 +626,46 @@ def test_runner_records_each_model_round_under_the_agent_span(streaming: bool) -
     assert next_tool.parent_id == next_model.span_id
 
 
+def test_call_of_a_helper_agent_has_a_tool_span() -> None:
+    async def scenario() -> None:
+        helper = AgentDescriptor(
+            name="helper",
+            model=_SequenceModel(
+                [make_assistant_response("found")], tracing=ModelTracing.ENABLED
+            ),
+        )
+        call = _make_tool_call(tool_id="call_1", name="helper", arguments="{}")
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="caller",
+                model=_SequenceModel(
+                    [
+                        make_assistant_response(None, tool_calls=[call]),
+                        make_assistant_response("done"),
+                    ],
+                    tracing=ModelTracing.ENABLED,
+                ),
+                tools=Tools(tools=[helper.as_tool()]),
+            )
+        )
+        with trace("helper"):
+            await agent.run("work")
+
+    recorder = _CollectingTracingProcessor()
+    provider = DefaultTraceProvider()
+    provider.register_processor(recorder)
+    set_trace_provider(provider)
+    try:
+        asyncio.run(scenario())
+    finally:
+        set_trace_provider(DefaultTraceProvider())
+
+    [call_span] = [span for span in recorder.spans if span.span_data.type == "function"]
+
+    assert call_span.span_data.tool_call_id == "call_1"
+    assert call_span.span_data.output == "found"
+
+
 def test_runner_tool_spans_absent_when_model_tracing_disabled() -> None:
     """With the model's tracing DISABLED, tool calls produce no function spans."""
     recorder = _run_echo_tool_call(ModelTracing.DISABLED)
@@ -2156,7 +2196,7 @@ def test_runner_rejects_mixed_handoff_and_other_tool_calls() -> None:
 
         with pytest.raises(
             ModelBehaviorError,
-            match="First-class handoff must be the only tool call in the turn.",
+            match="First-class handoff must be the only open tool call.",
         ):
             await runner.run(agent, state)
 

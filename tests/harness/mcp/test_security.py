@@ -34,7 +34,7 @@ from agentlane.harness.mcp._result import render_mcp_result
 from agentlane.harness.mcp._sdk import exception_kind
 from agentlane.harness.mcp._validation import validate_redirect
 from agentlane.messaging import AgentId
-from agentlane.models import ModelTracing, ToolExecutor, ToolFailure, Tools
+from agentlane.models import ToolExecutor, ToolFailure, Tools
 from agentlane.runtime import CancellationToken
 
 from ..tools_test_utils import (
@@ -631,7 +631,7 @@ async def test_sdk_logs_obey_boundary_without_affecting_unrelated_logs(
         )
         tools = await lease.tools()
         await ToolExecutor().execute(
-            tool_calls=[
+            [
                 make_tool_call(
                     tool_id="safe-call",
                     name="security__echo",
@@ -639,7 +639,6 @@ async def test_sdk_logs_obey_boundary_without_affecting_unrelated_logs(
                 )
             ],
             tools=Tools(tools=tools),
-            tracing=ModelTracing.DISABLED,
         )
         await lease.release()
     logging.getLogger("mcp.client.streamable_http").debug("unrelated-client-message")

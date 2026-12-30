@@ -619,10 +619,11 @@ def test_bash_tool_executes_through_tool_executor() -> None:
     async def scenario() -> list[dict[str, Any]]:
         definition = bash_tool()
         executor = ToolExecutor()
-        return await executor.execute(
-            tool_calls=[_make_bash_tool_call("printf 'executor\\n'")],
+        await executor.execute(
+            [_make_bash_tool_call("printf 'executor\\n'")],
             tools=Tools(tools=[definition.tool]),
         )
+        return executor.take_results()
 
     messages = asyncio.run(scenario())
 

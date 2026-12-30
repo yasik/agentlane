@@ -140,11 +140,12 @@ def test_hand_off_gives_the_conversation_to_an_agent_with_its_instructions() -> 
         turn_count=1,
     )
 
-    target = state.hand_off("Child", ["transferred", "go on"])
+    target = state.hand_off("Child")
+    target.append_history_items(["go on"])
     target.shim_state["skills"].append("review")
 
     assert target.instructions == "Child"
-    assert target.history == ["task", "transferred", "go on"]
+    assert target.history == ["task", "go on"]
     assert (target.responses, target.turn_count) == (state.responses, 1)
 
     # The parent keeps its own conversation until it adopts the result.

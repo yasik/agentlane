@@ -214,7 +214,8 @@ Each emitted item is a `RunEvent`, a union tagged by `RunEventKind`:
 `turn_prepared` after it writes a prepared turn to the run state, so a turn whose
 preparation fails has no such event. The snapshot
 itself is compact (`turn_count`, `history_length`, `response_count`, and a copy
-of `shim_state`) rather than the full working state.
+of `shim_state`) rather than the full working state. A tool round that the token
+stops has no `tool_round_end` event.
 
 Working history contains the
 [ephemeral messages](../models/overview.md#ephemeral-context) of the run, so
@@ -318,7 +319,8 @@ blocking call in a worker thread is the exception; see
 
 After the response, the token does not interrupt the tools or the child agents of
 the turn. They get the token and stop by themselves, so the run keeps the results
-that they return. A tool that ignores the token delays the end of the run. The
+that they return. A tool that ignores the token delays the end of the run. If the
+turn has no parallel tool calls, the run does not start its other calls. The
 exception is an [async tool](../models/overview.md#steering-and-async-tools): the run
 cancels an async tool that is still active.
 
@@ -429,20 +431,24 @@ raw message dictionaries itself.
 
 When the model returns tool calls, the runner appends that assistant turn to the
 working history, executes the tool calls, appends tool results, and asks the
-model again.
+model again. If the run fails, each call of the run that has no result gets a note as
+its result, because models reject a conversation that has a call without a result.
 
-Ordinary executable tools run through
-[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py). The runner also
-enforces tool visibility and loop-safety limits so a run cannot keep requesting
-the same tools forever.
+Each run has one
+[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py) and one
+[`ToolCallLedger`](../../src/agentlane/models/_tool_ledger.py). The executor runs the
+tools and the helper agents, and records each start and result in the ledger. The
+runner then moves the results from the ledger to the history. A handoff does not use
+the executor, because the run ends with the result of the next agent.
 
-For each ordinary executable tool call, the runner also builds an explicit
-`ToolExecutionContext` containing the run id, agent name, and model tool-call
-id. `ToolExecutor` passes that context to the tool handler; permission policies
+The runner also enforces tool visibility and loop-safety limits so a run cannot keep
+requesting the same tools forever.
+
+The runner gives the executor one `ToolExecutionContext` with the run id and the agent
+name. The executor adds the model tool-call id and passes the context to the tool
+handler, so each handler receives the context of its own call. Permission policies
 and approval callbacks can use it for audit or UI correlation without relying
-on hidden process-local state. The executor accepts these contexts as a mapping
-keyed by model tool-call id because one model response can contain multiple
-tool calls. The tool handler receives only its own single context.
+on hidden process-local state.
 
 ### Live Run-State View
 
@@ -562,8 +568,8 @@ run events on `is_root`.
 When a run raises, including a cancelled run, the harness calls
 `on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
 `state` is the run's working state at the failure: the messages and responses
-that the run produced before the error. Each tool call that did not finish has an
-error as its result, so a later run can continue the state. The state is the one in
+that the run produced before the error. Each tool call that did not finish has a
+note as its result, so a later run can continue the state. The state is the one in
 `AgentRunError.state`. The harness does not change it after the hooks return, so a hook
 can keep it. To change it, call `state.branch()`. To continue a failed `DefaultAgent` run, you do not need a
 hook; see [Failed runs](./default-agents.md#failed-runs). A failed delegated run

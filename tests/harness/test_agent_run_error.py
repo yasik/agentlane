@@ -10,6 +10,7 @@ from typing import Any, Literal, cast
 import pytest
 
 from agentlane.harness import (
+    Agent,
     AgentDescriptor,
     AgentRunError,
     AgentSnapshot,
@@ -417,18 +418,15 @@ async def test_broken_stream_answers_an_older_call_before_its_own_calls() -> Non
 
 
 @pytest.mark.asyncio
-async def test_message_without_a_call_id_answers_no_tool_call() -> None:
-    """A provider can use each text as a call ID, also the text `None`."""
-    call = make_tool_call(tool_id="None", name="echo", arguments='{"text":"x"}')
-    unanswered = make_assistant_response(None, tool_calls=[call])
+async def test_failed_run_does_not_answer_a_call_of_its_input() -> None:
+    """The run did not start this call, so it does not know what the tool did."""
+    unanswered = _call("echo")
     agent = _agent(_model("run", ConnectionError("provider down")))
 
     with pytest.raises(AgentRunError) as caught:
-        await agent.run([unanswered, {"role": "user", "content": "go"}])
+        await agent.run([unanswered, "go"])
 
-    result = caught.value.state.history[-1]
-    assert isinstance(result, dict) and result["tool_call_id"] == "None"
-    assert _MISSING in str(result["content"])
+    assert caught.value.state.history == [unanswered, "go"]
 
 
 @pytest.mark.asyncio
@@ -509,9 +507,16 @@ async def test_model_corrects_invalid_handoff_arguments() -> None:
         )
     )
 
-    result = await agent.run("work")
+    stream = await agent.run_events("work")
+    boundaries = [
+        event.boundary
+        async for event in stream
+        if isinstance(event, RunStateSnapshotEvent)
+    ]
+    result = await stream.result()
 
     assert result.final_output == "paid"
+    assert boundaries.count(RunStateSnapshotBoundary.TOOL_ROUND_END) == 1
     assert model.calls[1][-1]["tool_call_id"] == "bad"
     assert "Invalid arguments" in str(model.calls[1][-1]["content"])
 
@@ -1000,7 +1005,35 @@ async def test_rejected_response_starts_no_tool() -> None:
 
     with pytest.raises(AgentRunError, match="assistant message") as caught:
         await _run(agent, "work", "run")
+
+    # The responses show what the model returned.
     assert caught.value.state.history == ["work"]
+    assert caught.value.state.responses == [rejected]
+
+
+@pytest.mark.asyncio
+async def test_round_with_an_unknown_tool_starts_no_tool() -> None:
+    """The check also works if two tools have the same name."""
+    started: list[ToolCall] = []
+
+    class StartLog(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: ToolCall) -> None:
+            del task
+            started.append(tool_call)
+
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=_model("run", _call("echo", "other")),
+            tools=Tools(tools=[echo_tool("echo"), echo_tool("echo")]),
+        ),
+        hooks=StartLog(),
+    )
+
+    with pytest.raises(AgentRunError, match="unknown tool"):
+        await agent.run("work")
+
+    assert not started
 
 
 @pytest.mark.asyncio
@@ -1229,7 +1262,8 @@ async def test_failed_preparation_keeps_the_state_of_a_finished_tool() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_turn_keeps_the_delivered_steering_input() -> None:
+@pytest.mark.parametrize("fails_in", ["stream", "hook", "response"])
+async def test_failed_turn_keeps_the_delivered_steering_input(fails_in: str) -> None:
     """The provider already gave this input to the model."""
     steering: MessageDict = {"role": "user", "content": "Go to Kyoto."}
 
@@ -1240,22 +1274,29 @@ async def test_failed_turn_keeps_the_delivered_steering_input() -> None:
             del messages, args, kwargs
             yield ModelStreamEvent(
                 kind=ModelStreamEventKind.COMPLETED,
-                response=make_assistant_response("answer"),
+                response=answer,
                 continuation="automatic",
                 input_messages=[steering],
             )
+            if fails_in == "stream":
+                raise ConnectionError("no telemetry")
 
     class FailingHook(RunnerHooks):
         async def on_llm_end(self, task: Task, response: ModelResponse) -> None:
             del task, response
             raise ConnectionError("no telemetry")
 
+    answer = make_assistant_response("answer")
+    if fails_in == "response":
+        answer.choices.clear()
     agent = _agent(SteeredModel([]), hooks=FailingHook())
 
-    with pytest.raises(AgentRunError, match="no telemetry") as caught:
+    with pytest.raises(AgentRunError) as caught:
         await _run(agent, "work", "stream")
 
-    assert caught.value.state.history == ["work", steering]
+    # The conversation gets only a valid response, after the end of its stream.
+    saved = [answer] if fails_in == "hook" else []
+    assert caught.value.state.history == ["work", *saved, steering]
 
 
 @pytest.mark.asyncio
@@ -1568,14 +1609,286 @@ async def test_cancellation_in_on_llm_end_keeps_the_response() -> None:
             await asyncio.sleep(0.01)
 
     token = CancellationToken()
-    model = _model("run", _call("echo"), make_assistant_response("must not run"))
+    response = _call("echo")
+    model = _model("run", response, make_assistant_response("must not run"))
     agent = _agent(model, hooks=CancellingHook())
 
     with pytest.raises(AgentRunError) as caught:
         await _run(agent, "work", token=token)
 
-    assert len(caught.value.state.responses) == 1
+    # The run does not start the tool of the response.
     assert len(model.calls) == 1
+    _, saved, result = caught.value.state.history
+    assert saved is response
+    assert _MISSING in str(result)
+
+
+@pytest.mark.asyncio
+async def test_stopped_run_starts_no_other_call_of_a_sequential_round() -> None:
+    async def cancel(
+        args: EchoArgs, cancellation_token: CancellationToken, context: object
+    ) -> str:
+        del cancellation_token, context
+        started.append(args.text)
+        token.cancel()
+        return "partial"
+
+    started: list[str] = []
+    token = CancellationToken()
+    tool = Tool[EchoArgs, str](
+        name="cancel", description="Cancel.", args_model=EchoArgs, handler=cancel
+    )
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=_model("events", _call("cancel", "cancel")),
+            tools=Tools(tools=[tool], parallel_tool_calls=False),
+        )
+    )
+
+    boundaries: list[RunStateSnapshotBoundary] = []
+    stream = await agent.run_events("work", cancellation_token=token)
+    with pytest.raises(AgentRunError) as caught:
+        async for event in stream:
+            if isinstance(event, RunStateSnapshotEvent):
+                boundaries.append(event.boundary)
+
+    assert RunStateSnapshotBoundary.TOOL_ROUND_END not in boundaries
+    first, second = cast(list[MessageDict], caught.value.state.history[-2:])
+    assert len(started) == 1
+    assert first["content"] == "partial"
+    assert _MISSING in str(second["content"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep", [0, 1])
+async def test_shim_that_removes_tool_calls_controls_what_runs(keep: int) -> None:
+    class GuardShim(Shim, BoundShim):
+        @property
+        def name(self) -> str:
+            return "guard"
+
+        async def bind(self, context: ShimBindingContext) -> BoundShim:
+            del context
+            return self
+
+        async def on_model_response(
+            self, turn: PreparedTurn, response: ModelResponse
+        ) -> None:
+            del turn
+            message = response.choices[0].message
+            message.tool_calls = (message.tool_calls or [])[:keep] or None
+
+    model = _model("run", _call("echo", "echo"), make_assistant_response("done"))
+
+    result = await _run(_agent(model, GuardShim()), "work")
+
+    assert len(model.calls) == 1 + keep
+    assert result.run_state is not None
+    results = [
+        item["tool_call_id"]
+        for item in result.run_state.history
+        if isinstance(item, dict)
+    ]
+    assert results == ["call-0"][:keep]
+
+
+@pytest.mark.asyncio
+async def test_handoff_fails_while_a_background_call_is_open() -> None:
+    class BackgroundCallModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            yield ModelStreamEvent(
+                kind=ModelStreamEventKind.PROVIDER,
+                async_tool_call=make_tool_call(
+                    tool_id="background", name="echo", arguments='{"text":"x"}'
+                ),
+            )
+            async for event in super().stream_response(messages, *args, **kwargs):
+                yield event
+
+    model = BackgroundCallModel([_call("target")])
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=model,
+            tools=Tools(tools=[echo_tool("echo")]),
+            handoffs=(AgentDescriptor(name="target", model=model),),
+        )
+    )
+
+    with pytest.raises(AgentRunError, match="only open tool call"):
+        await _run(agent, "work", "stream")
+
+    assert len(model.calls) == 1
+
+
+class _BrokenShim(Shim, BoundShim):
+    """Fail while the harness prepares a child agent."""
+
+    @property
+    def name(self) -> str:
+        return "broken"
+
+    async def bind(self, context: ShimBindingContext) -> BoundShim:
+        del context
+        return self
+
+    def inherit_tools(self, names: frozenset[str]) -> tuple[()]:
+        raise ConnectionError("no catalog")
+
+
+@pytest.mark.asyncio
+async def test_failed_setup_of_a_handoff_leaves_no_call_without_a_result() -> None:
+    target = AgentDescriptor(name="target", model=_model("run"))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=_model("run", _call("target")),
+            tools=Tools(tools=[echo_tool("echo")]),
+            handoffs=(target,),
+            shims=(_BrokenShim(),),
+        )
+    )
+
+    with pytest.raises(AgentRunError, match="no catalog") as caught:
+        await agent.run("work")
+
+    result = caught.value.state.history[-1]
+    assert isinstance(result, dict) and result["tool_call_id"] == "call-0"
+    assert _MISSING in str(result["content"])
+
+
+@pytest.mark.asyncio
+async def test_failed_setup_of_a_helper_is_a_tool_failure() -> None:
+    """The model gets the failure of a helper, as of all other tools."""
+    helper = AgentDescriptor(name="helper", model=_model("run"))
+    model = _model("run", _call("helper"), make_assistant_response("done"))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=model,
+            tools=Tools(tools=[helper.as_tool()]),
+            shims=(_BrokenShim(),),
+        )
+    )
+
+    result = await agent.run("work")
+
+    assert result.final_output == "done"
+    assert _contents(model.calls[1])[-1] == ("tool", "Error: Tool 'helper' failed.")
+
+
+@pytest.mark.asyncio
+async def test_tool_timeout_does_not_stop_a_helper() -> None:
+    class SlowModel(SequenceModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            await asyncio.sleep(0.05)
+            return await super().get_response(*args, **kwargs)
+
+    helper = AgentDescriptor(
+        name="helper", model=SlowModel([make_assistant_response("found")])
+    )
+    model = _model("run", _call("helper"), make_assistant_response("done"))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=model,
+            tools=Tools(tools=[helper.as_tool()], tool_call_timeout=0.01),
+        )
+    )
+
+    await agent.run("work")
+
+    assert _contents(model.calls[1])[-1] == ("tool", "found")
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_does_not_interrupt_the_cleanup_of_a_helper() -> None:
+    """The stop gets to the helper with its token and through its caller."""
+
+    class SlowCleanup(RunnerHooks):
+        async def on_agent_error(
+            self, task: Task, state: RunState, error: BaseException
+        ) -> None:
+            del state, error
+            await asyncio.sleep(0.01)
+            assert isinstance(task, Agent)
+            cleaned.append(task.name)
+
+    class WaitingModel(SequenceModel):
+        async def get_response(self, *args: Any, **kwargs: Any) -> ModelResponse:
+            del args, kwargs
+            started.set()
+            await asyncio.Event().wait()
+            raise AssertionError
+
+    cleaned: list[str] = []
+    started = asyncio.Event()
+    helper = AgentDescriptor(name="helper", model=WaitingModel([]))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker",
+            model=_model("run", _call("helper")),
+            tools=Tools(tools=[helper.as_tool()]),
+        ),
+        hooks=SlowCleanup(),
+    )
+
+    running = asyncio.create_task(agent.run("work"))
+    await asyncio.wait_for(started.wait(), 1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await asyncio.sleep(0.05)
+
+    assert cleaned == ["helper", "worker"]
+
+
+@pytest.mark.asyncio
+async def test_closed_stream_does_not_interrupt_the_cleanup_of_a_background_call() -> (
+    None
+):
+    class BackgroundCallModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            del messages, args, kwargs
+            yield ModelStreamEvent(
+                kind=ModelStreamEventKind.PROVIDER, async_tool_call=call
+            )
+            await asyncio.Event().wait()
+
+    async def write(
+        args: EchoArgs, cancellation_token: CancellationToken, context: object
+    ) -> str:
+        del args, cancellation_token, context
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.01)
+            cleaned.set()
+        return "written"
+
+    started, cleaned = asyncio.Event(), asyncio.Event()
+    call = make_tool_call(tool_id="call", name="write", arguments='{"text":"x"}')
+    tool = Tool[EchoArgs, str](
+        name="write", description="Write.", args_model=EchoArgs, handler=write
+    )
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="worker", model=BackgroundCallModel([]), tools=Tools(tools=[tool])
+        )
+    )
+
+    stream = await agent.run_stream("work")
+    async with stream:
+        await anext(stream)
+        await asyncio.wait_for(started.wait(), 1)
+
+    await asyncio.wait_for(cleaned.wait(), 1)
 
 
 @pytest.mark.asyncio
@@ -1694,6 +2007,71 @@ async def test_interim_answer_does_not_end_a_run_with_an_active_async_tool() -> 
 
     assert result.final_output == "ready"
     assert ("tool", "slow") in _contents(model.calls[3])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("continuation", "required", "message"),
+    [
+        ("explicit", ("call-0", "unknown"), "unknown tool result"),
+        ("automatic", (), "skipped required tool results"),
+    ],
+)
+async def test_continuation_without_the_results_of_the_run_fails(
+    continuation: Literal["automatic", "explicit"],
+    required: tuple[str, ...],
+    message: str,
+) -> None:
+    class SteeredModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            async for event in super().stream_response(messages, *args, **kwargs):
+                event.continuation = continuation
+                event.required_tool_call_ids = required
+                yield event
+
+    model = SteeredModel([_call("echo"), make_assistant_response("must not run")])
+
+    with pytest.raises(AgentRunError, match=message):
+        await _run(_agent(model), "work", "stream")
+
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_round_waits_for_a_required_background_call() -> None:
+    """The model needs both results before it can continue."""
+
+    class BackgroundCallModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            if not self.calls:
+                yield ModelStreamEvent(
+                    kind=ModelStreamEventKind.PROVIDER, async_tool_call=slow
+                )
+            async for event in super().stream_response(messages, *args, **kwargs):
+                if len(self.calls) == 1:
+                    event.required_tool_call_ids = ("slow",)
+                yield event
+
+    class SlowCall(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: ToolCall) -> None:
+            del task
+            if tool_call.id == "slow":
+                await asyncio.sleep(0.05)
+
+    slow, fast = (
+        make_tool_call(tool_id=name, name="echo", arguments=f'{{"text":"{name}"}}')
+        for name in ("slow", "fast")
+    )
+    response = make_assistant_response(None, tool_calls=[slow, fast])
+    model = BackgroundCallModel([response, make_assistant_response("done")])
+
+    await _run(_agent(model, hooks=SlowCall()), "work", "stream")
+
+    assert _contents(model.calls[1])[2:] == [("tool", "slow"), ("tool", "fast")]
 
 
 @pytest.mark.asyncio
@@ -1904,6 +2282,26 @@ async def test_handoff_that_did_not_start_keeps_its_task() -> None:
     history = caught.value.state.history
     assert len(history) == 4
     assert (history[0], history[-1]) == ("work", "go")
+
+
+@pytest.mark.asyncio
+async def test_input_of_a_broken_response_is_in_the_state_one_time() -> None:
+    steering: MessageDict = {"role": "user", "content": "Go to Kyoto."}
+
+    class SteeredModel(StreamingSequenceModel):
+        async def stream_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> AsyncIterator[ModelStreamEvent]:
+            del messages, args, kwargs
+            yield ModelStreamEvent(
+                kind=ModelStreamEventKind.PROVIDER, input_messages=[steering]
+            )
+            raise ConnectionError("provider down")
+
+    with pytest.raises(AgentRunError, match="provider down") as caught:
+        await _run(_agent(SteeredModel([])), "work", "stream")
+
+    assert caught.value.state.history == ["work", steering]
 
 
 @pytest.mark.asyncio
