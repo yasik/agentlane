@@ -1,13 +1,15 @@
 """Public configuration and authorization contracts for MCP tools."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from math import isfinite
 from types import MappingProxyType
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, Self, cast, runtime_checkable
 
+from ._errors import MCPDiscoveryError
+from ._redaction import contains_secret_key, redact_known_secrets
 from ._validation import validate_http_url
 
 
@@ -31,6 +33,28 @@ class MCPRemoteTool:
     name: str
     description: str | None
     input_schema: dict[str, Any]
+
+    def redacted(self, secrets: Collection[str]) -> Self:
+        """Return this tool with no secret in its description or schema.
+
+        Raises:
+            MCPDiscoveryError: If a tool or schema name contains a secret. A
+                changed name would change the call.
+        """
+        if any(secret in self.name for secret in secrets) or contains_secret_key(
+            self.input_schema, secrets
+        ):
+            raise MCPDiscoveryError("MCP tool schema contains a credential in a name.")
+
+        return replace(
+            self,
+            description=cast(
+                str | None, redact_known_secrets(self.description, secrets)
+            ),
+            input_schema=cast(
+                dict[str, Any], redact_known_secrets(self.input_schema, secrets)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)

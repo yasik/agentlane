@@ -2,12 +2,14 @@
 
 import asyncio
 import os
+import time
+from collections.abc import Coroutine
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 from ._auth import MCPAuthorizationState, product_bearer_auth, record_http_failure
-from ._constants import STARTUP_CANCELLED
+from ._constants import AUTHORIZATION_CHANGED_DURING_DISCOVERY, STARTUP_CANCELLED
 from ._errors import (
     MCPAuthorizationError,
     MCPDependencyError,
@@ -21,7 +23,6 @@ from ._sdk import (
     MCPShutdownScope,
     exception_kind,
     load_mcp_dependencies,
-    shutdown_scope,
 )
 from ._types import (
     MCPAuthorizationContext,
@@ -34,218 +35,323 @@ from ._validation import validate_redirect
 
 @dataclass(slots=True)
 class MCPConnection:
+    """One transport generation, opened and closed by a single owner task.
+
+    A connection starts, becomes ready, and closes one time. A failed connection
+    accepts no new work, and the pool opens a new one in its place.
+    """
+
     server: MCPServer
     lifecycle_context: MCPAuthorizationContext
     """Full context of the lease that opened this transport generation."""
-    ready: asyncio.Future[None]
-    authorization: MCPAuthorizationState = field(default_factory=MCPAuthorizationState)
-    client: MCPClientProtocol | None = None
-    protocol_version: str | None = None
-    secrets: set[str] = field(default_factory=set[str], repr=False)
-    owner_task: asyncio.Task[None] | None = None
-    close_task: asyncio.Task[None] | None = None
-    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
-    catalog: MCPCatalog | None = None
-    catalog_revision: int = 0
-    catalog_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    active_calls: set[asyncio.Task[object]] = field(
-        default_factory=set[asyncio.Task[object]]
-    )
+
+    authorization: MCPAuthorizationState
     shutdown_timeout_seconds: float = 10.0
-    failed: bool = False
-    closing: bool = False
+    catalog_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    """Held by the one lease that discovers the shared catalog."""
+
+    _client: MCPClientProtocol | None = field(default=None, init=False)
+    _protocol_version: str | None = field(default=None, init=False)
+    _ready: asyncio.Future[None] = field(
+        default_factory=lambda: asyncio.get_running_loop().create_future(), init=False
+    )
+    _owner_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _close_task: asyncio.Task[None] | None = field(default=None, init=False)
+    _stop_event: asyncio.Event = field(default_factory=asyncio.Event, init=False)
+    _catalog: MCPCatalog | None = field(default=None, init=False)
+    _catalog_revision: int = field(default=0, init=False)
+    _active_calls: set[asyncio.Task[Any]] = field(
+        default_factory=set[asyncio.Task[Any]], init=False
+    )
+    _failed: bool = field(default=False, init=False)
+    _closing: bool = field(default=False, init=False)
+
+    @property
+    def protocol_version(self) -> str | None:
+        """Protocol version that the server selected at startup."""
+        return self._protocol_version
+
+    @property
+    def owner_task(self) -> asyncio.Task[None] | None:
+        """Task that enters and exits every SDK context."""
+        return self._owner_task
+
+    @property
+    def catalog_revision(self) -> int:
+        """Number of tool changes that the server reported until now."""
+        return self._catalog_revision
+
+    @property
+    def failed(self) -> bool:
+        """Whether the transport failed."""
+        return self._failed
+
+    @property
+    def closing(self) -> bool:
+        """Whether shutdown started; it does not go back."""
+        return self._closing
+
+    @property
+    def startup_finished(self) -> bool:
+        """Whether startup ended, with an open client or with an error."""
+        return self._ready.done()
+
+    @property
+    def is_usable(self) -> bool:
+        """Whether this connection can still serve a lease after its startup."""
+        return not (
+            self._failed
+            or self._closing
+            or (self._owner_task is not None and self._owner_task.done())
+        )
 
     def get_client(self) -> MCPClientProtocol:
-        if self.client is None:
+        if self._client is None:
             raise MCPError("MCP connection is not ready.")
-        return self.client
 
+        return self._client
 
-async def run_connection(connection: MCPConnection) -> None:
-    """Keep the cancellation scope outside every task-local SDK context."""
-    try:
-        load_mcp_dependencies()
-        with shutdown_scope() as scope:
-            await _own_connection(connection, scope)
-    except BaseException as exc:
-        connection.failed = True
-        if not connection.ready.done():
-            connection.ready.set_exception(
+    def start(self) -> None:
+        """Start the owner task of this connection."""
+        self._owner_task = asyncio.create_task(
+            self.run(), name=f"agentlane-mcp-{self.server.name}"
+        )
+
+    async def wait_ready(self) -> None:
+        """Wait for startup; a cancelled waiter does not cancel it for others."""
+        await asyncio.shield(self._ready)
+
+    def become_ready(
+        self, client: MCPClientProtocol, protocol_version: str | None
+    ) -> None:
+        """Publish the open client and wake the leases that wait for it."""
+        self._client = client
+        self._protocol_version = protocol_version
+        self._ready.set_result(None)
+
+    def fail(self) -> None:
+        """Stop the use of this transport; the next request opens a new one."""
+        self._failed = True
+
+    def fail_startup(self, error: BaseException) -> None:
+        """Give `error` to the leases that wait, unless startup already ended."""
+        if self._ready.done():
+            return
+
+        self._ready.set_exception(error)
+        # An abandoned acquisition may have no waiter left to retrieve this.
+        self._ready.exception()
+
+    def invalidate_catalog(self) -> None:
+        """Make the next discovery read the tools again."""
+        self._catalog_revision += 1
+
+    def fresh_catalog(self, authorization_generation: int) -> MCPCatalog | None:
+        """Return the shared catalog if it is current for these credentials."""
+        catalog = self._catalog
+        if (
+            catalog is None
+            or self._failed
+            or catalog.revision != self._catalog_revision
+            or catalog.authorization_generation != self.authorization.generation
+            or catalog.authorization_generation != authorization_generation
+            or catalog.expires_at <= time.monotonic()
+        ):
+            return None
+
+        return catalog
+
+    def adopt_catalog(self, catalog: MCPCatalog) -> None:
+        """Share a discovered catalog with every lease of this connection.
+
+        Raises:
+            MCPAuthorizationError: If the credentials changed after its discovery.
+        """
+        if catalog.authorization_generation != self.authorization.generation:
+            raise MCPAuthorizationError(AUTHORIZATION_CHANGED_DURING_DISCOVERY)
+
+        self._catalog = catalog
+
+    def begin_call[ResultT](
+        self, work: Coroutine[Any, Any, ResultT]
+    ) -> asyncio.Task[ResultT]:
+        """Start work that shutdown cancels before it closes the transport."""
+        call = asyncio.create_task(work)
+        self._active_calls.add(call)
+        call.add_done_callback(self._active_calls.discard)
+
+        return call
+
+    async def run(self) -> None:
+        """Keep the cancellation scope outside every task-local SDK context."""
+        try:
+            load_mcp_dependencies()
+            with MCPShutdownScope() as scope:
+                await self._own(scope)
+        except BaseException as exc:
+            self.fail()
+            self.fail_startup(
                 exc
                 if isinstance(exc, MCPDependencyError)
                 else MCPError("MCP connection startup failed.")
             )
-            connection.ready.exception()
-        raise
+            raise
 
-
-async def _own_connection(
-    connection: MCPConnection, shutdown: MCPShutdownScope
-) -> None:
-    """Enter and exit every SDK context in one task, even during cancellation."""
-    listener: asyncio.Task[None] | None = None
-    operation: MCPOperation | None = None
-    stack = AsyncExitStack()
-    try:
-        with mcp_operation(
-            authorization_context=connection.lifecycle_context
-        ) as operation:
-            operation.secrets = connection.secrets
-            async with asyncio.timeout(connection.server.connect_timeout_seconds):
-                sdk = load_mcp_dependencies()
-                server = connection.server
-
-                async def message_handler(message: object) -> None:
-                    if (
-                        getattr(message, "method", None)
-                        == "notifications/tools/list_changed"
-                    ):
-                        connection.catalog_revision += 1
-                    elif (
-                        isinstance(message, Exception)
-                        and exception_kind(message) == MCPFailureKind.TRANSPORT.value
-                    ):
-                        connection.failed = True
-
-                if isinstance(server.transport, MCPStreamableHTTPTransport):
-                    config = server.transport
-                    http_client = await stack.enter_async_context(
-                        sdk.http.AsyncClient(
-                            auth=(
-                                product_bearer_auth(
-                                    sdk.http,
-                                    server,
-                                    connection.lifecycle_context,
-                                    connection.authorization,
-                                )
-                                if server.authorization is not None
-                                else None
-                            ),
-                            timeout=sdk.http.Timeout(
-                                connect=config.connect_timeout_seconds,
-                                read=config.read_timeout_seconds,
-                                write=config.connect_timeout_seconds,
-                                pool=config.connect_timeout_seconds,
-                            ),
-                            trust_env=False,
-                            follow_redirects=True,
-                            event_hooks={
-                                "response": [validate_redirect, record_http_failure]
-                            },
+    async def _own(self, shutdown: MCPShutdownScope) -> None:
+        """Enter and exit every SDK context in one task, even during cancellation."""
+        listener: asyncio.Task[None] | None = None
+        operation: MCPOperation | None = None
+        stack = AsyncExitStack()
+        try:
+            with mcp_operation(
+                authorization_context=self.lifecycle_context
+            ) as operation:
+                async with asyncio.timeout(self.server.connect_timeout_seconds):
+                    sdk = load_mcp_dependencies()
+                    server = self.server
+                    if isinstance(server.transport, MCPStreamableHTTPTransport):
+                        config = server.transport
+                        http_client = await stack.enter_async_context(
+                            sdk.http.AsyncClient(
+                                auth=(
+                                    product_bearer_auth(
+                                        sdk.http,
+                                        server,
+                                        self.lifecycle_context,
+                                        self.authorization,
+                                    )
+                                    if server.authorization is not None
+                                    else None
+                                ),
+                                timeout=sdk.http.Timeout(
+                                    connect=config.connect_timeout_seconds,
+                                    read=config.read_timeout_seconds,
+                                    write=config.connect_timeout_seconds,
+                                    pool=config.connect_timeout_seconds,
+                                ),
+                                trust_env=False,
+                                follow_redirects=True,
+                                event_hooks={
+                                    "response": [validate_redirect, record_http_failure]
+                                },
+                            )
                         )
-                    )
-                    transport = sdk.streamable_http.streamable_http_client(
-                        config.url, http_client=http_client
-                    )
-                else:
-                    transport = sdk.stdio.stdio_client(
-                        sdk.stdio.StdioServerParameters(
-                            command=server.transport.command,
-                            args=list(server.transport.args),
-                            env=(
-                                dict(server.transport.env)
-                                if server.transport.env is not None
-                                else None
+                        transport = sdk.streamable_http.streamable_http_client(
+                            config.url, http_client=http_client
+                        )
+                    else:
+                        transport = sdk.stdio.stdio_client(
+                            sdk.stdio.StdioServerParameters(
+                                command=server.transport.command,
+                                args=list(server.transport.args),
+                                env=(
+                                    dict(server.transport.env)
+                                    if server.transport.env is not None
+                                    else None
+                                ),
+                                cwd=server.transport.cwd,
                             ),
-                            cwd=server.transport.cwd,
-                        ),
-                        errlog=stack.enter_context(open(os.devnull, "w")),
+                            errlog=stack.enter_context(open(os.devnull, "w")),
+                        )
+                    client = sdk.client(
+                        transport, cache=None, message_handler=self._handle_message
                     )
-                client = sdk.client(
-                    transport, cache=None, message_handler=message_handler
+                    sdk_client = await stack.enter_async_context(client)
+
+                listener = asyncio.create_task(
+                    self._listen_for_tool_changes(),
+                    name=f"agentlane-mcp-listen-{server.name}",
                 )
-                sdk_client = await stack.enter_async_context(client)
-                connection.client = cast(MCPClientProtocol, sdk_client)
-                connection.protocol_version = cast(
-                    str | None, sdk_client.session.protocol_version
+                self.become_ready(
+                    cast(MCPClientProtocol, sdk_client),
+                    cast(str | None, sdk_client.session.protocol_version),
                 )
-            listener = asyncio.create_task(
-                _listen_for_tool_changes(connection),
-                name=f"agentlane-mcp-listen-{server.name}",
-            )
-            connection.ready.set_result(None)
-            await connection.stop_event.wait()
-    except BaseException as exc:
-        connection.failed = True
-        if not connection.ready.done():
-            if isinstance(exc, asyncio.CancelledError):
-                connection.ready.set_exception(MCPError(STARTUP_CANCELLED))
-            elif isinstance(exc, MCPDependencyError):
-                connection.ready.set_exception(exc)
-            else:
-                kind = (
-                    operation.failure_kind if operation is not None else None
-                ) or exception_kind(exc)
-                error: Exception
-                if kind == MCPFailureKind.AUTHORIZATION.value:
-                    error = MCPAuthorizationError(
-                        "MCP connection authorization failed."
-                    )
-                elif kind == MCPFailureKind.TIMEOUT.value:
-                    error = TimeoutError("MCP connection timed out.")
-                elif kind == MCPFailureKind.TRANSPORT.value:
-                    error = ConnectionError("MCP connection transport failed.")
-                else:
-                    error = MCPDiscoveryError("MCP connection protocol failed.")
-                connection.ready.set_exception(error)
-            # An abandoned acquisition may have no waiter left to retrieve this.
-            connection.ready.exception()
-    finally:
-        connection.closing = True
-        shutdown.deadline = (
-            asyncio.get_running_loop().time() + connection.shutdown_timeout_seconds
-        )
-        try:
-            if listener is not None:
-                listener.cancel()
-                await asyncio.gather(listener, return_exceptions=True)
-            calls = tuple(connection.active_calls)
-            for call in calls:
-                call.cancel()
-            await asyncio.gather(*calls, return_exceptions=True)
+                await self._stop_event.wait()
+        except BaseException as exc:
+            self.fail()
+            self.fail_startup(_startup_error(exc, operation))
         finally:
-            # A native asyncio timeout defeats the SDK's bounded stdio process
-            # cleanup shield. The outer AnyIO scope cancels HTTP auth on DELETE
-            # but lets the SDK finish bounded process-tree termination first.
-            with mcp_operation(authorization_context=connection.lifecycle_context):
-                await stack.aclose()
+            self._closing = True
+            shutdown.start_deadline(self.shutdown_timeout_seconds)
+            try:
+                if listener is not None:
+                    listener.cancel()
+                    await asyncio.gather(listener, return_exceptions=True)
+                calls = tuple(self._active_calls)
+                for call in calls:
+                    call.cancel()
+                await asyncio.gather(*calls, return_exceptions=True)
+            finally:
+                # A native asyncio timeout defeats the SDK's bounded stdio process
+                # cleanup shield. The outer AnyIO scope cancels HTTP auth on DELETE
+                # but lets the SDK finish bounded process-tree termination first.
+                with mcp_operation(authorization_context=self.lifecycle_context):
+                    await stack.aclose()
+
+    async def close(self) -> None:
+        """Close one time; each caller waits for the same cleanup."""
+        if self._close_task is None:
+            self._closing = True
+            self._close_task = asyncio.create_task(self._finish_close())
+
+        await asyncio.shield(self._close_task)
+
+    async def _finish_close(self) -> None:
+        self._stop_event.set()
+        owner = self._owner_task
+        if owner is not None:
+            if not self._ready.done():
+                owner.cancel()
+
+            await asyncio.gather(owner, return_exceptions=True)
+
+        # An owner that was cancelled before its first step reports no result.
+        self.fail_startup(MCPError(STARTUP_CANCELLED))
+
+    async def _handle_message(self, message: object) -> None:
+        if getattr(message, "method", None) == "notifications/tools/list_changed":
+            self.invalidate_catalog()
+        elif (
+            isinstance(message, Exception)
+            and exception_kind(message) == MCPFailureKind.TRANSPORT.value
+        ):
+            self.fail()
+
+    async def _listen_for_tool_changes(self) -> None:
+        with mcp_operation(authorization_context=self.lifecycle_context):
+            try:
+                async with self.get_client().listen(
+                    tools_list_changed=True
+                ) as subscription:
+                    # Changes before acknowledgment may have no notification.
+                    self.invalidate_catalog()
+                    async for _event in subscription:
+                        self.invalidate_catalog()
+            except Exception as exc:
+                # Other errors, such as a server without notifications, end only the
+                # subscription. The catalog then refreshes when it expires.
+                if exception_kind(exc) == MCPFailureKind.TRANSPORT.value:
+                    self.fail()
+            else:
+                # Normal completion also requires a new notification stream.
+                self.fail()
 
 
-async def close_connection(connection: MCPConnection) -> None:
-    if connection.close_task is None:
-        connection.closing = True
-        connection.close_task = asyncio.create_task(_finish_close(connection))
-    await asyncio.shield(connection.close_task)
+def _startup_error(exc: BaseException, operation: MCPOperation | None) -> Exception:
+    """Convert a startup failure to an error without provider details."""
+    if isinstance(exc, asyncio.CancelledError):
+        return MCPError(STARTUP_CANCELLED)
+    if isinstance(exc, MCPDependencyError):
+        return exc
 
+    kind = (operation.failure_kind if operation is not None else None) or (
+        exception_kind(exc)
+    )
+    if kind == MCPFailureKind.AUTHORIZATION.value:
+        return MCPAuthorizationError("MCP connection authorization failed.")
+    if kind == MCPFailureKind.TIMEOUT.value:
+        return TimeoutError("MCP connection timed out.")
+    if kind == MCPFailureKind.TRANSPORT.value:
+        return ConnectionError("MCP connection transport failed.")
 
-async def _finish_close(connection: MCPConnection) -> None:
-    connection.closing = True
-    connection.stop_event.set()
-    owner = connection.owner_task
-    if owner is not None:
-        if not connection.ready.done():
-            owner.cancel()
-        await asyncio.gather(owner, return_exceptions=True)
-    if not connection.ready.done():
-        connection.ready.set_exception(MCPError(STARTUP_CANCELLED))
-        connection.ready.exception()
-
-
-async def _listen_for_tool_changes(connection: MCPConnection) -> None:
-    with mcp_operation(authorization_context=connection.lifecycle_context):
-        try:
-            async with connection.get_client().listen(
-                tools_list_changed=True
-            ) as subscription:
-                # Changes before acknowledgment may have no notification.
-                connection.catalog_revision += 1
-                async for _event in subscription:
-                    connection.catalog_revision += 1
-        except Exception as exc:
-            # Other errors, such as a server without notifications, end only the
-            # subscription. The catalog then refreshes when it expires.
-            if exception_kind(exc) == MCPFailureKind.TRANSPORT.value:
-                connection.failed = True
-        else:
-            # Normal completion also requires a new notification stream.
-            connection.failed = True
+    return MCPDiscoveryError("MCP connection protocol failed.")

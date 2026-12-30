@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Self
 
@@ -13,8 +14,7 @@ from agentlane.runtime import CancellationToken
 from ..filesystem import FileWriter
 from ._auth import MCPAuthorizationState
 from ._catalog import get_catalog
-from ._connection import MCPConnection, close_connection
-from ._connection import run_connection as _run_connection
+from ._connection import MCPConnection
 from ._constants import (
     AUTHORIZATION_CHANGED_AFTER_DISCOVERY,
     AUTHORIZATION_CHANGED_DURING_DISCOVERY,
@@ -61,18 +61,118 @@ class MCPConnectionKey:
 
 @dataclass(slots=True, eq=False)
 class _PoolEntry:
+    """One pooled server identity, with its connection and the work that holds it."""
+
     key: MCPConnectionKey
     server: MCPServer
-    authorization: MCPAuthorizationState = field(default_factory=MCPAuthorizationState)
-    connection: MCPConnection | None = None
-    connection_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    discovery_tasks: set[asyncio.Task[MCPCatalog]] = field(
-        default_factory=set[asyncio.Task[MCPCatalog]]
+    authorization: MCPAuthorizationState = field(
+        default_factory=MCPAuthorizationState, init=False
     )
-    leases: int = 0
-    calls: int = 0
-    idle_since: float = 0
-    idle_task: asyncio.Task[None] | None = None
+    connection_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    """Held while one caller replaces or opens the connection."""
+
+    _connection: MCPConnection | None = field(default=None, init=False)
+    _discoveries: set[asyncio.Task[MCPCatalog]] = field(
+        default_factory=set[asyncio.Task[MCPCatalog]], init=False
+    )
+    _leases: int = field(default=0, init=False)
+    _calls: int = field(default=0, init=False)
+    _idle_since: float = field(default=0, init=False)
+    _idle_task: asyncio.Task[None] | None = field(default=None, init=False)
+
+    @property
+    def connection(self) -> MCPConnection | None:
+        """Current transport generation; it can be closed or failed."""
+        return self._connection
+
+    @property
+    def leases(self) -> int:
+        """Number of runs that hold this entry."""
+        return self._leases
+
+    @property
+    def idle_since(self) -> float:
+        """Time at which the last lease was released."""
+        return self._idle_since
+
+    @property
+    def is_idle(self) -> bool:
+        """Whether no lease, call, or discovery uses this entry."""
+        return self._leases == 0 and self._calls == 0 and not self._discoveries
+
+    def add_lease(self) -> None:
+        """Hold this entry for one run, so that it does not expire."""
+        self._leases += 1
+        self.stop_idle_timer()
+
+    def release_lease(self) -> None:
+        """Release the hold of one run."""
+        self._leases -= 1
+        if self._leases == 0:
+            self._idle_since = time.monotonic()
+
+    def begin_call(self) -> None:
+        """Hold this entry for one tool call, which can outlive its lease."""
+        self._calls += 1
+
+    def end_call(self) -> None:
+        """Release the hold of one tool call."""
+        self._calls -= 1
+
+    def begin_discovery(
+        self, discovery: Coroutine[Any, Any, MCPCatalog]
+    ) -> asyncio.Task[MCPCatalog]:
+        """Start a discovery that `close` cancels if it still runs."""
+        task = asyncio.create_task(
+            discovery, name=f"agentlane-mcp-discovery-{self.server.name}"
+        )
+        self._discoveries.add(task)
+        task.add_done_callback(self._discoveries.discard)
+
+        return task
+
+    def start_idle_timer(
+        self, expire: Callable[[Self], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Run `expire` in the background, unless a timer already runs."""
+        if self._idle_task is None:
+            self._idle_task = asyncio.create_task(
+                expire(self), name=f"agentlane-mcp-idle-{self.server.name}"
+            )
+
+    def stop_idle_timer(self) -> None:
+        """Forget the timer; an expired timer does not cancel its own task."""
+        if self._idle_task is not None:
+            if self._idle_task is not asyncio.current_task():
+                self._idle_task.cancel()
+
+            self._idle_task = None
+
+    def open_connection(
+        self, context: MCPAuthorizationContext, *, shutdown_timeout_seconds: float
+    ) -> MCPConnection:
+        """Start a new transport generation in place of the current one."""
+        self._connection = MCPConnection(
+            server=self.server,
+            lifecycle_context=context,
+            authorization=self.authorization,
+            shutdown_timeout_seconds=shutdown_timeout_seconds,
+        )
+        self._connection.start()
+
+        return self._connection
+
+    async def close(self) -> None:
+        """Cancel the discoveries and close the connection."""
+        discoveries = tuple(self._discoveries)
+        for task in discoveries:
+            task.cancel()
+
+        try:
+            if self._connection is not None:
+                await self._connection.close()
+        finally:
+            await asyncio.gather(*discoveries, return_exceptions=True)
 
 
 class _LeaseManager(Protocol):
@@ -123,10 +223,7 @@ class MCPClientLease:
             result_writer, result_directory, self.server.result_policy.max_text_chars
         )
 
-        discovery = asyncio.create_task(
-            self._tools(), name=f"agentlane-mcp-discovery-{self.server.name}"
-        )
-        self._entry.discovery_tasks.add(discovery)
+        discovery = self._entry.begin_discovery(self._tools())
         try:
             catalog = await discovery
             if catalog.authorization_generation != self._entry.authorization.generation:
@@ -149,7 +246,6 @@ class MCPClientLease:
                 native_tool(self.server, item, dispatch) for item in catalog.tools
             )
         finally:
-            self._entry.discovery_tasks.discard(discovery)
             await self._manager._call_finished(  # pyright: ignore[reportPrivateUsage]
                 self._entry
             )
@@ -237,7 +333,7 @@ class MCPClientLease:
                     MCP_AUTHORIZATION_TOOL_ERROR_KIND,
                 )
 
-            self._entry.calls += 1
+            self._entry.begin_call()
             deadline = (
                 asyncio.get_running_loop().time() + self.server.tool_timeout_seconds
             )
@@ -293,7 +389,7 @@ class MCPClientLease:
                     result_directory=result_directory,
                 )
             finally:
-                self._entry.calls -= 1
+                self._entry.end_call()
                 await self._manager._call_finished(  # pyright: ignore[reportPrivateUsage]
                     self._entry
                 )
@@ -361,7 +457,7 @@ class MCPClientManager:
                         idle = [
                             candidate
                             for candidate in self._connections.values()
-                            if _is_idle(candidate)
+                            if candidate.is_idle
                         ]
                         if not idle:
                             raise MCPPoolCapacityError()
@@ -374,8 +470,7 @@ class MCPClientManager:
                         entry = _PoolEntry(key=key, server=server)
                         self._connections[key] = entry
                 if entry is not None:
-                    entry.leases += 1
-                    self._cancel_idle_locked(entry)
+                    entry.add_lease()
                     break
             if retirement is not None:
                 # A closing transport still occupies capacity. Do not start its
@@ -403,30 +498,17 @@ class MCPClientManager:
             if self._closed:
                 raise MCPError(CLIENT_CLOSED)
             connection = entry.connection
-            if connection is not None and (
-                connection.failed
-                or connection.closing
-                or (connection.owner_task is not None and connection.owner_task.done())
-            ):
-                await close_connection(connection)
+            if connection is not None and not connection.is_usable:
+                await connection.close()
                 connection = None
             if connection is None:
                 if self._closed:
                     raise MCPError(CLIENT_CLOSED)
-                connection = MCPConnection(
-                    server=entry.server,
-                    lifecycle_context=authorization_context,
-                    ready=asyncio.get_running_loop().create_future(),
-                    authorization=entry.authorization,
-                    secrets=entry.authorization.secrets,
+                connection = entry.open_connection(
+                    authorization_context,
                     shutdown_timeout_seconds=self._limits.shutdown_timeout_seconds,
                 )
-                entry.connection = connection
-                connection.owner_task = asyncio.create_task(
-                    _run_connection(connection),
-                    name=f"agentlane-mcp-{entry.server.name}",
-                )
-            await asyncio.shield(connection.ready)
+            await connection.wait_ready()
             if self._closed or connection.closing:
                 raise MCPError("MCP client manager closed while opening a connection.")
             return connection
@@ -453,13 +535,12 @@ class MCPClientManager:
     async def _release(self, entry: _PoolEntry) -> None:
         retirement: asyncio.Task[None] | None = None
         async with self._lock:
-            entry.leases -= 1
+            entry.release_lease()
             if entry.leases == 0 and self._connections.get(entry.key) is entry:
-                entry.idle_since = time.monotonic()
                 connection = entry.connection
-                if _is_idle(entry) and (
+                if entry.is_idle and (
                     connection is None
-                    or not connection.ready.done()
+                    or not connection.startup_finished
                     or connection.failed
                 ):
                     retirement = self._retire_locked(entry)
@@ -476,36 +557,28 @@ class MCPClientManager:
 
     async def _call_finished(self, entry: _PoolEntry) -> None:
         async with self._lock:
-            if _is_idle(entry) and self._connections.get(entry.key) is entry:
+            if entry.is_idle and self._connections.get(entry.key) is entry:
                 self._schedule_idle_locked(entry)
 
     def _schedule_idle_locked(self, entry: _PoolEntry) -> None:
-        if entry.idle_task is None and not self._closed:
-            entry.idle_task = asyncio.create_task(
-                self._expire_idle(entry), name=f"agentlane-mcp-idle-{entry.server.name}"
-            )
+        if not self._closed:
+            entry.start_idle_timer(self._expire_idle)
 
     async def _expire_idle(self, entry: _PoolEntry) -> None:
         await asyncio.sleep(self._limits.idle_timeout_seconds)
         async with self._lock:
-            entry.idle_task = None
-            if self._connections.get(entry.key) is not entry or not _is_idle(entry):
+            entry.stop_idle_timer()
+            if self._connections.get(entry.key) is not entry or not entry.is_idle:
                 return
             retirement = self._retire_locked(entry)
         await asyncio.shield(retirement)
-
-    def _cancel_idle_locked(self, entry: _PoolEntry) -> None:
-        if entry.idle_task is not None:
-            if entry.idle_task is not asyncio.current_task():
-                entry.idle_task.cancel()
-            entry.idle_task = None
 
     def _retire_locked(self, entry: _PoolEntry) -> asyncio.Task[None]:
         if entry in self._retiring:
             return self._retiring[entry]
         if self._connections.get(entry.key) is entry:
             del self._connections[entry.key]
-        self._cancel_idle_locked(entry)
+        entry.stop_idle_timer()
         task = asyncio.create_task(
             self._dispose_entry(entry), name=f"agentlane-mcp-retire-{entry.server.name}"
         )
@@ -514,14 +587,7 @@ class MCPClientManager:
 
     async def _dispose_entry(self, entry: _PoolEntry) -> None:
         try:
-            discoveries = tuple(entry.discovery_tasks)
-            for task in discoveries:
-                task.cancel()
-            try:
-                if entry.connection is not None:
-                    await close_connection(entry.connection)
-            finally:
-                await asyncio.gather(*discoveries, return_exceptions=True)
+            await entry.close()
         finally:
             async with self._lock:
                 self._retiring.pop(entry, None)
@@ -542,10 +608,6 @@ async def _wait_for_retirements(
 
     await asyncio.gather(*completed)
     return True
-
-
-def _is_idle(entry: _PoolEntry) -> bool:
-    return entry.leases == 0 and entry.calls == 0 and not entry.discovery_tasks
 
 
 def _connection_key(

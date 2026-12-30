@@ -2,14 +2,11 @@
 
 import asyncio
 import time
-from dataclasses import replace
-from typing import Any, cast
 
 from ._connection import MCPConnection
 from ._constants import AUTHORIZATION_CHANGED_DURING_DISCOVERY
 from ._errors import MCPAuthorizationError, MCPDiscoveryError, MCPFailureKind
 from ._operation import MCPOperation, mcp_operation
-from ._redaction import contains_secret_key, redact_known_secrets
 from ._sdk import exception_kind, load_mcp_dependencies, read_tool_page
 from ._tools import reject_normalized_collisions
 from ._types import MCPCatalog, MCPRemoteTool
@@ -26,22 +23,12 @@ async def get_catalog(
                 asyncio.timeout(connection.server.discovery_timeout_seconds),
                 connection.catalog_lock,
             ):
-                if _catalog_is_fresh(connection):
-                    cached = cast(MCPCatalog, connection.catalog)
-                    if (
-                        cached.authorization_generation
-                        == expected_authorization_generation
-                    ):
-                        return cached
-                    # Another lease may have changed authorization while this caller
-                    # waited. Rediscover with this caller's context before publication.
-                snapshot = await _discover_catalog(connection, operation)
-                if (
-                    snapshot.authorization_generation
-                    != connection.authorization.generation
-                ):
-                    raise MCPAuthorizationError(AUTHORIZATION_CHANGED_DURING_DISCOVERY)
-                connection.catalog = snapshot
+                # Another lease may have changed authorization while this caller
+                # waited. Rediscover with this caller's context before publication.
+                catalog = connection.fresh_catalog(expected_authorization_generation)
+                if catalog is None:
+                    catalog = await _discover_catalog(connection, operation)
+                    connection.adopt_catalog(catalog)
         except Exception as exc:
             failure_kind = operation.failure_kind or exception_kind(exc)
             if failure_kind == MCPFailureKind.AUTHORIZATION.value:
@@ -50,13 +37,11 @@ async def get_catalog(
                     f"Authorization failed for MCP server {connection.server.name!r}."
                 ) from None
             if failure_kind == MCPFailureKind.TRANSPORT.value:
-                connection.failed = True
+                connection.fail()
                 raise ConnectionError("MCP discovery transport failed.") from None
             raise
-        finally:
-            connection.secrets.update(operation.secrets)
 
-    return snapshot
+    return catalog
 
 
 class _AuthorizationChanged(Exception):
@@ -75,7 +60,7 @@ async def _discover_catalog(
         except _AuthorizationChanged:
             continue
         filtered = tuple(
-            _safe_remote_tool(item, connection.secrets)
+            item.redacted(connection.authorization.secrets)
             for item in tools
             if connection.server.tools.allows(item.name)
         )
@@ -102,7 +87,7 @@ async def _list_all_tools(
     )
     while True:
         request_generation = connection.authorization.generation
-        operation.authorization_generation = None
+        operation.begin_page()
         result = read_tool_page(
             await connection.get_client().list_tools(cursor=cursor, cache_mode="bypass")
         )
@@ -131,28 +116,3 @@ async def _list_all_tools(
                 "MCP tool discovery returned a repeated page cursor."
             )
         seen_cursors.add(cursor)
-
-
-def _catalog_is_fresh(connection: MCPConnection) -> bool:
-    catalog = connection.catalog
-    return (
-        catalog is not None
-        and not connection.failed
-        and catalog.revision == connection.catalog_revision
-        and catalog.authorization_generation == connection.authorization.generation
-        and catalog.expires_at > time.monotonic()
-    )
-
-
-def _safe_remote_tool(tool: MCPRemoteTool, secrets: set[str]) -> MCPRemoteTool:
-    if any(secret in tool.name for secret in secrets) or contains_secret_key(
-        tool.input_schema, secrets
-    ):
-        raise MCPDiscoveryError("MCP tool schema contains a credential in a name.")
-    return replace(
-        tool,
-        description=cast(str | None, redact_known_secrets(tool.description, secrets)),
-        input_schema=cast(
-            dict[str, Any], redact_known_secrets(tool.input_schema, secrets)
-        ),
-    )

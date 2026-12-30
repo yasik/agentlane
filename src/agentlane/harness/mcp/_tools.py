@@ -88,18 +88,16 @@ async def call_tool(
         return tool_failure(TOOL_CANCELLED, ToolErrorKind.CANCELLED.value)
     if is_closed() or connection.failed or connection.closing:
         return tool_failure(CONNECTION_UNAVAILABLE, MCP_TRANSPORT_TOOL_ERROR_KIND)
-    with mcp_operation() as operation:
-        operation.expected_authorization_generation = (
-            connection.authorization.generation
-        )
-        call = asyncio.create_task(
+    with mcp_operation(
+        expected_authorization_generation=connection.authorization.generation
+    ) as operation:
+        call = connection.begin_call(
             connection.get_client().call_tool(
                 name,
                 arguments,
                 read_timeout_seconds=timeout_seconds,
             )
         )
-        connection.active_calls.add(call)
         cancellation_token.link_future(call)
         try:
             result = await asyncio.wait_for(call, timeout=timeout_seconds)
@@ -119,7 +117,7 @@ async def call_tool(
         except Exception as exc:
             failure_kind = operation.failure_kind or exception_kind(exc)
             if failure_kind == MCPFailureKind.TRANSPORT.value:
-                connection.failed = True
+                connection.fail()
             if failure_kind == MCPFailureKind.AUTHORIZATION.value:
                 connection.authorization.reject()
             kind = (
@@ -128,15 +126,12 @@ async def call_tool(
                 else f"mcp_{failure_kind}"
             )
             return tool_failure(f"MCP {failure_kind} failure.", kind)
-        finally:
-            connection.active_calls.discard(call)
-            connection.secrets.update(operation.secrets)
 
         if result_writer is None:
             rendered = render_mcp_result(
                 result,
                 connection.server.result_policy,
-                secrets=connection.secrets,
+                secrets=connection.authorization.secrets,
             )
         else:
             if is_closed() or connection.closing:
@@ -147,15 +142,14 @@ async def call_tool(
             preparation = render_mcp_result_with_storage(
                 result,
                 policy=connection.server.result_policy,
-                secrets=connection.secrets,
+                secrets=connection.authorization.secrets,
                 writer=result_writer,
                 directory=result_directory,
             )
 
             # Shutdown must cancel and drain storage after the provider call
             # ends, before the connection owner releases its resources.
-            preparing = asyncio.create_task(preparation)
-            connection.active_calls.add(preparing)
+            preparing = connection.begin_call(preparation)
             cancellation_token.link_future(preparing)
             try:
                 rendered = await preparing
@@ -167,8 +161,6 @@ async def call_tool(
                         CONNECTION_UNAVAILABLE, MCP_TRANSPORT_TOOL_ERROR_KIND
                     )
                 raise
-            finally:
-                connection.active_calls.discard(preparing)
 
             # A writer can finish its write while handling cancellation.
             # Do not publish its reference after the run or connection closes.

@@ -17,6 +17,9 @@ from agentlane.harness.mcp import (
 from agentlane.harness.mcp import (
     _catalog as mcp_catalog,  # pyright: ignore[reportPrivateUsage]
 )
+from agentlane.harness.mcp import (
+    _connection as mcp_connection,  # pyright: ignore[reportPrivateUsage]
+)
 
 from .helpers import ConnectionInstaller, acquire_lease
 
@@ -58,14 +61,14 @@ def fixture_catalog_server(
 
     async def prepare(connection: Any) -> None:
         state.opened.append(connection)
-        connection.protocol_version = state.protocol_version
-        connection.client = SimpleNamespace(
-            list_tools=state.list_tools,
-            session=SimpleNamespace(protocol_version=state.protocol_version),
+        connection.become_ready(
+            SimpleNamespace(list_tools=state.list_tools), state.protocol_version
         )
 
     install_connection(prepare)
-    monkeypatch.setattr(mcp_catalog, "time", SimpleNamespace(monotonic=state.monotonic))
+    clock = SimpleNamespace(monotonic=state.monotonic)
+    monkeypatch.setattr(mcp_catalog, "time", clock)
+    monkeypatch.setattr(mcp_connection, "time", clock)
     return state
 
 
@@ -224,7 +227,7 @@ async def test_catalog_list_changed_overrides_positive_server_ttl(
         catalog_server.pages[None] = types.ListToolsResult(
             tools=[_tool("updated")], ttl_ms=10000
         )
-        catalog_server.opened[0].catalog_revision += 1
+        catalog_server.opened[0].invalidate_catalog()
         assert [tool.name for tool in await lease.tools()] == ["notes__updated"]
         assert catalog_server.list_calls == 2
         await lease.release()

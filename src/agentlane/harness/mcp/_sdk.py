@@ -1,11 +1,13 @@
 """Typed lazy boundary for the optional official MCP SDK."""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import AbstractAsyncContextManager, AbstractContextManager
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from functools import cache
 from importlib import import_module
-from typing import Any, Literal, Protocol, cast
+from types import TracebackType
+from typing import Any, Literal, Protocol, Self, cast
 
 from ._errors import (
     MCPAuthorizationError,
@@ -30,17 +32,28 @@ class MCPClientProtocol(Protocol):
     ) -> AbstractAsyncContextManager[AsyncIterator[object]]: ...
 
 
-class MCPShutdownScope(Protocol):
-    deadline: float
-    cancel_called: bool
+class MCPShutdownScope:
+    """Outer AnyIO cancel scope that bounds the cleanup of one connection."""
 
+    def __init__(self) -> None:
+        # Do not import the optional runtime before a connection needs it.
+        self._scope = import_module("anyio").CancelScope()
 
-def shutdown_scope() -> AbstractContextManager[MCPShutdownScope]:
-    """Create an outer scope without eagerly importing the optional runtime."""
-    return cast(
-        AbstractContextManager[MCPShutdownScope],
-        import_module("anyio").CancelScope(),
-    )
+    def __enter__(self) -> Self:
+        self._scope.__enter__()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        return cast(bool | None, self._scope.__exit__(exc_type, exc, traceback))
+
+    def start_deadline(self, timeout_seconds: float) -> None:
+        """Cancel the work in this scope after `timeout_seconds` from now."""
+        self._scope.deadline = asyncio.get_running_loop().time() + timeout_seconds
 
 
 @dataclass(frozen=True, slots=True)

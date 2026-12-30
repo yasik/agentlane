@@ -3,10 +3,11 @@
 import asyncio
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any, Protocol, cast
 
-from ._errors import MCPAuthorizationError, MCPFailureKind
+from ._errors import MCPAuthorizationError
 from ._operation import current_mcp_operation
 from ._types import MCPAccessToken, MCPAuthorizationContext, MCPServer
 
@@ -15,14 +16,24 @@ from ._types import MCPAccessToken, MCPAuthorizationContext, MCPServer
 class MCPAuthorizationState:
     """In-memory credential generation shared across connection replacements."""
 
-    generation: int = 0
-    secrets: set[str] = field(default_factory=set[str], repr=False)
-    _identity: bytes | None = field(default=None, repr=False)
-    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _generation: int = field(default=0, init=False)
+    _secrets: set[str] = field(default_factory=set[str], init=False, repr=False)
+    _identity: bytes | None = field(default=None, init=False, repr=False)
+    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
+
+    @property
+    def generation(self) -> int:
+        """Number of credential changes and rejections until now."""
+        return self._generation
+
+    @property
+    def secrets(self) -> Collection[str]:
+        """Each token that a provider returned; output must not contain one."""
+        return self._secrets
 
     def reject(self) -> None:
         """Make every previously discovered catalog ineligible for reuse."""
-        self.generation += 1
+        self._generation += 1
 
     async def get_token(
         self, server: MCPServer, context: MCPAuthorizationContext
@@ -31,7 +42,8 @@ class MCPAuthorizationState:
         operation = current_mcp_operation()
         if provider is None:
             if operation is not None:
-                operation.authorization_generation = self.generation
+                operation.observe_authorization(self._generation)
+
             return None
 
         # Complete provider lookups in order, so a delayed older lookup cannot
@@ -39,26 +51,23 @@ class MCPAuthorizationState:
         async with self._lock:
             try:
                 token = await provider.get_access_token(server, context)
-                self.secrets.add(token.token)
-                if operation is not None:
-                    operation.secrets.add(token.token)
-
+                self._secrets.add(token.token)
                 identity = hashlib.sha256(
                     json.dumps([token.token, sorted(set(token.scopes))]).encode()
                 ).digest()
             except Exception:
                 self.reject()
                 if operation is not None:
-                    operation.failure_kind = MCPFailureKind.AUTHORIZATION
+                    operation.fail_authorization()
 
                 raise MCPAuthorizationError("MCP authorization failed.") from None
 
             if identity != self._identity:
                 self._identity = identity
-                self.generation += 1
+                self._generation += 1
 
             if operation is not None:
-                operation.authorization_generation = self.generation
+                operation.observe_authorization(self._generation)
 
             return token
 
@@ -69,25 +78,12 @@ class _HTTPResponse(Protocol):
 
 async def record_http_failure(response: Any) -> None:
     """Keep an HTTP failure category before the SDK converts its response."""
-    _record_http_status(
-        response.status_code, session_id=response.request.headers.get("mcp-session-id")
-    )
-
-
-def _record_http_status(status: int, *, session_id: str | None = None) -> None:
     operation = current_mcp_operation()
-    if operation is None:
-        return
-
-    operation.http_status = status
-    if status in {401, 403}:
-        operation.failure_kind = MCPFailureKind.AUTHORIZATION
-    elif status >= 500 or status == 429 or (status == 404 and session_id):
-        # An established MCP session can expire independently of the endpoint.
-        # Reconnect at the next discovery boundary, never replay this request.
-        operation.failure_kind = MCPFailureKind.TRANSPORT
-    else:
-        operation.failure_kind = None
+    if operation is not None:
+        operation.record_http_status(
+            response.status_code,
+            session_id=response.request.headers.get("mcp-session-id"),
+        )
 
 
 def product_bearer_auth(
@@ -125,7 +121,7 @@ def product_bearer_auth(
                 and operation.expected_authorization_generation
                 != authorization.generation
             ):
-                operation.failure_kind = MCPFailureKind.AUTHORIZATION
+                operation.fail_authorization()
                 raise MCPAuthorizationError(
                     "MCP authorization changed before dispatch."
                 )
@@ -135,10 +131,6 @@ def product_bearer_auth(
                 if response.status_code == 403:
                     authorization.reject()
 
-                _record_http_status(
-                    response.status_code,
-                    session_id=request.headers.get("mcp-session-id"),
-                )
                 return
 
             authorization.reject()
@@ -150,7 +142,7 @@ def product_bearer_auth(
             except Exception:
                 authorization.reject()
                 if operation is not None:
-                    operation.failure_kind = MCPFailureKind.AUTHORIZATION
+                    operation.fail_authorization()
 
                 raise MCPAuthorizationError(
                     "MCP authorization refresh failed."
@@ -158,16 +150,9 @@ def product_bearer_auth(
 
             request.headers["Authorization"] = f"Bearer {replacement.token}"
             if operation is not None:
-                # A retry may fail before receiving another HTTP response. The
-                # rejected token must not mask that request's transport error.
-                operation.failure_kind = None
-                operation.http_status = None
+                operation.begin_retry()
 
             retry_response = cast(_HTTPResponse, (yield request))
-            _record_http_status(
-                retry_response.status_code,
-                session_id=request.headers.get("mcp-session-id"),
-            )
             if retry_response.status_code in {401, 403}:
                 authorization.reject()
 

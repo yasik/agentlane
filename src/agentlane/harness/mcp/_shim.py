@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import structlog
@@ -33,10 +33,71 @@ class _SourceState:
     """Keep retry and ownership state even before the first successful lease."""
 
     server: MCPServer
-    lease: MCPClientLease | None = None
-    tools: tuple[Tool[BaseModel, object], ...] = ()
-    failures: int = 0
-    retry_at: float | None = 0.0
+    _lease: MCPClientLease | None = field(default=None, init=False)
+    _tools: tuple[Tool[BaseModel, object], ...] = field(default=(), init=False)
+    _failures: int = field(default=0, init=False)
+    _retry_at: float | None = field(default=0.0, init=False)
+    """Earliest time of the next refresh, or `None` after a permanent failure."""
+
+    @property
+    def lease(self) -> MCPClientLease | None:
+        """Lease of this source, after the first successful connection."""
+        return self._lease
+
+    @property
+    def tools(self) -> tuple[Tool[BaseModel, object], ...]:
+        """Tools of the last refresh, or none if that refresh failed."""
+        return self._tools
+
+    @property
+    def is_due(self) -> bool:
+        """Whether the backoff after a failure permits a refresh now."""
+        return self._retry_at is not None and time.monotonic() >= self._retry_at
+
+    async def refresh(
+        self,
+        manager: MCPClientManager,
+        authorization_context: MCPAuthorizationContext,
+        *,
+        result_writer: FileWriter | None,
+        result_directory: str | None,
+    ) -> None:
+        """Load the current tools; only a required source raises its failure."""
+        try:
+            if self._lease is None:
+                self._lease = (
+                    await manager._acquire(  # pyright: ignore[reportPrivateUsage]
+                        self.server, authorization_context
+                    )
+                )
+            self._tools = await self._lease.tools(
+                result_writer=result_writer, result_directory=result_directory
+            )
+        except Exception as exc:
+            self._tools = ()
+            if self.server.required:
+                raise
+
+            # Wait longer after each failure that a later attempt can recover.
+            retryable = (
+                exc.retryable
+                if isinstance(exc, MCPDiscoveryError)
+                else isinstance(exc, (TimeoutError, ConnectionError))
+            )
+            self._failures += 1
+            self._retry_at = (
+                time.monotonic() + min(2 ** min(self._failures - 1, 5), 30)
+                if retryable
+                else None
+            )
+            logger.warning(
+                "mcp_optional_source_unavailable",
+                server=self.server.name,
+                retryable=retryable,
+            )
+        else:
+            self._failures = 0
+            self._retry_at = 0.0
 
 
 @dataclass(slots=True)
@@ -108,41 +169,16 @@ class _BoundMCPToolsShim(BoundShim):
     async def _refresh_source(
         self, source: _SourceState, semaphore: asyncio.Semaphore
     ) -> None:
-        if source.retry_at is None or time.monotonic() < source.retry_at:
+        if not source.is_due:
             return
+
         async with semaphore:
-            try:
-                if source.lease is None:
-                    source.lease = await self.manager._acquire(  # pyright: ignore[reportPrivateUsage]
-                        source.server, self.authorization_context
-                    )
-                source.tools = await source.lease.tools(
-                    result_writer=self.result_writer,
-                    result_directory=self.result_directory,
-                )
-            except Exception as exc:
-                source.tools = ()
-                if source.server.required:
-                    raise
-                retryable = (
-                    exc.retryable
-                    if isinstance(exc, MCPDiscoveryError)
-                    else isinstance(exc, (TimeoutError, ConnectionError))
-                )
-                source.failures += 1
-                source.retry_at = (
-                    time.monotonic() + min(2 ** min(source.failures - 1, 5), 30)
-                    if retryable
-                    else None
-                )
-                logger.warning(
-                    "mcp_optional_source_unavailable",
-                    server=source.server.name,
-                    retryable=retryable,
-                )
-            else:
-                source.failures = 0
-                source.retry_at = 0.0
+            await source.refresh(
+                self.manager,
+                self.authorization_context,
+                result_writer=self.result_writer,
+                result_directory=self.result_directory,
+            )
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self.tools = await self._refresh_tools()

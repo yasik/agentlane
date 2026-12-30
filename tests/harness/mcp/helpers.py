@@ -14,9 +14,6 @@ from agentlane.harness.mcp import (
     MCPError,
     MCPServer,
 )
-from agentlane.harness.mcp import (
-    _client as mcp_client,  # pyright: ignore[reportPrivateUsage]
-)
 from agentlane.harness.mcp._client import MCPClientLease
 from agentlane.harness.mcp._connection import MCPConnection
 
@@ -33,7 +30,10 @@ async def acquire_lease(
 
 
 class ConnectionInstaller:
-    """Replace SDK startup while keeping the connection owner's lifecycle."""
+    """Replace SDK startup while keeping the connection owner's lifecycle.
+
+    `prepare` must call `become_ready` with the client of the test.
+    """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self._monkeypatch = monkeypatch
@@ -42,22 +42,16 @@ class ConnectionInstaller:
         async def run_connection(connection: MCPConnection) -> None:
             try:
                 await prepare(connection)
-                connection.ready.set_result(None)
-                await connection.stop_event.wait()
+                await connection._stop_event.wait()  # pyright: ignore[reportPrivateUsage]
             except BaseException as exc:
-                connection.failed = True
-                if not connection.ready.done():
-                    error = (
-                        MCPError("Cancelled")
-                        if isinstance(exc, asyncio.CancelledError)
-                        else exc
-                    )
-                    connection.ready.set_exception(error)
-                    connection.ready.exception()
-            finally:
-                connection.closing = True
+                connection.fail()
+                connection.fail_startup(
+                    MCPError("Cancelled")
+                    if isinstance(exc, asyncio.CancelledError)
+                    else exc
+                )
 
-        self._monkeypatch.setattr(mcp_client, "_run_connection", run_connection)
+        self._monkeypatch.setattr(MCPConnection, "run", run_connection)
 
 
 @asynccontextmanager

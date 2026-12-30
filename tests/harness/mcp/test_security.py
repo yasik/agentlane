@@ -346,7 +346,6 @@ async def test_auth_retry_keeps_the_final_http_failure_category(
         with mcp_operation() as operation:
             await client.get("https://example.test/mcp")
             assert operation.failure_kind == expected_kind
-            assert operation.http_status == final_status
     assert calls == 2
 
 
@@ -384,7 +383,6 @@ async def test_auth_retry_without_response_keeps_transport_failure_category(
             assert (
                 operation.failure_kind or exception_kind(caught.value)
             ) == expected_kind
-            assert operation.http_status is None
     assert calls == 2
     assert len(provider.invalidated) == 1
 

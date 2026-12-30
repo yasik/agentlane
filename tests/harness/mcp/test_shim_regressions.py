@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -20,6 +21,9 @@ from agentlane.harness.mcp import (
     MCPServer,
     MCPStdioTransport,
     MCPToolsShim,
+)
+from agentlane.harness.mcp import (
+    _shim as mcp_shim,  # pyright: ignore[reportPrivateUsage]
 )
 from agentlane.harness.mcp._client import MCPClientLease
 from agentlane.harness.mcp._shim import (
@@ -209,7 +213,11 @@ async def test_mcp_harness_collision_fails_before_model_in_both_orders(
 
 
 @pytest.mark.asyncio
-async def test_initial_optional_connection_failure_recovers_after_backoff() -> None:
+async def test_initial_optional_connection_failure_recovers_after_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(mcp_shim, "time", SimpleNamespace(monotonic=lambda: now))
     manager = _SourceManager()
     manager.failures["optional"] = ConnectionError("temporary transport failure")
     bound = cast(
@@ -229,7 +237,7 @@ async def test_initial_optional_connection_failure_recovers_after_backoff() -> N
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
         await bound.prepare_turn(turn)
         assert manager.attempts["optional"] == 1
-        bound.sources[0].retry_at = 0.0
+        now = 101.0
         await bound.prepare_turn(
             PreparedTurn(run_state=state, tools=None, model_args=None)
         )

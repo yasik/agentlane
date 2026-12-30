@@ -90,7 +90,7 @@ def fixture_peer(install_connection: ConnectionInstaller) -> _Peer:
         state.opened.append(connection)
         if state.opening_gate is not None:
             await state.opening_gate.wait()
-        connection.client = _Client(state, generation)
+        connection.become_ready(_Client(state, generation), None)
 
     install_connection(prepare)
     return state
@@ -237,7 +237,7 @@ async def test_stale_catalog_dispatches_once_on_live_replacement(peer: _Peer) ->
             manager, _server(), MCPAuthorizationContext(key="identity")
         )
         await lease.tools()
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.fail_refresh = True
         tool = (await lease.tools())[0]
         assert len(peer.opened) == 2
@@ -257,7 +257,7 @@ async def test_cancelled_reconnect_waiter_does_not_cancel_shared_startup(
         first = await acquire_lease(manager, _server(), context)
         second = await acquire_lease(manager, _server(), context)
         tool = (await first.tools())[0]
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.opening_gate = asyncio.Event()
         token = CancellationToken()
         call = asyncio.create_task(tool.run(tool.args_type()(), token))
@@ -287,7 +287,7 @@ async def test_tool_timeout_includes_reconnect_without_cancelling_shared_owner(
             manager, server, MCPAuthorizationContext(key="identity")
         )
         tool = (await lease.tools())[0]
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.opening_gate = asyncio.Event()
         result = await asyncio.wait_for(
             tool.run(tool.args_type()(), CancellationToken()), timeout=0.3

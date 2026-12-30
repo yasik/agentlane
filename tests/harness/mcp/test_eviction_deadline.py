@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -31,6 +32,7 @@ from agentlane.harness.mcp._client import (  # pyright: ignore[reportPrivateUsag
     MCPClientLease,
 )
 from agentlane.harness.mcp._connection import MCPConnection
+from agentlane.harness.mcp._sdk import MCPClientProtocol
 from agentlane.harness.shims import ShimBindingContext
 from agentlane.models.run import RunContext
 from agentlane.runtime import SingleThreadedRuntimeEngine
@@ -123,9 +125,9 @@ def fixture_eviction_peer(monkeypatch: pytest.MonkeyPatch) -> _EvictionPeer:
         key = connection.lifecycle_context.key
         peer.closing[key] = asyncio.Event()
         peer.gates[key] = asyncio.Event()
-        connection.ready.set_result(None)
+        connection.become_ready(cast(MCPClientProtocol, object()), None)
         try:
-            await connection.stop_event.wait()
+            await connection._stop_event.wait()  # pyright: ignore[reportPrivateUsage]
         finally:
             peer.closing[key].set()
             try:
@@ -134,7 +136,7 @@ def fixture_eviction_peer(monkeypatch: pytest.MonkeyPatch) -> _EvictionPeer:
                 peer.cancelled.append(key)
                 raise
 
-    monkeypatch.setattr(mcp_client, "_run_connection", run_connection)
+    monkeypatch.setattr(MCPConnection, "run", run_connection)
     return peer
 
 

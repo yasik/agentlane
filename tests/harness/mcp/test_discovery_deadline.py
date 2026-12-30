@@ -23,7 +23,7 @@ from .helpers import acquire_lease, http_server
 
 @pytest.mark.asyncio
 async def test_http_discovery_lock_wait_times_out_without_cancelling_first_request(
-    unused_tcp_port: int,
+    unused_tcp_port: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started = asyncio.Event()
     release = asyncio.Event()
@@ -73,7 +73,9 @@ async def test_http_discovery_lock_wait_times_out_without_cancelling_first_reque
             await asyncio.wait_for(started.wait(), timeout=1)
             # Give the waiter a shorter budget after the first request starts.
             # Its timeout must not depend on the first request's deadline.
-            connection.server = replace(server, discovery_timeout_seconds=0.05)
+            monkeypatch.setattr(
+                connection, "server", replace(server, discovery_timeout_seconds=0.05)
+            )
             second = asyncio.create_task(lease.tools())
             try:
                 _, pending = await asyncio.wait((second,), timeout=0.5)
@@ -91,7 +93,7 @@ async def test_http_discovery_lock_wait_times_out_without_cancelling_first_reque
             finally:
                 second.cancel()
                 await asyncio.gather(second, return_exceptions=True)
-                connection.server = server
+                monkeypatch.setattr(connection, "server", server)
         finally:
             release.set()
             await asyncio.wait_for(

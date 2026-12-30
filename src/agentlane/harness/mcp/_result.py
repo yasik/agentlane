@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import isfinite
 from typing import Protocol, cast
 
@@ -48,7 +48,15 @@ def render_mcp_result(
 ) -> str | ToolFailure:
     """Render sanitized text within the model response limits."""
     source = read_result(result)
-    text = _json(_render(source, policy, _Renderer(policy.max_text_chars, secrets)))
+    renderer = _Renderer(policy.max_text_chars, secrets)
+    text = _json(
+        renderer.result(
+            source,
+            max_chars=policy.max_text_chars,
+            max_blocks=policy.max_content_blocks,
+            include_structured=policy.include_structured_content,
+        )
+    )
 
     return result_response(text, source.is_error)
 
@@ -58,12 +66,13 @@ def render_mcp_storage_text(
 ) -> tuple[str, str, bool]:
     """Return saved text, preview text and whether processing was complete."""
     renderer = _Renderer(_MAX_INPUT_CHARS, secrets, resource_text=True)
-    storage_policy = replace(
-        policy,
-        max_text_chars=_MAX_SERIALIZED_CHARS,
-        max_content_blocks=len(source.content) or 1,
+    safe = renderer.result(
+        source,
+        max_chars=_MAX_SERIALIZED_CHARS,
+        max_blocks=len(source.content),
+        include_structured=policy.include_structured_content,
+        saved=True,
     )
-    safe = _render(source, storage_policy, renderer, saved=True)
     text = _json(safe)
 
     # Select the preview from sanitized content without parsing text or
@@ -76,66 +85,14 @@ def render_mcp_storage_text(
         if len(text) > policy.max_text_chars
         else _MAX_SERIALIZED_CHARS
     )
-    preview = _render(
+    preview = _Renderer(preview_limit, (), sanitized=True).result(
         safe_source,
-        replace(policy, max_text_chars=preview_limit),
-        _Renderer(preview_limit, (), sanitized=True),
+        max_chars=preview_limit,
+        max_blocks=policy.max_content_blocks,
+        include_structured=policy.include_structured_content,
     )
 
     return text, _json(preview), not renderer.truncated
-
-
-def _render(
-    source: _Result,
-    policy: MCPResultPolicy,
-    renderer: "_Renderer",
-    *,
-    saved: bool = False,
-) -> dict[str, object]:
-    # An empty structured result carries no data, so it does not replace text.
-    structured = (
-        source.structured_content
-        if policy.include_structured_content and source.structured_content
-        else None
-    )
-    reserved: dict[str, object] = {
-        "content": [],
-        "isError": source.is_error,
-        "truncated": True,
-        "omittedBlocks": len(source.content),
-    }
-    if structured is not None:
-        reserved["structuredContent"] = {"omitted": True}
-
-    available = policy.max_text_chars - len(_json(reserved))
-    content_budget = 2 + (
-        int(available * 0.6) if structured is not None and not saved else available
-    )
-
-    # Servers repeat structured content in text blocks for clients that cannot
-    # read it, so skip that copy. Keep the text blocks of a failure, because
-    # the server puts the failure details there.
-    content, content_size, kept = renderer.content(
-        source.content,
-        max(2, content_budget),
-        policy.max_content_blocks,
-        skip_text=not saved and structured is not None and not source.is_error,
-    )
-    fields: dict[str, object] = {"content": content, "isError": source.is_error}
-    if structured is not None:
-        structured_budget = len(_json(reserved["structuredContent"])) + (
-            available - (content_size - 2)
-        )
-        preview = renderer.value(structured, structured_budget)
-        fields["structuredContent"] = (
-            preview[0] if preview is not None else {"omitted": True}
-        )
-
-    omitted_blocks = len(source.content) - kept
-    if renderer.truncated or omitted_blocks:
-        fields.update(truncated=True, omittedBlocks=omitted_blocks)
-
-    return fields
 
 
 def result_response(text: str, is_error: bool) -> str | ToolFailure:
@@ -237,28 +194,88 @@ class _Renderer:
         resource_text: bool = False,
         sanitized: bool = False,
     ) -> None:
-        self.resource_text = resource_text
-        self.sanitized = sanitized
-        self.characters = max(64 * 1024, output_limit)
-        self.nodes = _MAX_NODES
-        self.secrets = tuple(secrets)
-        self.truncated = False
+        self._resource_text = resource_text
+        self._sanitized = sanitized
+        self._characters = max(64 * 1024, output_limit)
+        self._nodes = _MAX_NODES
+        self._secrets = tuple(secrets)
+        self._truncated = False
+
+    @property
+    def truncated(self) -> bool:
+        """Whether a limit removed a part of the result."""
+        return self._truncated
+
+    def result(
+        self,
+        source: _Result,
+        *,
+        max_chars: int,
+        max_blocks: int,
+        include_structured: bool,
+        saved: bool = False,
+    ) -> dict[str, object]:
+        """Return the fields of one result within the given limits."""
+        # An empty structured result carries no data, so it does not replace text.
+        structured = (
+            source.structured_content
+            if include_structured and source.structured_content
+            else None
+        )
+        reserved: dict[str, object] = {
+            "content": [],
+            "isError": source.is_error,
+            "truncated": True,
+            "omittedBlocks": len(source.content),
+        }
+        if structured is not None:
+            reserved["structuredContent"] = {"omitted": True}
+
+        available = max_chars - len(_json(reserved))
+        content_budget = 2 + (
+            int(available * 0.6) if structured is not None and not saved else available
+        )
+
+        # Servers repeat structured content in text blocks for clients that cannot
+        # read it, so skip that copy. Keep the text blocks of a failure, because
+        # the server puts the failure details there.
+        content, content_size, kept = self._content(
+            source.content,
+            max(2, content_budget),
+            max_blocks,
+            skip_text=not saved and structured is not None and not source.is_error,
+        )
+        fields: dict[str, object] = {"content": content, "isError": source.is_error}
+        if structured is not None:
+            structured_budget = len(_json(reserved["structuredContent"])) + (
+                available - (content_size - 2)
+            )
+            preview = self._value(structured, structured_budget)
+            fields["structuredContent"] = (
+                preview[0] if preview is not None else {"omitted": True}
+            )
+
+        omitted_blocks = len(source.content) - kept
+        if self._truncated or omitted_blocks:
+            fields.update(truncated=True, omittedBlocks=omitted_blocks)
+
+        return fields
 
     def _take_text(self, value: str) -> bool:
-        if len(value) > self.characters:
-            self.truncated = True
+        if len(value) > self._characters:
+            self._truncated = True
             return False
 
-        self.characters -= len(value)
+        self._characters -= len(value)
         return True
 
     def _omission(self, available: int) -> tuple[str, int] | None:
-        self.truncated = True
+        self._truncated = True
         return self._text(_OMISSION, available)
 
     def _text(self, value: str, available: int) -> tuple[str, int] | None:
         if available < 2:
-            self.truncated = True
+            self._truncated = True
             return None
 
         # Only serialize a prefix of already sanitized text. Raw strings must
@@ -268,7 +285,7 @@ class _Renderer:
         if len(prefix) == len(value) and len(encoded) <= available:
             return value, len(encoded)
 
-        self.truncated = True
+        self._truncated = True
         if available < 3:
             return "", 2
 
@@ -283,7 +300,7 @@ class _Renderer:
         text = prefix[:low] + "…"
         return text, len(_json(text))
 
-    def value(
+    def _value(
         self,
         value: object,
         available: int,
@@ -294,13 +311,13 @@ class _Renderer:
         charged: bool = False,
     ) -> tuple[object, int] | None:
         if available < 2:
-            self.truncated = True
+            self._truncated = True
             return None
 
-        if self.nodes <= 0:
+        if self._nodes <= 0:
             return self._omission(available)
 
-        self.nodes -= 1
+        self._nodes -= 1
         if depth >= _MAX_DEPTH:
             return self._omission(available)
 
@@ -314,11 +331,11 @@ class _Renderer:
                 charged=charged,
             )
 
-        if self.resource_text and isinstance(value, AnyUrl):
+        if self._resource_text and isinstance(value, AnyUrl):
             value = str(value)
 
         if isinstance(value, str):
-            if self.sanitized:
+            if self._sanitized:
                 return self._text(value, available)
 
             # Charge raw text before inspecting it, and nested JSON again before
@@ -337,12 +354,12 @@ class _Renderer:
                 # Parsing limits and duplicate keys must not expose unchecked text.
                 return self._omission(available)
             if parsed is not _NOT_JSON:
-                rendered = self.value(
+                rendered = self._value(
                     parsed, max(2, available - 2), depth + 1, charged=True
                 )
                 safe = _json(rendered[0]) if rendered is not None else "null"
             else:
-                text = cast(str, redact_known_secrets(value, self.secrets))
+                text = cast(str, redact_known_secrets(value, self._secrets))
                 safe = redact_secret_pairs(text)
 
             return self._text(safe, available)
@@ -377,29 +394,29 @@ class _Renderer:
     ) -> tuple[dict[str, object], int] | None:
         kind = _block_type(value) if block else None
         fields = _fields(value)
-        if block and not self.sanitized:
+        if block and not self._sanitized:
             fields = self._content_fields(fields, text=kind == "text")
 
         parts: dict[str, object] = {}
         used = 2
         kept: set[str] = set()
         for name, alias in fields:
-            if self.nodes <= 0 or available - used < 5:
-                self.truncated = True
+            if self._nodes <= 0 or available - used < 5:
+                self._truncated = True
                 break
 
-            self.nodes -= 1
+            self._nodes -= 1
             if not charged and not self._take_text(alias):
                 continue
 
             if len(alias) > available - used - 5:
-                self.truncated = True
+                self._truncated = True
                 continue
 
             output_name = alias
             omitted_body = (
                 resource
-                and (alias == "blob" or (alias == "text" and not self.resource_text))
+                and (alias == "blob" or (alias == "text" and not self._resource_text))
             ) or (block and kind in {"image", "audio"} and alias == "data")
             if omitted_body:
                 output_name = (
@@ -408,24 +425,24 @@ class _Renderer:
 
             safe_key = (
                 output_name
-                if self.sanitized
-                else cast(str, redact_known_secrets(output_name, self.secrets))
+                if self._sanitized
+                else cast(str, redact_known_secrets(output_name, self._secrets))
             )
             if safe_key in parts:
-                self.truncated = True
+                self._truncated = True
                 continue
 
             if len(safe_key) > available - used - 5:
-                self.truncated = True
+                self._truncated = True
                 continue
 
             encoded_key = _json(safe_key)
             remaining = available - used - len(encoded_key) - 1 - bool(parts)
             if remaining < 2:
-                self.truncated = True
+                self._truncated = True
                 break
 
-            if not self.sanitized and is_secret_key(alias):
+            if not self._sanitized and is_secret_key(alias):
                 rendered: tuple[object, int] | None = self._text(
                     "[redacted]", remaining
                 )
@@ -434,7 +451,7 @@ class _Renderer:
                 if omitted_body:
                     item = len(item) if isinstance(item, str) else 0
 
-                rendered = self.value(
+                rendered = self._value(
                     item,
                     remaining,
                     depth + 1,
@@ -452,10 +469,10 @@ class _Renderer:
 
         if (
             block
-            and not self.sanitized
+            and not self._sanitized
             and ("type" not in kept or (kind == "text" and "text" not in kept))
         ):
-            self.truncated = True
+            self._truncated = True
             return None
 
         return parts, used
@@ -479,11 +496,11 @@ class _Renderer:
         used = 2
         for index in range(len(value)):
             remaining = available - used - bool(parts)
-            if self.nodes <= 0 or remaining < 2:
-                self.truncated = True
+            if self._nodes <= 0 or remaining < 2:
+                self._truncated = True
                 break
 
-            rendered = self.value(value[index], remaining, depth + 1, charged=charged)
+            rendered = self._value(value[index], remaining, depth + 1, charged=charged)
             if rendered is None:
                 break
 
@@ -493,7 +510,7 @@ class _Renderer:
 
         return parts, used
 
-    def content(
+    def _content(
         self,
         value: Sequence[object],
         available: int,
@@ -513,11 +530,11 @@ class _Renderer:
                 continue
 
             remaining = available - used - bool(parts)
-            if self.nodes <= 0 or remaining < 2:
-                self.truncated = True
+            if self._nodes <= 0 or remaining < 2:
+                self._truncated = True
                 break
 
-            rendered = self.value(block, remaining, block=True)
+            rendered = self._value(block, remaining, block=True)
             if rendered is None:
                 break
 

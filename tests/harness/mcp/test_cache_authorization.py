@@ -115,12 +115,10 @@ def fixture_fake_peer(install_connection: ConnectionInstaller) -> _FakePeer:
         peer.open_calls += 1
         if peer.open_error is not None:
             raise peer.open_error
-        connection.client = SimpleNamespace(
-            list_tools=peer.list_tools,
-            call_tool=peer.call_tool,
-            session=SimpleNamespace(protocol_version="2026-07-28"),
+        connection.become_ready(
+            SimpleNamespace(list_tools=peer.list_tools, call_tool=peer.call_tool),
+            "2026-07-28",
         )
-        connection.protocol_version = "2026-07-28"
 
     install_connection(prepare)
     return peer
