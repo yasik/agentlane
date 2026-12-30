@@ -434,7 +434,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(stream_task.cancel)
+        stream.bind_task(stream_task)
         return stream
 
     async def run_events(
@@ -459,7 +459,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(stream_task.cancel)
+        stream.bind_task(stream_task)
         return stream
 
     def _resolved_runner(self) -> Runner:
@@ -624,11 +624,10 @@ class DefaultAgent(AgentBase):
             run_state=initial_state,
             hooks=self._hooks,
         )
-        with _raise_agent_run_error(runtime_agent):
-            low_level_stream = await runtime_agent.enqueue_input_stream(
-                input,
-                cancellation_token=cancellation_token,
-            )
+        low_level_stream = await runtime_agent.enqueue_input_stream(
+            input,
+            cancellation_token=cancellation_token,
+        )
 
         with _raise_agent_run_error(low_level_stream):
             return await stream.relay(low_level_stream)
@@ -693,12 +692,11 @@ class DefaultAgent(AgentBase):
             run_state=initial_state,
             hooks=self._hooks,
         )
-        with _raise_agent_run_error(runtime_agent):
-            low_level_stream = await runtime_agent.enqueue_input_events(
-                input,
-                approval_events=approval_events,
-                cancellation_token=cancellation_token,
-            )
+        low_level_stream = await runtime_agent.enqueue_input_events(
+            input,
+            approval_events=approval_events,
+            cancellation_token=cancellation_token,
+        )
 
         with _raise_agent_run_error(low_level_stream):
             return await stream.relay(low_level_stream)
@@ -787,7 +785,7 @@ def _raise_agent_run_error(
     try:
         yield
     except (Exception, asyncio.CancelledError):
-        # Without a failure of the run, the caller closed the stream.
+        # Without a failure, the caller closed the stream before the run.
         failure = source.run_failure
         if failure is None:
             raise

@@ -508,14 +508,16 @@ async def test_terminal_run_input_shapes_forward_cancellation(input_kind: str) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["stream", "events"])
-async def test_cancelled_drain_resolves_active_and_queued_streams_and_can_restart(
+async def test_cancelled_stream_does_not_affect_the_queued_stream(
     mode: _RunMode,
 ) -> None:
     before = asyncio.all_tasks()
     calls: list[str] = []
     token = CancellationToken()
     blocked = _LifecycleShim("blocked", calls, wait_at="start")
-    model = StreamingSequenceModel([make_assistant_response("recovered")])
+    model = StreamingSequenceModel(
+        [make_assistant_response("second"), make_assistant_response("third")]
+    )
     agent = Agent(
         SingleThreadedRuntimeEngine(),
         Runner(),
@@ -529,31 +531,32 @@ async def test_cancelled_drain_resolves_active_and_queued_streams_and_can_restar
     second = await enqueue("second")
     assert agent.pending_input_count == 1
 
+    blocked.release.set()
     token.cancel()
     try:
-        for stream in (first, second):
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(stream.result(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first.result(), 1)
 
+        result = await asyncio.wait_for(second.result(), 1)
+        assert result.final_output == "second"
         assert not agent.is_running
         assert agent.pending_input_count == 0
-        assert agent.run_state is None
-        assert not model.calls
 
-        blocked.release.set()
-        recovered = await enqueue("retry")
-        try:
-            result = await asyncio.wait_for(recovered.result(), 1)
-            assert result.final_output == "recovered"
-        finally:
-            await recovered.aclose()
+        # The conversation has the input of the successful run only.
+        assert result.run_state is not None
+        assert result.run_state.history[0] == "second"
+
+        async with await enqueue("third") as third:
+            result = await asyncio.wait_for(third.result(), 1)
+            assert result.final_output == "third"
     finally:
         for stream in (first, second):
             await stream.aclose()
             with suppress(BaseException):
                 await stream.result()
 
-    assert calls.count("blocked:end") == 2
+    # Each of the three runs ends, also the cancelled one.
+    assert calls.count("blocked:end") == 3
     await _assert_no_task_leaks(before)
 
 

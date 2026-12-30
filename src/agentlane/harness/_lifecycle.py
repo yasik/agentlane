@@ -2,8 +2,8 @@
 
 The lifecycle owns the per-agent run state and input queue. Its core
 responsibility is sequencing: when multiple inputs arrive for the same
-``AgentId``, only one runner turn executes at a time. Later arrivals are
-queued and drained in order after the active turn completes.
+``AgentId``, only one run executes at a time. Each input runs in the task of its
+own caller or stream, so the end of one input does not affect the others.
 
 Key invariants maintained here:
 
@@ -14,15 +14,14 @@ Key invariants maintained here:
   baseline.
 - **Durable baseline**: the baseline never contains ephemeral messages. Run
   input can contain them; the lifecycle removes them when it freezes the state.
-- **Fair drain**: queued inputs are processed one-at-a-time in FIFO order.
+- **Fair queue**: inputs wait for one lock and run one at a time in FIFO order.
   The lifecycle never batches multiple inputs into a single runner call.
 """
 
 import asyncio
 import re
-from asyncio import Future, get_running_loop
-from collections import deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
@@ -357,27 +356,6 @@ class LifecycleRunner[AgentT: Task](Protocol):
     ) -> RunEventStream: ...
 
 
-@dataclass(slots=True)
-class _QueuedRunInput:
-    """One pending inbound run input waiting for runner execution.
-
-    Each input has one completion target: a future for terminal calls or
-    a stream handle for streamed calls.
-    """
-
-    run_input: RunInput
-    """Public run input queued for the next runner invocation."""
-
-    completion: Future[RunResult] | RunStream | RunEventStream
-    """Required destination for this input's result or error."""
-
-    cancellation_token: CancellationToken | None
-    """Optional cancellation token for the runner turn."""
-
-    approval_events: AsyncIterator["ToolApprovalEvent"] | None = None
-    """Optional brokered approval event source for event-streamed inputs."""
-
-
 class AgentLifecycle[AgentT: Task]:
     """Owns per-agent run state and next-turn input queueing.
 
@@ -385,9 +363,7 @@ class AgentLifecycle[AgentT: Task]:
 
     1. **State ownership** — it holds the frozen ``RunState`` baseline and
        runs each runner turn on a branch of it.
-    2. **Queue drain** — when the agent is already running, new inputs are
-       appended to an internal queue. The first enqueuer becomes the
-       "drainer" and processes all pending inputs sequentially.
+    2. **Queueing** — while the agent runs, new inputs wait in FIFO order.
     """
 
     def __init__(
@@ -406,26 +382,23 @@ class AgentLifecycle[AgentT: Task]:
         self._run_state = run_state.as_frozen() if run_state is not None else None
 
         self._run_failure: RunFailure | None = None
-        self._pending_inputs: deque[_QueuedRunInput] = deque()
-        self._is_running = False
         self._bound_shim_manager: BoundShimManager | None = None
         self._resolved_hooks: RunnerHooks | None = None
 
-        # Guards `_pending_inputs` and `_is_running`. Held only for queue
-        # bookkeeping — never during expensive operations like a state branch
-        # or a runner invocation.
-        self._lock = asyncio.Lock()
-        self._bind_lock = asyncio.Lock()
+        # One run holds this lock. `asyncio.Lock` serves the inputs that wait in
+        # the order of their arrival.
+        self._run_lock = asyncio.Lock()
+        self._input_count = 0
 
     @property
     def is_running(self) -> bool:
-        """Return whether the lifecycle is currently executing a runner turn."""
-        return self._is_running
+        """Return whether an input runs or waits for its run."""
+        return self._input_count > 0
 
     @property
     def pending_input_count(self) -> int:
         """Return the number of queued run inputs not yet started."""
-        return len(self._pending_inputs)
+        return self._input_count - self._run_lock.locked()
 
     @property
     def run_state(self) -> RunState | None:
@@ -455,35 +428,18 @@ class AgentLifecycle[AgentT: Task]:
         run_input: RunInput,
         cancellation_token: CancellationToken | None = None,
     ) -> RunResult:
-        """Queue one run input and wait for the final result.
-
-        If the agent is idle, the calling coroutine becomes the drainer and
-        processes this input (and any that arrive while it runs) in a loop.
-        If the agent is already running, the input is simply appended; the
-        active drainer will pick it up after the current turn finishes.
-        """
-        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
-        future: Future[RunResult] = get_running_loop().create_future()
-        queued_input = _QueuedRunInput(
-            run_input=run_input,
-            completion=future,
-            cancellation_token=cancellation_token,
+        """Wait for the earlier inputs, run one input, and return its result."""
+        return await self._run_input(
+            agent,
+            run_input,
+            cancellation_token,
+            lambda state: runner.run(
+                agent=agent,
+                state=state,
+                hooks=self._resolved_hooks,
+                cancellation_token=cancellation_token,
+            ),
         )
-        should_drain = False
-
-        async with self._lock:
-            self._pending_inputs.append(queued_input)
-            if not self._is_running:
-                # First enqueuer claims the drain responsibility.
-                self._is_running = True
-                should_drain = True
-
-        if should_drain:
-            await self._drain_pending_inputs(agent=agent, runner=runner)
-
-        # Every caller awaits its own future, regardless of whether it was
-        # the drainer or a later arrival.
-        return await future
 
     async def enqueue_input_stream(
         self,
@@ -494,33 +450,18 @@ class AgentLifecycle[AgentT: Task]:
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
         """Queue one streamed run input and return its live stream handle."""
-        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
-
-        # The end of the stream must not cancel other work of the caller.
-        internal_token = (cancellation_token or CancellationToken()).child()
-        stream = RunStream(on_close=internal_token.cancel)
-
-        queued_input = _QueuedRunInput(
-            run_input=run_input,
-            completion=stream,
-            cancellation_token=internal_token,
+        return self._start_stream(
+            agent,
+            RunStream,
+            run_input,
+            cancellation_token,
+            lambda state, token: runner.run_stream(
+                agent=agent,
+                state=state,
+                hooks=self._resolved_hooks,
+                cancellation_token=token,
+            ),
         )
-        should_drain = False
-
-        # Only the first enqueuer starts a drainer; later inputs share its queue.
-        async with self._lock:
-            self._pending_inputs.append(queued_input)
-            if not self._is_running:
-                self._is_running = True
-                should_drain = True
-
-        if should_drain:
-            drain_task = asyncio.create_task(
-                self._drain_pending_inputs(agent=agent, runner=runner)
-            )
-            drain_task.add_done_callback(_consume_drain_task_result)
-
-        return stream
 
     async def enqueue_input_events(
         self,
@@ -532,196 +473,132 @@ class AgentLifecycle[AgentT: Task]:
         cancellation_token: CancellationToken | None = None,
     ) -> RunEventStream:
         """Queue one event-streamed run input and return its live stream handle."""
-        await self._ensure_bound_extensions(agent=agent, run_input=run_input)
-
-        # The end of the stream must not cancel other work of the caller.
-        internal_token = (cancellation_token or CancellationToken()).child()
-        stream = RunEventStream(on_close=internal_token.cancel)
-
-        queued_input = _QueuedRunInput(
-            run_input=run_input,
-            completion=stream,
-            cancellation_token=internal_token,
-            approval_events=approval_events,
+        return self._start_stream(
+            agent,
+            RunEventStream,
+            run_input,
+            cancellation_token,
+            lambda state, token: runner.run_events(
+                agent=agent,
+                state=state,
+                hooks=self._resolved_hooks,
+                approval_events=approval_events,
+                cancellation_token=token,
+            ),
         )
-        should_drain = False
 
-        # Only the first enqueuer starts a drainer; later inputs share its queue.
-        async with self._lock:
-            self._pending_inputs.append(queued_input)
-            if not self._is_running:
-                self._is_running = True
-                should_drain = True
-
-        if should_drain:
-            drain_task = asyncio.create_task(
-                self._drain_pending_inputs(agent=agent, runner=runner)
-            )
-            drain_task.add_done_callback(_consume_drain_task_result)
-
-        return stream
-
-    async def _ensure_bound_extensions(
-        self, *, agent: AgentT, run_input: RunInput
-    ) -> None:
-        """Bind shims and resolve the cached hook composition once."""
+    async def _bind_extensions(self, agent: AgentT) -> None:
+        """Bind the shims and compose the hooks before the first run."""
         if self._bound_shim_manager is not None:
             return
 
-        async with self._bind_lock:
-            if self._bound_shim_manager is not None:
-                return
+        self._bound_shim_manager = await BoundShimManager.bind(
+            shims=self._descriptor.shims,
+            context=ShimBindingContext(
+                task=agent,
+            ),
+        )
+        self._resolved_hooks = coerce_runner_hooks(
+            self._configured_hooks,
+            self._bound_shim_manager.runner_hooks,
+        )
+
+    def _start_stream[StreamT: (RunStream, RunEventStream)](
+        self,
+        agent: AgentT,
+        stream_type: type[StreamT],
+        run_input: RunInput,
+        cancellation_token: CancellationToken | None,
+        open_source: Callable[[RunState, CancellationToken], StreamT],
+    ) -> StreamT:
+        """Run one input in its own task and return the stream of its outcome."""
+        # The end of the stream must not cancel other work of the caller.
+        token = (cancellation_token or CancellationToken()).child()
+        stream = stream_type(on_close=token.cancel)
+
+        async def relay(state: RunState) -> RunResult:
+            source = open_source(state, token)
+            try:
+                return await stream.relay(source)
+            finally:
+                # The next input must not start during the cleanup of this run.
+                await source.wait_closed()
+
+        async def run() -> None:
+            try:
+                result = await self._run_input(agent, run_input, token, relay)
+            except BaseException as exc:
+                # An input that did not run must not report the failure of the
+                # run before it.
+                failure = self._run_failure
+                if failure is not None and failure.error is not exc:
+                    failure = None
+
+                stream.fail(exc, failure)
+                if not isinstance(exc, Exception):
+                    raise
+            else:
+                stream.finish(result)
+
+        # The eager start gives this input its place in the queue now, before an
+        # input that the caller adds next.
+        loop = asyncio.get_running_loop()
+        stream.bind_task(asyncio.Task(run(), loop=loop, eager_start=True))
+
+        return stream
+
+    async def _run_input(
+        self,
+        agent: AgentT,
+        run_input: RunInput,
+        cancellation_token: CancellationToken | None,
+        execute: Callable[[RunState], Awaitable[RunResult]],
+    ) -> RunResult:
+        """Run one input after the earlier ones and keep its conversation.
+
+        A failed or cancelled run does not change the baseline, so the next
+        input continues from the last successful run.
+        """
+        async with self._place_in_queue():
+            # Clear the last run first, so that a failure here cannot report its
+            # state.
+            self._run_failure = None
+            state = self._next_state(run_input)
 
             try:
-                self._bound_shim_manager = await BoundShimManager.bind(
-                    shims=self._descriptor.shims,
-                    context=ShimBindingContext(
-                        task=agent,
-                    ),
-                )
+                # Skip a cancelled input before opening a model session.
+                if cancellation_token is not None and cancellation_token.is_cancelled:
+                    raise asyncio.CancelledError
+
+                await self._bind_extensions(agent)
+                result = await execute(state)
+
+                # A runner can return a different final state than the branch
+                # that it got, as after a handoff. The working state then takes
+                # that conversation, so a state of a different owner stays as it is.
+                final_state = result.run_state
+                if final_state is not None and final_state is not state:
+                    state.adopt(final_state)
             except BaseException as exc:
-                self._run_failure = RunFailure(exc, self._next_state(run_input))
+                self._run_failure = RunFailure(exc, state)
                 raise
 
-            self._resolved_hooks = coerce_runner_hooks(
-                self._configured_hooks,
-                self._bound_shim_manager.runner_hooks,
-            )
+            # Ephemeral context ends with the run, so `freeze()` removes it. The
+            # baseline and the result then hold the same frozen state.
+            state.freeze()
+            self._run_state = state
 
-    async def _drain_pending_inputs(
-        self,
-        *,
-        agent: AgentT,
-        runner: LifecycleRunner[AgentT],
-    ) -> None:
-        """Drain queued turns sequentially until the queue is empty.
+            return result.with_state(state)
 
-        Each iteration:
-          1. Pop one input under the lock (minimal critical section).
-          2. Build a private working ``RunState`` outside the lock.
-          3. Invoke the runner for that single input.
-          4. On success, freeze the working state as the new baseline.
-          5. Resolve or fail the caller's future.
-
-        If a ``BaseException`` (e.g. ``KeyboardInterrupt``) escapes the
-        loop, all remaining queued futures are failed and the lifecycle
-        resets to idle.
-        """
-        active_input: _QueuedRunInput | None = None
-        working_state: RunState | None = None
-        hooks = self._resolved_hooks
-
+    @asynccontextmanager
+    async def _place_in_queue(self) -> AsyncGenerator[None]:
+        """Wait for the earlier inputs and keep the later ones out."""
+        self._input_count += 1
         try:
-            while True:
-                async with self._lock:
-                    if not self._pending_inputs:
-                        self._is_running = False
-                        return
-
-                    active_input = self._pending_inputs.popleft()
-
-                # Build working state (outside lock). Clear the last run first, so
-                # that a failure here cannot report its state.
-                self._run_failure = None
-                working_state = None
-                working_state = self._next_state(active_input.run_input)
-
-                if (
-                    active_input.cancellation_token is not None
-                    and active_input.cancellation_token.is_cancelled
-                ):
-                    # Skip cancelled queued input before opening a model session.
-                    exc = asyncio.CancelledError()
-                    self._fail_run(active_input, exc, working_state)
-                    active_input = None
-                    continue
-
-                # Execute one runner turn
-                try:
-                    if isinstance(active_input.completion, Future):
-                        result = await runner.run(
-                            agent=agent,
-                            state=working_state,
-                            hooks=hooks,
-                            cancellation_token=active_input.cancellation_token,
-                        )
-                    elif isinstance(active_input.completion, RunEventStream):
-                        result = await active_input.completion.relay(
-                            runner.run_events(
-                                agent=agent,
-                                state=working_state,
-                                hooks=hooks,
-                                approval_events=active_input.approval_events,
-                                cancellation_token=active_input.cancellation_token,
-                            )
-                        )
-                    else:
-                        result = await active_input.completion.relay(
-                            runner.run_stream(
-                                agent=agent,
-                                state=working_state,
-                                hooks=hooks,
-                                cancellation_token=active_input.cancellation_token,
-                            )
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    # Runner failures are contained: only this input's
-                    # future is failed. The persisted baseline is unchanged,
-                    # so subsequent queued inputs start from the last good
-                    # state.
-                    self._fail_run(active_input, exc, working_state)
-                else:
-                    # Keep the working state only after success, ensuring
-                    # the baseline always reflects a completed turn. A runner
-                    # can return a different final state than the branch that
-                    # it got. The working state then takes that conversation,
-                    # as after a handoff, so a state of a different owner stays
-                    # as it is.
-                    final_state = result.run_state
-                    if final_state is not None and final_state is not working_state:
-                        working_state.adopt(final_state)
-
-                    # Ephemeral context ends with the run, so `freeze()`
-                    # removes it. The baseline and the result then hold the
-                    # same frozen state.
-                    working_state.freeze()
-                    self._run_state = working_state
-                    _resolve_queued_input(
-                        active_input, result.with_state(working_state)
-                    )
-
-                # Keep the active input until its outcome is delivered. An
-                # escaping cancellation must still fail its stream or future.
-                active_input = None
-
-        except BaseException as exc:
-            # Catastrophic failure (cancellation, KeyboardInterrupt, etc.).
-            # Fail any in-flight and remaining queued futures, then reset.
-            if active_input is not None:
-                if working_state is not None:
-                    self._fail_run(active_input, exc, working_state)
-                else:
-                    _fail_queued_input(active_input, exc)
-
-            async with self._lock:
-                pending_inputs = list(self._pending_inputs)
-                self._pending_inputs.clear()
-                self._is_running = False
-
-            for queued_input in pending_inputs:
-                _fail_queued_input(queued_input, exc)
-
-            raise
-
-    def _fail_run(
-        self, active_input: _QueuedRunInput, exc: BaseException, state: RunState
-    ) -> None:
-        """Record the failure of one run and report it to the caller."""
-        self._run_failure = RunFailure(exc, state)
-
-        # The next queued run can start before the consumer of a stream reads the
-        # failure, so the stream keeps its own.
-        _fail_queued_input(active_input, exc, self._run_failure)
+            async with self._run_lock:
+                yield
+        finally:
+            self._input_count -= 1
 
     def _next_state(self, run_input: RunInput) -> RunState:
         """Build the private working state for one input."""
@@ -812,48 +689,3 @@ def _copied_input_value(value: object) -> object:
         return value.model_copy(deep=True)
 
     return value
-
-
-def _set_future_result(future: Future[RunResult], value: RunResult) -> None:
-    """Resolve a future once, guarding against double-resolution."""
-    if not future.done():
-        future.set_result(value)
-
-
-def _set_future_exception(
-    future: Future[RunResult],
-    exc: BaseException,
-) -> None:
-    """Fail a future once, guarding against double-resolution."""
-    if not future.done():
-        if isinstance(exc, asyncio.CancelledError):
-            future.cancel()
-        else:
-            future.set_exception(exc)
-
-
-def _resolve_queued_input(queued_input: _QueuedRunInput, result: RunResult) -> None:
-    """Resolve one queued terminal or streaming input successfully."""
-    if isinstance(queued_input.completion, Future):
-        _set_future_result(queued_input.completion, result)
-    else:
-        queued_input.completion.finish(result)
-
-
-def _fail_queued_input(
-    queued_input: _QueuedRunInput,
-    exc: BaseException,
-    run_failure: RunFailure | None = None,
-) -> None:
-    """Fail one queued terminal or streaming input."""
-    if isinstance(queued_input.completion, Future):
-        _set_future_exception(queued_input.completion, exc)
-    else:
-        queued_input.completion.fail(exc, run_failure)
-
-
-def _consume_drain_task_result(task: asyncio.Task[None]) -> None:
-    """Consume a background drain task result to avoid unhandled warnings."""
-    if task.cancelled():
-        return
-    _ = task.exception()

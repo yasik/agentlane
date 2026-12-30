@@ -21,6 +21,7 @@ class BaseRunStream[T](AsyncIterator[T]):
         on_close: Callable[[], None] | None = None,
     ) -> None:
         self._steer: Callable[[SteeringInput], Awaitable[SteeringReceipt]] | None = None
+        self._task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[object] = asyncio.Queue()
         self._result_future: asyncio.Future[RunResult] = (
             asyncio.get_running_loop().create_future()
@@ -42,6 +43,11 @@ class BaseRunStream[T](AsyncIterator[T]):
     ) -> None:
         """Bind the control operation for this run or its lifecycle relay."""
         self._steer = handler
+
+    def bind_task(self, task: asyncio.Task[None]) -> None:
+        """Bind the task that produces this stream. The end of the stream cancels it."""
+        self._task = task
+        self.add_cleanup(task.cancel)
 
     async def steer(self, input: SteeringInput) -> SteeringReceipt:
         """Submit native user input after response.created; inspect its live receipt."""
@@ -84,6 +90,9 @@ class BaseRunStream[T](AsyncIterator[T]):
         ends, `source` is closed.
         """
         self.bind_steering(source.steer)
+
+        # Close the source together with this stream. A later second cancellation
+        # would interrupt the cleanup of the run.
         self.add_cleanup(source.close)
 
         async with source:
@@ -93,7 +102,7 @@ class BaseRunStream[T](AsyncIterator[T]):
             return await source.result()
 
     def close(self) -> None:
-        """Stop the run of this stream and end the iteration.
+        """Stop the run of this stream and end the iteration, but do not wait.
 
         `result()` then raises `asyncio.CancelledError`, unless the run ended
         before. A second call has no effect.
@@ -113,6 +122,15 @@ class BaseRunStream[T](AsyncIterator[T]):
     async def aclose(self) -> None:
         """Do the same as `close()`, for `contextlib.aclosing` and similar callers."""
         self.close()
+
+    async def wait_closed(self) -> None:
+        """Wait until the task of a closed stream has ended, with its cleanup.
+
+        Do not call this method from a hook, a tool, or a shim of the same run,
+        because the task waits for them.
+        """
+        if self._task is not None:
+            await asyncio.wait({self._task})
 
     def emit(self, event: T) -> None:
         """Push one live event into the stream."""

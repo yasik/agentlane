@@ -38,7 +38,7 @@ class ScriptedAgent:
             on_close=None if cancellation_token is None else cancellation_token.cancel
         )
         task = asyncio.create_task(self._produce(input, stream))
-        stream.add_cleanup(task.cancel)
+        stream.bind_task(task)
 
         return stream
 

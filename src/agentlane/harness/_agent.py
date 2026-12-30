@@ -184,7 +184,7 @@ class Agent(Task):
 
     @property
     def is_running(self) -> bool:
-        """Return whether the agent is currently executing a runner turn."""
+        """Return whether an input of this agent runs or waits for its run."""
         return self._lifecycle.is_running
 
     @property

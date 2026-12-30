@@ -119,7 +119,7 @@ class Runner:
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(stream_task.cancel)
+        stream.bind_task(stream_task)
 
         return stream
 
@@ -160,7 +160,7 @@ class Runner:
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(stream_task.cancel)
+        stream.bind_task(stream_task)
 
         return stream
 

@@ -174,8 +174,12 @@ re-entered concurrently.
 That means:
 
 1. one input may actively run
-2. later inputs for the same agent are queued
-3. queued inputs are drained in FIFO order
+2. later inputs for the same agent wait, and they run in the order of their arrival
+3. the next run starts after the cleanup of the previous run
+
+The end of one input does not affect the others. If you cancel a caller, close its
+stream, or cancel its token, only its own run stops. An input that you cancel while it
+waits does not run.
 
 This is what makes resumable state practical. The framework does not need to
 guess how to merge multiple overlapping runs for the same agent instance.
