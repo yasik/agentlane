@@ -109,6 +109,18 @@ class SessionState:
     chart_snapshot: str | None = None
     review_counter: int = 0
 
+    def load_chart(self, snapshot: str) -> None:
+        """Keep the chart snapshot that the next reviews use."""
+        self.chart_snapshot = snapshot
+
+    def start_review(self) -> tuple[str, str]:
+        """Start the next review and return its id and the loaded chart."""
+        if self.chart_snapshot is None:
+            raise RuntimeError("Chart snapshot must be loaded before parallel review.")
+
+        self.review_counter += 1
+        return f"review-{self.review_counter:02d}", self.chart_snapshot
+
 
 @dataclass(slots=True)
 class ClinicalReviewTask:
@@ -161,7 +173,6 @@ class DemoUIState:
     inputs: DemoInputs
     stream_text: str = ""
     reasoning_text: str = ""
-    last_reasoning_text: str = ""
     tool_arguments_text: str = ""
     phases: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     timeline: deque[str] = field(default_factory=lambda: deque(maxlen=16))
@@ -171,17 +182,65 @@ class DemoUIState:
         }
     )
     final_output: str | None = None
+    _last_reasoning_chunk: str = field(default="", init=False)
 
-    def append_timeline(
-        self, actor: str, message: str, *, style: str | None = None
-    ) -> None:
-        """Append one formatted timeline line."""
-        actor_style = style or ACTOR_STYLES.get(actor, "white")
-        timestamp = datetime.now().strftime("%H:%M:%S")
+    def record_event(self, event: DemoEvent) -> None:
+        """Add one event to the timeline and update the specialist it reports on."""
+        actor_style = ACTOR_STYLES.get(event.actor, "white")
         self.timeline.append(
-            f"[dim][{timestamp}][/dim] [{actor_style}]{actor:<20}[/{actor_style}] "
-            f"[dim]|[/dim] {message}"
+            f"[dim][{event.timestamp}][/dim] "
+            f"[{actor_style}]{event.actor:<20}[/{actor_style}] "
+            f"[dim]|[/dim] {event.message}"
         )
+
+        if event.status_target is not None:
+            # Keep each part of the status that the event does not give.
+            current_state, current_detail = self.specialist_statuses[
+                event.status_target
+            ]
+            self.specialist_statuses[event.status_target] = (
+                event.status_state or current_state,
+                event.status_detail or current_detail,
+            )
+
+    def begin_phase(self, phase: str) -> None:
+        """Show a new model phase. A repeat of the current phase has no effect."""
+        if self.phases and self.phases[-1] == phase:
+            return
+
+        self.phases.append(phase)
+        self.record_event(
+            DemoEvent(
+                timestamp=datetime.now().strftime("%H:%M:%S"),
+                actor="stream",
+                message=f"→ model phase `{phase}`",
+            )
+        )
+
+    def append_reasoning(self, chunk: str) -> None:
+        """Add one reasoning chunk without rewriting the earlier stream."""
+        if not chunk or chunk == self._last_reasoning_chunk:
+            return
+
+        # A chunk that extends the last chunk holds the full text so far.
+        if self._last_reasoning_chunk and chunk.startswith(self._last_reasoning_chunk):
+            self.reasoning_text = chunk
+        else:
+            self.reasoning_text += chunk
+
+        self._last_reasoning_chunk = chunk
+
+    def append_text(self, delta: str) -> None:
+        """Add one piece of the streamed answer."""
+        self.stream_text += delta
+
+    def append_tool_arguments(self, delta: str) -> None:
+        """Add one piece of the streamed tool arguments."""
+        self.tool_arguments_text += delta
+
+    def finish(self, final_output: str) -> None:
+        """Keep the final output for the summary after the dashboard exits."""
+        self.final_output = final_output
 
 
 class DemoTelemetry:
@@ -834,27 +893,8 @@ def _tail_text(value: str, max_chars: int) -> str:
     return value[-max_chars:]
 
 
-def append_reasoning_chunk(state: DemoUIState, reasoning_chunk: str) -> None:
-    """Append one reasoning event without rewriting the earlier stream."""
-    if not reasoning_chunk:
-        return
-
-    if reasoning_chunk == state.last_reasoning_text:
-        return
-
-    if state.last_reasoning_text and reasoning_chunk.startswith(
-        state.last_reasoning_text
-    ):
-        state.reasoning_text = reasoning_chunk
-    else:
-        state.reasoning_text += reasoning_chunk
-
-    state.last_reasoning_text = reasoning_chunk
-
-
 async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
     """Consume top-level model stream events into the dashboard state."""
-    last_openai_phase: str | None = None
     async for event in stream:
         model_event = _coerce_stream_event(event)
         if (
@@ -866,16 +906,16 @@ async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
                 if isinstance(model_event.reasoning, str)
                 else str(model_event.reasoning)
             )
-            append_reasoning_chunk(state, reasoning_chunk)
+            state.append_reasoning(reasoning_chunk)
             continue
         if model_event.kind == ModelStreamEventKind.TEXT_DELTA and model_event.text:
-            state.stream_text += model_event.text
+            state.append_text(model_event.text)
             continue
         if (
             model_event.kind == ModelStreamEventKind.TOOL_CALL_ARGUMENTS_DELTA
             and model_event.arguments_delta
         ):
-            state.tool_arguments_text += model_event.arguments_delta
+            state.append_tool_arguments(model_event.arguments_delta)
             continue
         if (
             model_event.kind == ModelStreamEventKind.PROVIDER
@@ -883,10 +923,8 @@ async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
         ):
             raw_item = getattr(model_event.raw, "item", None)
             raw_phase = getattr(raw_item, "phase", None)
-            if isinstance(raw_phase, str) and raw_phase != last_openai_phase:
-                last_openai_phase = raw_phase
-                state.phases.append(raw_phase)
-                state.append_timeline("stream", f"→ model phase `{raw_phase}`")
+            if isinstance(raw_phase, str):
+                state.begin_phase(raw_phase)
 
 
 async def drain_telemetry(
@@ -904,20 +942,7 @@ async def drain_telemetry(
         except TimeoutError:
             continue
 
-        actor_style = ACTOR_STYLES.get(event.actor, "white")
-        state.timeline.append(
-            f"[dim][{event.timestamp}][/dim] "
-            f"[{actor_style}]{event.actor:<20}[/{actor_style}] "
-            f"[dim]|[/dim] {event.message}"
-        )
-        if event.status_target is not None:
-            current_state, current_detail = state.specialist_statuses[
-                event.status_target
-            ]
-            state.specialist_statuses[event.status_target] = (
-                event.status_state or current_state,
-                event.status_detail or current_detail,
-            )
+        state.record_event(event)
 
 
 async def refresh_dashboard(
@@ -1017,7 +1042,7 @@ async def run_demo(args: argparse.Namespace) -> None:
         async def load_patient_snapshot(patient_label: str) -> str:
             """Load the concise chart snapshot for the current patient."""
             snapshot = build_chart_snapshot(inputs)
-            session.chart_snapshot = snapshot
+            session.load_chart(snapshot)
             telemetry.emit(
                 "tool",
                 f"→ loaded chart snapshot for {patient_label}",
@@ -1027,13 +1052,7 @@ async def run_demo(args: argparse.Namespace) -> None:
         @as_tool
         async def launch_parallel_review(patient_message: str) -> str:
             """Launch the parallel clinical specialist review for the inbox message."""
-            if session.chart_snapshot is None:
-                raise RuntimeError(
-                    "Chart snapshot must be loaded before parallel review."
-                )
-
-            session.review_counter += 1
-            review_id = f"review-{session.review_counter:02d}"
+            review_id, chart_snapshot = session.start_review()
             telemetry.emit(
                 "system", f"→ launching parallel specialist review for {review_id}"
             )
@@ -1051,7 +1070,7 @@ async def run_demo(args: argparse.Namespace) -> None:
                 clinician_name=inputs.clinician_name,
                 patient_label=inputs.patient_label,
                 patient_message=patient_message,
-                chart_snapshot=session.chart_snapshot,
+                chart_snapshot=chart_snapshot,
             )
             specialist_recipients = [
                 (
@@ -1170,7 +1189,7 @@ async def run_demo(args: argparse.Namespace) -> None:
                     if isinstance(result.final_output, str)
                     else str(result.final_output)
                 )
-                state.final_output = final_output
+                state.finish(final_output)
             finally:
                 telemetry_done.set()
                 await telemetry_task
