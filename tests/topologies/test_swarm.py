@@ -49,6 +49,8 @@ from agentlane.models import (
 )
 from agentlane.runtime import CancellationToken
 from agentlane.topologies import (
+    SUBMIT_RESULT_TOOL_NAME,
+    ReviewResult,
     SwarmStatus,
     create_peer,
     run_swarm,
@@ -1266,3 +1268,138 @@ async def test_separate_peer_stops_at_its_own_limit(client: Client) -> None:
 
     # The rejected call is not visible to the hooks of the caller.
     assert limit.calls == hooks.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_run_swarm_review_accepts_after_rejection_and_adds_prompt_fact(
+    client: Client,
+) -> None:
+    seen: list[tuple[str, str]] = []
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        seen.append((name, submitted))
+        if "evidence" not in submitted:
+            return ReviewResult.reject("Include the evidence from the board.")
+        return ReviewResult.accept()
+
+    async def peer_1(call: int) -> ModelResponse:
+        if call == 0:
+            return _call(
+                "comms_post_message",
+                channel="findings",
+                body="Evidence: sensor 4 drifted.",
+                mentions=["peer-2"],
+            )
+        await asyncio.Event().wait()
+        raise AssertionError("peer-1 should stop after acceptance")
+
+    async def peer_2(call: int) -> ModelResponse:
+        if call == 0:
+            return _call(SUBMIT_RESULT_TOOL_NAME, result="Draft without proof.")
+        return _call(
+            SUBMIT_RESULT_TOOL_NAME, result="Final answer with evidence from sensor 4."
+        )
+
+    model = _PeerModel({"peer-1": peer_1, "peer-2": peer_2})
+    result = await _run_swarm(
+        "Find the root cause.",
+        _peers(model),
+        communication=_communication(client),
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "Final answer with evidence from sensor 4."
+    assert seen == [
+        ("peer-2", "Draft without proof."),
+        ("peer-2", "Final answer with evidence from sensor 4."),
+    ]
+    assert SUBMIT_RESULT_TOOL_NAME in model.tool_names["peer-1"]
+    assert SUBMIT_RESULT_TOOL_NAME in model.tool_names["peer-2"]
+    system_prompt = str(model.requests["peer-1"][0][0]["content"])
+    assert "must call the submit_result tool" in system_prompt
+
+
+@pytest.mark.asyncio
+async def test_run_swarm_without_review_omits_submit_tool_and_prompt_sentence(
+    client: Client,
+) -> None:
+    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+    result = await _run_swarm(
+        "Answer.",
+        _peers(model),
+        communication=_communication(client),
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output is None
+    assert SUBMIT_RESULT_TOOL_NAME not in model.tool_names["peer-1"]
+    assert "submit_result" not in str(model.requests["peer-1"][0][0]["content"])
+
+
+@pytest.mark.asyncio
+async def test_run_swarm_review_returns_no_result_when_nobody_submits(
+    client: Client,
+) -> None:
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name, submitted
+        return ReviewResult.accept()
+
+    model = _PeerModel({"peer-1": _answer_at_once, "peer-2": _answer_at_once})
+    result = await _run_swarm(
+        "Answer.",
+        _peers(model),
+        communication=_communication(client),
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.NO_RESULT
+    assert result.output is None
+    assert result.peers["peer-1"].output == "Early answer."
+    assert result.peers["peer-2"].output == "Early answer."
+
+
+@pytest.mark.asyncio
+async def test_run_swarm_divided_work_record_completes_with_mention_wakeup(
+    client: Client,
+) -> None:
+    parts: dict[str, str] = {}
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        parts[name] = submitted
+        return ReviewResult.record(f"Saved {name}'s part.", output=dict(parts))
+
+    async def peer_1(call: int) -> ModelResponse:
+        if call == 0:
+            return _call(SUBMIT_RESULT_TOOL_NAME, result="Backend module complete.")
+        if call == 1:
+            return make_assistant_response("Finished backend.")
+        return make_assistant_response("Thanks, peer-2!")
+
+    async def peer_2(call: int) -> ModelResponse:
+        if call == 0:
+            return _call(SUBMIT_RESULT_TOOL_NAME, result="Frontend module complete.")
+        if call == 1:
+            return _call(
+                "comms_post_message",
+                channel="general",
+                body="Frontend is done too, thanks!",
+                mentions=["peer-1"],
+            )
+        return make_assistant_response("Finished frontend.")
+
+    model = _PeerModel({"peer-1": peer_1, "peer-2": peer_2})
+    result = await _run_swarm(
+        "Build backend and frontend.",
+        _peers(model),
+        communication=_communication(client),
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == {
+        "peer-1": "Backend module complete.",
+        "peer-2": "Frontend module complete.",
+    }
+    assert result.peers["peer-1"].output == "Backend module complete."
+    assert result.peers["peer-2"].output == "Frontend module complete."

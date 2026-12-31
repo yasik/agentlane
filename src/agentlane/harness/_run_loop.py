@@ -643,7 +643,7 @@ class RunLoop:
         # Finish only after the current calls and outstanding results are handled.
         calls = self._executor.not_started()
         if calls:
-            return await self._run_tools(calls, turn.tools, completed, response, span)
+            return await self._run_tools(calls, turn, completed, response, span)
         if self._executor.has_open_calls:
             return None
 
@@ -704,13 +704,13 @@ class RunLoop:
     async def _run_tools(
         self,
         calls: list[ToolCall],
-        tools: Tools | None,
+        turn: PreparedTurn,
         completed: ModelStreamEvent,
         response: ModelResponse,
         span: Span[Any],
     ) -> RunResult | None:
         """Run the calls of one response. Return a result if a handoff ended the run."""
-        tools, called = self._resolve_calls(calls, tools, completed, response)
+        tools, called = self._resolve_calls(calls, turn.tools, completed, response)
 
         # A handoff is the only call of its round. It is not a tool, because the
         # run ends with the result of the next agent.
@@ -731,7 +731,7 @@ class RunLoop:
             calls,
             tools=exec_tools,
             parent_span=span,
-            timeout_exempt=agent_tool_names,
+            timeout_exempt=agent_tool_names | turn.timeout_exempt_tools,
         )
 
         return None

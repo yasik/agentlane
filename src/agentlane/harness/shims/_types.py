@@ -102,6 +102,7 @@ class PreparedTurn:
         "_run",
         "_run_state",
         "_shim_state_updates",
+        "_timeout_exempt_tool_names",
         "_tool_limit_scopes",
         "_tools",
         "_turn_count",
@@ -133,6 +134,7 @@ class PreparedTurn:
         self._prepared_callbacks: list[RequestPreparedCallback] = []
 
         self._excluded_tool_names: set[str] = set()
+        self._timeout_exempt_tool_names: set[str] = set()
         self._unique_tool_names: set[str] = set()
         self._contributed_tool_names: set[str] = (
             {tool.name for tool in tools.normalized_tools}
@@ -191,6 +193,11 @@ class PreparedTurn:
         """One-turn non-persisted messages appended to the rendered request."""
         return tuple(self._request_messages)
 
+    @property
+    def timeout_exempt_tools(self) -> frozenset[str]:
+        """Tool names exempt from `Tools.tool_call_timeout` for this turn."""
+        return frozenset(self._timeout_exempt_tool_names)
+
     @contextmanager
     def limit_added_tools(self, allowed: frozenset[str]) -> Generator[None]:
         """Restrict tools added within this scope to `allowed` before reservation.
@@ -216,12 +223,15 @@ class PreparedTurn:
         tools: tuple[ToolSpec[Any], ...],
         *,
         require_unique_names: bool = False,
+        timeout_exempt: bool = False,
     ) -> None:
         """Merge tools and reject ambiguous names before deduplication.
 
         Existing local contributions keep first-wins precedence. Sources that
         require unique names reserve them for the whole preparation pass,
         including after another shim filters the current tool configuration.
+        Pass `timeout_exempt=True` for control tools (such as swarm submission)
+        that must not be interrupted by the agent's per-tool call timeout.
         """
         if not tools:
             return
@@ -262,6 +272,8 @@ class PreparedTurn:
         self._contributed_tool_names.update(added)
         if require_unique_names:
             self._unique_tool_names.update(added)
+        if timeout_exempt:
+            self._timeout_exempt_tool_names.update(added)
 
     def exclude_tools(self, names: frozenset[str]) -> None:
         """Exclude named tools now and after all shim contributions.

@@ -30,8 +30,22 @@ from agentlane.harness import (
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import Shim, ShimRun
-from agentlane.models import MessageDict, ModelResponse, Tools
-from agentlane.topologies import OnFailure, SwarmResult, SwarmStatus
+from agentlane.models import (
+    MessageDict,
+    ModelResponse,
+    Tool,
+    ToolExecutionContext,
+    Tools,
+)
+from agentlane.runtime import CancellationToken
+from agentlane.topologies import (
+    SUBMIT_RESULT_TOOL_NAME,
+    OnFailure,
+    Review,
+    ReviewResult,
+    SwarmResult,
+    SwarmStatus,
+)
 from agentlane.topologies._swarm_execution import NewInputs, Peer, run_peers
 
 
@@ -81,16 +95,28 @@ async def _nothing_new(idle: Mapping[str, RunState]) -> Mapping[str, RunInput]:
     return {}
 
 
+def _submit(result: str, *, call_id: str = "call-submit") -> ModelResponse:
+    call = make_tool_call(
+        tool_id=call_id,
+        name=SUBMIT_RESULT_TOOL_NAME,
+        arguments=json.dumps({"result": result}),
+    )
+
+    return make_assistant_response(None, tool_calls=[call])
+
+
 async def _run(
     models: Sequence[SequenceModel],
     on_failure: OnFailure | None,
     *,
     new_inputs: NewInputs = _nothing_new,
+    review: Review | None = None,
     timeout: float = 60,
     poll_interval: float = 0.01,
     hooks: Sequence[RunnerHooks] = (),
     shims_of_peer_1: tuple[Shim, ...] = (),
     store_of_peer_1: StateStore | None = None,
+    tools: Tools | None = None,
 ) -> SwarmResult:
     def create_agent(peer: AgentDescriptor, peer_hooks: RunnerHooks) -> DefaultAgent:
         return DefaultAgent(
@@ -99,11 +125,12 @@ async def _run(
             state_store=store_of_peer_1 if peer.name == "peer-1" else None,
         )
 
+    peer_tools = tools if tools is not None else Tools(tools=(echo_tool("echo"),))
     peers = [
         AgentDescriptor(
             name=f"peer-{number}",
             model=model,
-            tools=Tools(tools=(echo_tool("echo"),)),
+            tools=peer_tools,
             shims=shims_of_peer_1 if number == 1 else (),
         )
         for number, model in enumerate(models, start=1)
@@ -113,11 +140,15 @@ async def _run(
     return await asyncio.wait_for(
         run_peers(
             "Goal.",
-            [Peer(peer, create_agent) for peer in peers],
+            [
+                Peer(peer, create_agent, enable_submit=review is not None)
+                for peer in peers
+            ],
             timeout=timeout,
             on_failure=on_failure,
             new_inputs=new_inputs,
             poll_interval=poll_interval,
+            review=review,
         ),
         timeout=10,
     )
@@ -991,3 +1022,385 @@ async def test_swarm_waits_for_the_cleanup_of_each_stopped_peer() -> None:
     assert result.status is SwarmStatus.LIMIT_REACHED
     assert cleaned == ["peer-1", "peer-2"]
     assert asyncio.all_tasks() == before
+
+
+def test_review_result_factories_and_validation() -> None:
+    accepted = ReviewResult.accept()
+    assert accepted.accepted and not accepted.recorded
+    assert accepted.resolve_output("raw") == "raw"
+
+    override = ReviewResult.accept(output={"score": 1.0})
+    assert override.resolve_output("raw") == {"score": 1.0}
+
+    explicit_none = ReviewResult.accept(output=None)
+    assert explicit_none.resolve_output("raw") is None
+
+    rejected = ReviewResult.reject("Missing tests.")
+    assert not rejected.accepted and not rejected.recorded
+    assert rejected.feedback == "Missing tests."
+
+    recorded = ReviewResult.record("Saved part 1.", output={"p1": "raw"})
+    assert recorded.recorded and not recorded.accepted
+    assert recorded.resolve_output("raw") == {"p1": "raw"}
+
+    with pytest.raises(ValueError, match="non-blank"):
+        ReviewResult.reject("   ")
+    with pytest.raises(ValueError, match="non-blank"):
+        ReviewResult.record("")
+
+
+@pytest.mark.asyncio
+async def test_submit_reject_then_accept_stops_all_peers_with_clean_history() -> None:
+    seen: list[tuple[str, str]] = []
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        seen.append((name, submitted))
+        if submitted == "draft":
+            return ReviewResult.reject("Add evidence.")
+        return ReviewResult.accept()
+
+    peer_1 = SequenceModel(
+        [
+            _submit("draft", call_id="c1"),
+            _submit("verified answer", call_id="c2"),
+            # Must never be called after acceptance.
+            make_assistant_response("extra wasted turn"),
+        ]
+    )
+    peer_2 = _work_until_stopped()
+    peer_3 = SequenceModel([make_assistant_response("Idle note.")])
+
+    result = await _run([peer_1, peer_2, peer_3], None, review=review)
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "verified answer"
+    assert result.error is None
+    assert seen == [("peer-1", "draft"), ("peer-1", "verified answer")]
+
+    # Winning peer made no wasted extra LLM call and keeps a valid conversation
+    # ending with the accepted tool result.
+    assert len(peer_1.calls) == 2
+    assert "Add evidence." in str(peer_1.calls[1])
+    winner = result.peers["peer-1"]
+    assert winner.output == "verified answer"
+    assert winner.error is None
+    assert winner.state is not None
+    assert winner.state.history[-1] == {
+        "role": "tool",
+        "tool_call_id": "c2",
+        "name": SUBMIT_RESULT_TOOL_NAME,
+        "content": "Result accepted.",
+    }
+    assert result.peers["peer-2"].error is None
+    assert result.peers["peer-3"].output == "Idle note."
+
+
+@pytest.mark.asyncio
+async def test_accept_can_override_swarm_output_with_structured_value() -> None:
+    async def review(name: str, submitted: str) -> ReviewResult:
+        return ReviewResult.accept(output={"by": name, "summary": submitted})
+
+    result = await _run(
+        [SequenceModel([_submit("all green")]), _work_until_stopped()],
+        None,
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == {"by": "peer-1", "summary": "all green"}
+    assert result.peers["peer-1"].output == "all green"
+
+
+@pytest.mark.asyncio
+async def test_all_peers_idle_without_acceptance_or_record_returns_no_result() -> None:
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name, submitted
+        return ReviewResult.reject("Still incomplete.")
+
+    result = await _run(
+        [
+            SequenceModel([_submit("weak"), make_assistant_response("Gave up.")]),
+            SequenceModel([make_assistant_response("Only my part.")]),
+        ],
+        None,
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.NO_RESULT
+    assert result.output is None
+    assert result.error is None
+    assert result.peers["peer-1"].output == "Gave up."
+    assert result.peers["peer-2"].output == "Only my part."
+
+
+@pytest.mark.asyncio
+async def test_divided_work_record_completes_and_protects_peer_output_on_wakeup() -> (
+    None
+):
+    parts: dict[str, str] = {}
+    woke = False
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        parts[name] = submitted
+        return ReviewResult.record(f"Recorded {name}'s part.", output=dict(parts))
+
+    async def wake_peer_1_once(idle: Mapping[str, RunState]) -> Mapping[str, RunInput]:
+        nonlocal woke
+        if not woke and "peer-1" in idle and "peer-2" in idle:
+            woke = True
+            return {"peer-1": "Thanks, peer-1!"}
+        return {}
+
+    result = await _run(
+        [
+            SequenceModel(
+                [
+                    _submit("Part 1 report"),
+                    make_assistant_response("Done with part 1."),
+                    make_assistant_response("You are welcome!"),
+                ]
+            ),
+            SequenceModel(
+                [
+                    _submit("Part 2 report"),
+                    make_assistant_response("Done with part 2."),
+                ]
+            ),
+        ],
+        None,
+        new_inputs=wake_peer_1_once,
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == {"peer-1": "Part 1 report", "peer-2": "Part 2 report"}
+    # Casual wake-up reply must not overwrite peer-1's recorded submission.
+    assert result.peers["peer-1"].output == "Part 1 report"
+    assert result.peers["peer-2"].output == "Part 2 report"
+
+
+@pytest.mark.asyncio
+async def test_open_ended_recorded_checkpoint_survives_limit_reached() -> None:
+    checkpoints: list[str] = []
+
+    async def collect(name: str, submitted: str) -> ReviewResult:
+        checkpoints.append(f"{name}:{submitted}")
+        return ReviewResult.record(
+            "Checkpoint saved. Keep improving.", output=submitted
+        )
+
+    # Peer-1 records two checkpoints, then keeps working until ModelCallLimit.
+    peer_1 = SequenceModel(
+        [
+            _submit("v1", call_id="c1"),
+            _submit("v2", call_id="c2"),
+            _echo("keep exploring"),
+            _echo("more exploring"),
+            make_assistant_response("unreachable"),
+        ]
+    )
+    peer_2 = _work_until_stopped()
+
+    result = await _run(
+        [peer_1, peer_2],
+        None,
+        review=collect,
+        hooks=[ModelCallLimit(4)],
+    )
+
+    assert result.status is SwarmStatus.LIMIT_REACHED
+    assert isinstance(result.error, ModelCallLimitError)
+    assert result.output == "v2"
+    assert result.peers["peer-1"].output == "v2"
+    assert checkpoints == ["peer-1:v1", "peer-1:v2"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_submit_gets_busy_message_without_running_second_review() -> (
+    None
+):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    peer_2_saw_busy = asyncio.Event()
+    calls: list[tuple[str, str]] = []
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        calls.append((name, submitted))
+        entered.set()
+        await release.wait()
+        return ReviewResult.accept()
+
+    class Peer2Model(SequenceModel):
+        async def get_response(
+            self, messages: list[MessageDict], *args: Any, **kwargs: Any
+        ) -> ModelResponse:
+            if len(self.calls) == 0:
+                await entered.wait()
+            elif len(self.calls) == 1:
+                assert "Another submission is currently under review" in str(messages)
+                peer_2_saw_busy.set()
+                release.set()
+                await asyncio.Event().wait()
+            return await super().get_response(messages, *args, **kwargs)
+
+    peer_1 = SequenceModel([_submit("first")])
+    peer_2 = Peer2Model([_submit("second"), make_assistant_response("never")])
+
+    result = await _run([peer_1, peer_2], None, review=review)
+
+    assert peer_2_saw_busy.is_set()
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "first"
+    assert calls == [("peer-1", "first")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_kind", ["raises", "wrong_type"])
+async def test_broken_review_stops_swarm_with_failed_and_skips_on_failure(
+    failure_kind: str,
+) -> None:
+    on_failure_calls: list[str] = []
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        del error
+        on_failure_calls.append(name)
+        return None
+
+    async def review(name: str, submitted: str) -> Any:
+        del name, submitted
+        if failure_kind == "raises":
+            raise RuntimeError("judge crashed")
+        return True
+
+    result = await _run(
+        [SequenceModel([_submit("candidate")]), _work_until_stopped()],
+        on_failure,
+        review=review,
+    )
+
+    assert result.status is SwarmStatus.FAILED
+    assert on_failure_calls == []
+    if failure_kind == "raises":
+        assert isinstance(result.error, RuntimeError)
+        assert str(result.error) == "judge crashed"
+    else:
+        assert isinstance(result.error, TypeError)
+        assert "ReviewResult" in str(result.error)
+
+
+@pytest.mark.asyncio
+async def test_submit_result_is_exempt_from_peer_tool_timeout_and_retries() -> None:
+    calls = 0
+
+    async def slow_review(name: str, submitted: str) -> ReviewResult:
+        nonlocal calls
+        del name
+        calls += 1
+        await asyncio.sleep(0.06)
+        return ReviewResult.accept(output=submitted)
+
+    # Peer tools have a tight 0.02s timeout with 2 retries; submit_result must
+    # neither time out nor retry.
+    tools = Tools(
+        tools=(echo_tool("echo"),),
+        tool_call_timeout=0.02,
+        tool_call_max_retries=2,
+    )
+    result = await _run(
+        [SequenceModel([_submit("slow check")]), _work_until_stopped()],
+        None,
+        review=slow_review,
+        tools=tools,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "slow check"
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_blank_submission_is_rejected_locally_without_calling_review() -> None:
+    reviewed: list[str] = []
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name
+        reviewed.append(submitted)
+        return ReviewResult.accept()
+
+    peer_1 = SequenceModel(
+        [
+            _submit("   ", call_id="c1"),
+            _submit("real result", call_id="c2"),
+        ]
+    )
+    result = await _run([peer_1, _work_until_stopped()], None, review=review)
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "real result"
+    assert reviewed == ["real result"]
+    assert "must not be blank" in str(peer_1.calls[1])
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_with_accepted_submit_preserves_valid_history() -> None:
+    sibling_started = asyncio.Event()
+    sibling_cancelled = asyncio.Event()
+
+    async def slow_handler(
+        args: Any, token: CancellationToken, context: ToolExecutionContext
+    ) -> str:
+        del args, token, context
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+        return "unreachable"
+
+    slow_tool = Tool[Any, str](
+        name="slow",
+        description="Wait forever.",
+        args_model=echo_tool("echo").args_type(),
+        handler=slow_handler,
+    )
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name, submitted
+        await sibling_started.wait()
+        return ReviewResult.accept()
+
+    batch = make_assistant_response(
+        None,
+        tool_calls=[
+            make_tool_call(
+                tool_id="c-submit",
+                name=SUBMIT_RESULT_TOOL_NAME,
+                arguments=json.dumps({"result": "winner"}),
+            ),
+            make_tool_call(
+                tool_id="c-slow",
+                name="slow",
+                arguments=json.dumps({"text": "x"}),
+            ),
+        ],
+    )
+    result = await _run(
+        [SequenceModel([batch]), _work_until_stopped()],
+        None,
+        review=review,
+        tools=Tools(tools=(slow_tool,), parallel_tool_calls=True),
+    )
+
+    assert sibling_cancelled.is_set()
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "winner"
+    winner_state = result.peers["peer-1"].state
+    assert winner_state is not None
+    tool_messages = [
+        item
+        for item in winner_state.history
+        if isinstance(item, dict) and item.get("role") == "tool"
+    ]
+    assert [msg["tool_call_id"] for msg in tool_messages] == ["c-submit", "c-slow"]
+    assert tool_messages[0]["content"] == "Result accepted."

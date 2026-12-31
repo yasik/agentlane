@@ -24,6 +24,9 @@ class _PeerValues(TypedDict):
     mention_starts_agents: bool
     """True if a mention starts a peer again after its answer."""
 
+    has_submit_tool: bool
+    """True if the peer has the `submit_result` tool for a swarm reviewer."""
+
     instructions: str | None
     """Rendered instructions of the caller for this peer."""
 
@@ -59,6 +62,10 @@ You are {{ name }}, one of {{ others | length + 1 }} equal agents that work on t
 {% for peer in others %}
 - {{ peer.name }}{{ ": " ~ peer.description if peer.description }}
 {% endfor %}
+{% if has_submit_tool %}
+
+To submit a result for the goal (or your part of the goal), you must call the submit_result tool; a plain text response is not reviewed. A reviewer checks each submission and either accepts it, records it, or returns feedback so you can continue.
+{% endif %}
 
 """ + _BOARD_GUIDE + _CALLER_INSTRUCTIONS)
 """Facts that a peer cannot learn from its tools or from the goal."""
@@ -119,6 +126,7 @@ def render_peer_instructions(
     peers: Sequence[AgentDescriptor],
     channels: Sequence[Channel],
     mention_starts_agents: bool,
+    has_submit_tool: bool = False,
 ) -> str:
     """Tell a peer who it is, then add the instructions of the caller."""
     values = _PeerValues(
@@ -126,6 +134,7 @@ def render_peer_instructions(
         others=[other for other in peers if other.name != peer.name],
         channels=channels,
         mention_starts_agents=mention_starts_agents,
+        has_submit_tool=has_submit_tool,
         instructions=_render_caller_instructions(peer),
     )
 

@@ -154,6 +154,70 @@ If the channel server does not answer, the idle peers wait and the swarm looks
 again. If the server refuses the request, for example because it is an older
 version, `run_swarm` raises the error.
 
+## Review and accept a result
+
+By default, a swarm runs until all peers are idle and no mention waits. Pass
+`review` to give every peer the `submit_result` tool so your code can accept,
+reject, or record submitted work:
+
+```python
+from agentlane.topologies import ReviewResult, SwarmResult, run_swarm
+
+
+async def review(name: str, result: str) -> ReviewResult:
+    failures = await run_tests(name)
+    if failures:
+        return ReviewResult.reject(f"Tests failed:\n{failures}")
+
+    return ReviewResult.accept()
+
+
+outcome: SwarmResult = await run_swarm(
+    goal,
+    peers,
+    communication=CommunicationConfig(client=client, channels=channels),
+    review=review,
+    timeout=600,
+    hooks=ModelCallLimit(300),
+)
+```
+
+`review` receives the submitting peer's name and submitted text, and returns a
+`ReviewResult`:
+
+| Decision                                    | Effect                                                                                                                             |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `ReviewResult.accept(output=...)`           | Stops all peers immediately with `SwarmStatus.COMPLETED`. `SwarmResult.output` gets `output` (or the submitted text when omitted). |
+| `ReviewResult.reject(feedback)`             | Returns `feedback` to the peer as the tool result so it continues working. Does not stop the swarm.                                |
+| `ReviewResult.record(feedback, output=...)` | Records the peer's submitted work without stopping the swarm, and returns `feedback` so the peer can keep working or finish.       |
+
+Use `ReviewResult.record(...)` for two common setups without a single pass/fail
+verifier:
+
+- **Divided work:** each peer submits its own part of the task. Store each part
+  and return `ReviewResult.record("Part saved.", output=dict(parts))` (or
+  `ReviewResult.accept(output=dict(parts))` once all parts arrive). When all
+  peers become idle, the swarm completes with `SwarmStatus.COMPLETED` and
+  `SwarmResult.output` holds the combined parts.
+- **Open-ended time or budget runs:** peers submit checkpoints as they improve
+  their work. When `timeout` or `ModelCallLimit` stops the swarm
+  (`SwarmStatus.LIMIT_REACHED`), `SwarmResult.output` and each submitting peer's
+  `PeerResult.output` keep the latest recorded work.
+
+These rules apply:
+
+- **One review runs at a time.** If another peer calls `submit_result` while a
+  review is in progress, it receives a busy message immediately and can retry or
+  continue other work.
+- **`submit_result` is exempt from peer tool timeouts and retries.** Only the
+  swarm `timeout` (or a timeout inside `review`) bounds a slow judge or test
+  suite.
+- **An error of `review` stops the swarm.** The status is `FAILED`,
+  `SwarmResult.error` holds that error, and `on_failure` is not called.
+- **No accepted or recorded submission.** If all peers become idle and nothing
+  was accepted or recorded, the status is `SwarmStatus.NO_RESULT` and each
+  peer's last text answer remains in `SwarmResult.peers`.
+
 ## Tell peers when to stop
 
 An answer ends the work of a peer until a message mentions it. The run ends when
@@ -302,19 +366,24 @@ These rules apply:
 
 `SwarmResult.status` tells you why the run ended:
 
-| Status          | Meaning                                                                                                                                                                       |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `COMPLETED`     | All peers were idle, and no mention waited for them. With `on_failure`, some peers can be lost, but one or more gave an answer.                                               |
-| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                                                                                            |
-| `FAILED`        | One peer failed, for example because of a model error. The swarm stopped the peers that still worked. With `on_failure`, all peers were lost or the function raised an error. |
+| Status          | Meaning                                                                                                                                                     |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `COMPLETED`     | A submission was accepted by `review`, or all peers were idle with no waiting mentions (either without `review`, or with at least one recorded submission). |
+| `NO_RESULT`     | `review` was configured, all peers were idle with no waiting mentions, and no submission was accepted or recorded.                                          |
+| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                                                                          |
+| `FAILED`        | One peer failed, `review` or `on_failure` raised an error, or all peers were lost.                                                                          |
 
-`SwarmResult.error` has the error that ended the run, or `None` if the run
-completed. `SwarmResult.peers` contains one `PeerResult` for each peer name:
+`SwarmResult.output` holds the accepted result or latest recorded output from
+`review`, or `None` when nothing was accepted or recorded. `SwarmResult.error`
+has the error that ended the run, or `None` if the run completed.
+`SwarmResult.peers` contains one `PeerResult` for each peer name:
 
-- `output`: the last answer that is not empty, or `None` if the peer gave no such
-  answer. Peers keep their answers after every status. A peer that the swarm
-  stopped after it started again keeps its earlier answer. If a run fails after its
-  answer, for example because the store cannot save it, only `state` has that answer.
+- `output`: the peer's latest accepted or recorded submission, or its last
+  non-empty text answer when it made no such submission. Once a peer has an
+  accepted or recorded submission, later chat replies after wake-ups do not
+  replace it. Peers keep their outputs after every status. If a run fails after
+  its answer, for example because the store cannot save it, only `state` has
+  that answer.
 - `error`: the error of this peer, or `None`. A peer that the swarm stopped
   during its work has no error. A peer that the swarm stopped while it waited for
   `on_failure` has the error of its failed run. A lost peer has the error of its

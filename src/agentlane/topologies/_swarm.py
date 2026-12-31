@@ -13,7 +13,7 @@ from agentlane.harness import (
 from agentlane.harness.agents import DefaultAgent
 
 from ._prompt import render_peer_instructions
-from ._swarm_execution import OnFailure, Peer, SwarmResult, run_peers
+from ._swarm_execution import OnFailure, Peer, Review, SwarmResult, run_peers
 from ._team import create_channels, create_team_agent
 from .communication import CommunicationConfig
 from .communication._shim import read_mentioned
@@ -24,6 +24,7 @@ async def run_swarm(
     peers: Sequence[AgentDescriptor],
     *,
     communication: CommunicationConfig,
+    review: Review | None = None,
     timeout: float = 900,
     max_turns: int | None = None,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -113,6 +114,15 @@ async def run_swarm(
         communication: Channel server and shared channels of the swarm. The setup
             creates the channels and subscribes all peers. A channel that already
             exists keeps its messages.
+        review: Optional callback that checks or records results submitted by
+            peers through `submit_result`. Return `ReviewResult.accept(output=...)`
+            to stop the swarm with `SwarmStatus.COMPLETED`,
+            `ReviewResult.reject(feedback)` to return feedback and keep working,
+            or `ReviewResult.record(feedback, output=...)` to save divided work
+            or open-ended checkpoints without stopping the swarm. If `review`
+            raises, the swarm stops with `SwarmStatus.FAILED`. When omitted,
+            peers have no `submit_result` tool and the swarm ends when all peers
+            are idle.
         timeout: Maximum time in seconds that the peers work. The time that
             peers are idle counts.
         max_turns: Maximum model turns of each agent in one run. The default is no
@@ -162,6 +172,8 @@ async def run_swarm(
     if len(peers) < 2:
         raise ValueError("a swarm needs at least 2 peers")
 
+    has_review = review is not None
+
     def create_agent(peer: AgentDescriptor, peer_hooks: RunnerHooks) -> DefaultAgent:
         return _create_peer(
             peer,
@@ -173,10 +185,11 @@ async def run_swarm(
                 state_store_factory(peer.name) if state_store_factory else None
             ),
             mention_starts_agents=True,
+            has_submit_tool=has_review,
         )
 
     # Finish the setup before the first model call.
-    swarm_peers = [Peer(peer, create_agent) for peer in peers]
+    swarm_peers = [Peer(peer, create_agent, enable_submit=has_review) for peer in peers]
     await create_channels(communication, subscribers=[peer.name for peer in peers])
 
     async def new_inputs(
@@ -197,6 +210,7 @@ async def run_swarm(
         on_failure=on_failure,
         new_inputs=new_inputs,
         poll_interval=poll_interval,
+        review=review,
     )
 
 
@@ -302,6 +316,7 @@ def _create_peer(
     hooks: RunnerHooks | Sequence[RunnerHooks] | None,
     state_store: StateStore | None,
     mention_starts_agents: bool,
+    has_submit_tool: bool = False,
 ) -> DefaultAgent:
     """Create one peer, and tell it whether a mention starts a peer again."""
     names = [other.name for other in peers]
@@ -317,6 +332,7 @@ def _create_peer(
         peers=peers,
         channels=communication.channels,
         mention_starts_agents=mention_starts_agents,
+        has_submit_tool=has_submit_tool,
     )
 
     return create_team_agent(
