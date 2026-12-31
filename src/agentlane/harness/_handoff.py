@@ -21,11 +21,16 @@ from ._constants import (
     HANDOFF_DESCRIPTION_TEMPLATE,
     HANDOFF_TOOL_RESULT_TEMPLATE,
 )
-from ._errors import MaxTurnsExceededError, ModelCallLimitError
+from ._errors import MaxTurnsExceededError, ModelCallLimitError, TokenLimitError
 from ._render import render_request_messages
 from ._run import RunFailure, RunHistoryItem, RunResult, RunState
 
-_SAFE_DETAIL_ERRORS = (ModelBehaviorError, MaxTurnsExceededError, ModelCallLimitError)
+_SAFE_DETAIL_ERRORS = (
+    ModelBehaviorError,
+    MaxTurnsExceededError,
+    ModelCallLimitError,
+    TokenLimitError,
+)
 """Error types whose messages the harness writes, so a model may read them."""
 
 

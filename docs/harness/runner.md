@@ -609,6 +609,7 @@ The following settings limit how long an agent works:
 | `Runner(max_turns=...)`               | `128`   | One run, with the agents it hands off to | The run fails with `MaxTurnsExceededError`.                    |
 | `Tools(max_tool_round_trips=...)`     | `None`  | One agent in one run                     | The model gets no more tools and must answer with what it has. |
 | [`ModelCallLimit`](#model-call-limit) | Not set | All agents and runs that use the hook    | The next model call fails with `ModelCallLimitError`.          |
+| [`TokenLimit`](#token-limit)          | Not set | All agents and runs that use the hook    | The next model call fails with `TokenLimitError`.              |
 
 A turn is one model call and the tool calls that it requests. Each run of a
 conversation starts a new count of turns, so a persistent agent can continue for
@@ -656,6 +657,40 @@ Use `limit.exceeded` to learn whether the limit stopped the run. Put the
 limit before other hooks, so that they do not see the rejected call. The count
 lives in one process: with a distributed runtime, each worker has its own
 count.
+
+### Token limit
+
+`TokenLimit(max_tokens)` is a hook that limits the total tokens used across all
+runs that share it. Its `on_llm_end` accumulates `total_tokens`,
+`prompt_tokens`, and `completion_tokens` from each completed response's `usage`
+payload. Responses without `usage` count as zero. Delegated children inherit the
+hook, so one instance shares one token budget across a run and its helpers, or
+across all peers in a swarm.
+
+Once `tokens` reaches `max_tokens`, the next `on_llm_start` raises
+`TokenLimitError` before sending the request. A response that crosses the limit
+on its final answer still succeeds when no further model call starts.
+Concurrent model calls can exceed `max_tokens` because usage arrives only after
+each response completes. Compaction shim calls do not pass through hooks.
+
+```python
+from agentlane.harness import AgentRunError, TokenLimit
+
+limit = TokenLimit(500_000)
+agent = DefaultAgent(..., hooks=[limit, tracing_hooks])
+
+try:
+    result = await agent.run(task)
+except AgentRunError:
+    if not limit.exceeded:
+        raise
+    ...  # The run used its token budget.
+
+print(limit.tokens, limit.prompt_tokens, limit.completion_tokens)
+```
+
+Put `TokenLimit` before other hooks so they do not see the rejected call. The
+default retry policy does not retry `TokenLimitError`.
 
 ## Related Docs
 

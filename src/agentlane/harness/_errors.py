@@ -37,3 +37,7 @@ class MaxTurnsExceededError(RuntimeError):
 
 class ModelCallLimitError(RuntimeError):
     """Raised when a run starts more model calls than a `ModelCallLimit` allows."""
+
+
+class TokenLimitError(RuntimeError):
+    """Raised when a run starts a model call after a `TokenLimit` budget is used up."""

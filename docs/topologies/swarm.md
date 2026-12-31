@@ -261,11 +261,11 @@ because a rule for a missing folder does not open the paths below it.
 By default, only the timeout limits a run, because peers can work for many steps.
 These arguments set the limits:
 
-| Argument    | Default | Behavior                                                                                                                                                                |
-| ----------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count, and the time that peers are idle counts. The call returns after the peers finish their cleanup. |
-| `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) counts the calls of all peers and stops the full swarm.              |
-| `max_turns` | `None`  | Limits the turns of each peer in one run. A peer that starts again counts from zero. A peer that reaches the limit stops the swarm.                                     |
+| Argument    | Default | Behavior                                                                                                                                                                                                 |
+| ----------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `timeout`   | `900`   | Stops all peers after this number of seconds. The setup does not count, and the time that peers are idle counts. The call returns after the peers finish their cleanup.                                  |
+| `hooks`     | `None`  | Applies the same hooks to all peers. One [`ModelCallLimit`](../harness/runner.md#model-call-limit) or [`TokenLimit`](../harness/runner.md#token-limit) counts across all peers and stops the full swarm. |
+| `max_turns` | `None`  | Limits the turns of each peer in one run. A peer that starts again counts from zero. A peer that reaches the limit stops the swarm.                                                                      |
 
 Without a `ModelCallLimit`, only the timeout limits the cost of a run. Peers that
 mention each other start each other again, and the swarm does not limit how
@@ -350,8 +350,8 @@ These rules apply:
   can start many times in one second, and a `ModelCallLimit` does not count these
   runs. To wait before a new run, use `asyncio.sleep` in the function. The other
   peers work during that time.
-- **A limit does not call the function.** A peer that reaches `max_turns` or a
-  `ModelCallLimit` stops the swarm, and so does the timeout. The timeout includes
+- **A limit does not call the function.** A peer that reaches `max_turns`,
+  `ModelCallLimit`, or `TokenLimit` stops the swarm, and so does the timeout. The timeout includes
   the time in the function and the time of each new run.
 - **Each run counts its turns from zero.** This is also true when the peer
   continues from `error.state`. Thus `max_turns` does not limit the total turns of
@@ -370,7 +370,7 @@ These rules apply:
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `COMPLETED`     | A submission was accepted by `review`, or all peers were idle with no waiting mentions (either without `review`, or with at least one recorded submission). |
 | `NO_RESULT`     | `review` was configured, all peers were idle with no waiting mentions, and no submission was accepted or recorded.                                          |
-| `LIMIT_REACHED` | The timeout, `max_turns`, or a `ModelCallLimit` stopped the peers.                                                                                          |
+| `LIMIT_REACHED` | The timeout, `max_turns`, `ModelCallLimit`, or `TokenLimit` stopped the peers.                                                                              |
 | `FAILED`        | One peer failed, `review` or `on_failure` raised an error, or all peers were lost.                                                                          |
 
 `SwarmResult.output` holds the accepted result or latest recorded output from

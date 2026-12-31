@@ -23,6 +23,7 @@ from agentlane.harness import (
     RunResult,
     RunState,
     Task,
+    TokenLimitError,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
@@ -200,7 +201,7 @@ class SwarmStatus(LowercaseStrEnum):
     neither accepted nor recorded any submission."""
 
     LIMIT_REACHED = "limit_reached"
-    """The timeout, `max_turns`, or a `ModelCallLimit` hook stopped the peers."""
+    """The timeout, `max_turns`, `ModelCallLimit`, or `TokenLimit` stopped the peers."""
 
     FAILED = "failed"
     """A failure stopped the other peers, `review` or `on_failure` raised, or
@@ -585,7 +586,10 @@ class Peer(RunnerHooks):
             self._error = failure.cause
 
             # At a limit, and without the function, the failure ends the swarm.
-            if isinstance(failure.cause, (MaxTurnsExceededError, ModelCallLimitError)):
+            if isinstance(
+                failure.cause,
+                (MaxTurnsExceededError, ModelCallLimitError, TokenLimitError),
+            ):
                 swarm.end(SwarmStatus.LIMIT_REACHED, failure.cause)
                 return None
             if on_failure is None:

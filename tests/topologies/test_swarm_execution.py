@@ -27,6 +27,8 @@ from agentlane.harness import (
     RunState,
     StateStore,
     Task,
+    TokenLimit,
+    TokenLimitError,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import Shim, ShimRun
@@ -1464,3 +1466,51 @@ async def test_accepted_submit_saves_winner_state_and_fires_caller_tool_end_hook
     }
     assert result.peers["peer-1"].state is not None
     assert result.peers["peer-1"].state.frozen
+
+
+@pytest.mark.asyncio
+async def test_token_limit_ends_swarm_with_limit_reached_and_skips_on_failure() -> None:
+    on_failure_calls: list[str] = []
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        del error
+        on_failure_calls.append(name)
+        return None
+
+    async def collect(name: str, submitted: str) -> ReviewResult:
+        del name
+        return ReviewResult.record("Checkpoint saved.", output=submitted)
+
+    def _with_tokens(response: ModelResponse, total: int) -> ModelResponse:
+        payload = response.model_dump()
+        payload["usage"] = {
+            "prompt_tokens": total,
+            "completion_tokens": 0,
+            "total_tokens": total,
+        }
+        return ModelResponse.model_validate(payload)
+
+    limit = TokenLimit(50)
+    peer_1 = SequenceModel(
+        [
+            _with_tokens(_submit("v1", call_id="c1"), 30),
+            _with_tokens(_echo("keep working"), 30),
+            make_assistant_response("unreachable"),
+        ]
+    )
+    peer_2 = _work_until_stopped()
+
+    result = await _run(
+        [peer_1, peer_2],
+        on_failure,
+        review=collect,
+        hooks=[limit],
+    )
+
+    assert result.status is SwarmStatus.LIMIT_REACHED
+    assert isinstance(result.error, TokenLimitError)
+    assert limit.exceeded
+    assert limit.tokens == 60
+    assert on_failure_calls == []
+    assert result.output == "v1"
+    assert result.peers["peer-1"].output == "v1"

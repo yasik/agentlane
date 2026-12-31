@@ -2,7 +2,12 @@
 
 from ._agent import Agent
 from ._constants import DEFAULT_AGENT_TOOL_NAME
-from ._errors import AgentRunError, MaxTurnsExceededError, ModelCallLimitError
+from ._errors import (
+    AgentRunError,
+    MaxTurnsExceededError,
+    ModelCallLimitError,
+    TokenLimitError,
+)
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -46,6 +51,7 @@ from ._snapshot import AgentSnapshot
 from ._state_store import StateStore
 from ._stream import RunStream
 from ._task import Task
+from ._token_limit import TokenLimit
 from ._tool_result import (
     PlanUpdateResult,
     ToolError,
@@ -121,6 +127,8 @@ __all__ = [
     "Runner",
     "RunnerHooks",
     "Task",
+    "TokenLimit",
+    "TokenLimitError",
     "ToolConfig",
     "ToolError",
     "ToolFailure",
