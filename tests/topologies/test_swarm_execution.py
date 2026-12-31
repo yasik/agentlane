@@ -1389,7 +1389,7 @@ async def test_parallel_batch_with_accepted_submit_preserves_valid_history() -> 
         [SequenceModel([batch]), _work_until_stopped()],
         None,
         review=review,
-        tools=Tools(tools=(slow_tool,), parallel_tool_calls=True),
+        tools=Tools(tools=(echo_tool("echo"), slow_tool), parallel_tool_calls=True),
     )
 
     assert sibling_cancelled.is_set()
@@ -1404,3 +1404,63 @@ async def test_parallel_batch_with_accepted_submit_preserves_valid_history() -> 
     ]
     assert [msg["tool_call_id"] for msg in tool_messages] == ["c-submit", "c-slow"]
     assert tool_messages[0]["content"] == "Result accepted."
+
+
+@pytest.mark.asyncio
+async def test_accepted_submit_saves_winner_state_and_fires_caller_tool_end_hooks(
+    tmp_path: Path,
+) -> None:
+    tool_events: list[tuple[str, str, str, object]] = []
+    agent_ends: list[tuple[str, object | None]] = []
+
+    class RecordingHooks(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: Any) -> None:
+            tool_events.append(("start", task.task_id.type.value, tool_call.id, None))
+
+        async def on_tool_call_end(
+            self, task: Task, tool_call: Any, result: object
+        ) -> None:
+            tool_events.append(("end", task.task_id.type.value, tool_call.id, result))
+
+        async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
+            agent_ends.append(
+                (
+                    task.task_id.type.value,
+                    None if result is None else result.final_output,
+                )
+            )
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name, submitted
+        return ReviewResult.accept()
+
+    store = JsonFileStateStore(tmp_path / "peer-1.json")
+    result = await _run(
+        [SequenceModel([_submit("first win", call_id="c-win")]), _work_until_stopped()],
+        None,
+        review=review,
+        hooks=[RecordingHooks()],
+        store_of_peer_1=store,
+    )
+
+    assert result.status is SwarmStatus.COMPLETED
+    assert result.output == "first win"
+
+    # Caller hooks observed both start and end of the accepted submit_result call,
+    # and the winning peer completed with a normal RunResult.
+    assert ("start", "peer-1", "c-win", None) in tool_events
+    assert ("end", "peer-1", "c-win", "Result accepted.") in tool_events
+    assert ("peer-1", "first win") in agent_ends
+
+    # The winning peer's state was durably saved and can be resumed in a later run.
+    snapshot = store.load()
+    assert snapshot is not None
+    saved_state = snapshot.to_run_state()
+    assert saved_state.history[-1] == {
+        "role": "tool",
+        "tool_call_id": "c-win",
+        "name": SUBMIT_RESULT_TOOL_NAME,
+        "content": "Result accepted.",
+    }
+    assert result.peers["peer-1"].state is not None
+    assert result.peers["peer-1"].state.frozen

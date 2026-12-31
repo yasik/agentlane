@@ -34,7 +34,15 @@ rendering) and `None` on commit or the failing exception on rollback.
 class ShimRun:
     """Explicit per-run context owned by `RunLoop` and passed to each shim."""
 
-    __slots__ = ("_agent_id", "_agent_name", "_hooks", "_model", "_state")
+    __slots__ = (
+        "_agent_id",
+        "_agent_name",
+        "_final_output",
+        "_finished",
+        "_hooks",
+        "_model",
+        "_state",
+    )
 
     def __init__(
         self,
@@ -49,6 +57,8 @@ class ShimRun:
         self._model = model
         self._state = state
         self._hooks: list[RunnerHooks] = []
+        self._finished = False
+        self._final_output: object = None
 
     @property
     def agent_id(self) -> AgentId:
@@ -75,9 +85,28 @@ class ShimRun:
         """Runner hooks registered by shims for this run only."""
         return tuple(self._hooks)
 
+    @property
+    def has_finished(self) -> bool:
+        """Return whether a shim requested this run to finish after the current tool."""
+        return self._finished
+
+    @property
+    def final_output(self) -> object:
+        """Return the final output passed to `finish(...)`."""
+        return self._final_output
+
     def add_hook(self, hook: RunnerHooks) -> None:
         """Register a runner hook scoped to this run only."""
         self._hooks.append(hook)
+
+    def finish(self, output: object = None) -> None:
+        """Finish the run cleanly after the current tool call completes.
+
+        All tool-end hooks, conversation history commits, and state-store saves
+        still run, and no further model turn is started.
+        """
+        self._finished = True
+        self._final_output = output
 
 
 class PreparedTurn:

@@ -82,6 +82,10 @@ _DELEGATION_TOOLS = (*_AGENT_TOOLS, *_HANDOFF_TOOLS)
 """All declarative tool types classified as delegation in run events."""
 
 
+class _FinishRunEarly(BaseException):
+    """Internal control signal raised after tool hooks when a shim finishes a run."""
+
+
 class _AgentDelegationLimit(LowercaseStrEnum):
     """The resource that prevents reserving another child agent."""
 
@@ -315,6 +319,8 @@ class RunLoop:
 
     async def _on_tool_call_end(self, call: ToolCall, result: object) -> None:
         await self._hooks.on_tool_call_end(self._agent, call, result)
+        if self._shim_run is not None and self._shim_run.has_finished:
+            raise _FinishRunEarly
 
     async def _start(self, model_scope: AsyncExitStack) -> Model[ModelResponse]:
         # Open the model session before binding controls or starting the run.
@@ -727,14 +733,46 @@ class RunLoop:
             if agent_tool_names
             else tools
         )
-        await self._executor.execute(
-            calls,
-            tools=exec_tools,
-            parent_span=span,
-            timeout_exempt=agent_tool_names | turn.timeout_exempt_tools,
-        )
+        try:
+            await self._executor.execute(
+                calls,
+                tools=exec_tools,
+                parent_span=span,
+                timeout_exempt=agent_tool_names | turn.timeout_exempt_tools,
+            )
+        except _FinishRunEarly:
+            self._commit_closed_tools()
+            self._emit_snapshot(RunStateSnapshotBoundary.TOOL_ROUND_END)
+            final_output = (
+                self._shim_run.final_output if self._shim_run is not None else None
+            )
+            return self._result(final_output)
 
         return None
+
+    def _commit_closed_tools(self) -> None:
+        """Drain remaining finished and interrupted tool calls into history."""
+        closed = self._executor.close()
+        items: list[RunHistoryItem] = [
+            self._executor.format_result(entry) for entry in closed.recorded
+        ]
+        if closed.unrecorded:
+            items.append(
+                {
+                    "role": MessageRole.ASSISTANT.value,
+                    "tool_calls": [
+                        entry.call.model_dump(mode="json", exclude_none=True)
+                        for entry in closed.unrecorded
+                    ],
+                }
+            )
+            items.extend(
+                self._executor.format_result(entry) for entry in closed.unrecorded
+            )
+        items.extend(self._unsaved_input)
+        self._unsaved_input.clear()
+        if items:
+            self._state.append_history_items(items)
 
     def _resolve_calls(
         self,
@@ -846,26 +884,7 @@ class RunLoop:
         # the same history that the lifecycle keeps.
         self._state.drop_ephemeral_messages()
         if run_error is not None:
-            closed = self._executor.close()
-            items: list[RunHistoryItem] = [
-                self._executor.format_result(entry) for entry in closed.recorded
-            ]
-            if closed.unrecorded:
-                items.append(
-                    {
-                        "role": MessageRole.ASSISTANT.value,
-                        "tool_calls": [
-                            entry.call.model_dump(mode="json", exclude_none=True)
-                            for entry in closed.unrecorded
-                        ],
-                    }
-                )
-                items.extend(
-                    self._executor.format_result(entry) for entry in closed.unrecorded
-                )
-            items.extend(self._unsaved_input)
-            if items:
-                self._state.append_history_items(items)
+            self._commit_closed_tools()
 
         # Attempt every cleanup step even if an earlier step fails.
         cleanup_errors: list[BaseException] = []

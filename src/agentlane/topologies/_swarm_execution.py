@@ -25,8 +25,8 @@ from agentlane.harness import (
     Task,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import PreparedTurn, Shim
-from agentlane.models import Tool, ToolCall, ToolExecutionContext
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
+from agentlane.models import Tool, ToolExecutionContext
 from agentlane.runtime import CancellationToken
 
 SUBMIT_RESULT_TOOL_NAME = "submit_result"
@@ -276,11 +276,14 @@ class _SubmitResultArgs(BaseModel):
     )
 
 
-class _SubmitResultShim(Shim):
-    """Add `submit_result` to one swarm peer with timeout and retry exemption."""
+class _SubmitResultRun(Shim):
+    """Per-run `submit_result` session bound to `run` so acceptance finishes cleanly."""
 
-    def __init__(self, peer: "Peer") -> None:
+    __slots__ = ("_peer", "_run", "_tool")
+
+    def __init__(self, peer: "Peer", run: ShimRun) -> None:
         self._peer = peer
+        self._run = run
         self._tool = Tool[_SubmitResultArgs, str](
             name=SUBMIT_RESULT_TOOL_NAME,
             description=_SUBMIT_RESULT_DESCRIPTION,
@@ -309,11 +312,31 @@ class _SubmitResultShim(Shim):
         cancellation_token: CancellationToken,
         context: ToolExecutionContext,
     ) -> str:
-        del cancellation_token
+        del cancellation_token, context
         if not args.result.strip():
             return "Submission must not be blank."
 
-        return await self._peer.submit(args.result, call_id=context.tool_call_id)
+        return await self._peer.submit(args.result, run=self._run)
+
+
+class _SubmitResultShim(Shim):
+    """Add `submit_result` to one swarm peer with timeout and retry exemption."""
+
+    def __init__(self, peer: "Peer") -> None:
+        self._peer = peer
+
+    @property
+    def name(self) -> str:
+        return "swarm-submit-result"
+
+    async def open_run(self, run: ShimRun) -> Shim:
+        return _SubmitResultRun(self._peer, run)
+
+    def for_child(
+        self, *, visible_tools: frozenset[str], inherit_all: bool
+    ) -> Shim | None:
+        del visible_tools, inherit_all
+        return None
 
 
 class _Swarm:
@@ -327,6 +350,7 @@ class _Swarm:
         self._review_in_progress = False
         self._output: object | None = None
         self._has_recorded = False
+        self._winner: str | None = None
 
     @property
     def has_ended(self) -> bool:
@@ -342,6 +366,11 @@ class _Swarm:
     def has_recorded(self) -> bool:
         """Return whether at least one submission was recorded."""
         return self._has_recorded
+
+    @property
+    def winner(self) -> str | None:
+        """Return the peer name whose submission was accepted, if any."""
+        return self._winner
 
     @property
     def output(self) -> object | None:
@@ -372,6 +401,12 @@ class _Swarm:
             self._has_recorded = True
             self._output = output
 
+    def accept(self, peer_name: str, output: object) -> None:
+        """Accept one peer's submission and end the swarm immediately."""
+        if not self.has_ended:
+            self._winner = peer_name
+            self.end(SwarmStatus.COMPLETED, output=output)
+
     async def wait_for_end(self, seconds: float) -> bool:
         """Wait for the end of the run, and return whether it came in this time."""
         await asyncio.wait({self._ending}, timeout=seconds)
@@ -382,7 +417,7 @@ class _Swarm:
         peer: "Peer",
         result: str,
         *,
-        call_id: str | None,
+        run: ShimRun,
     ) -> str:
         """Run `review` for one peer submission with try-lock serialization."""
         if self.has_ended:
@@ -412,11 +447,11 @@ class _Swarm:
                 accepted_output = decision.resolve_output(result)
                 peer.record_submission(result)
                 keep_locked = True
-                if call_id is None:
-                    self.end(SwarmStatus.COMPLETED, output=accepted_output)
-                    raise asyncio.CancelledError
-
-                peer.stage_acceptance(call_id, accepted_output)
+                # Mark acceptance immediately so no concurrent peer failure or
+                # timeout can replace it, while `run.finish(result)` lets the
+                # winning peer run all `on_tool_call_end` hooks and save state.
+                self.accept(peer.name, accepted_output)
+                run.finish(result)
                 return _RESULT_ACCEPTED_MESSAGE
 
             if decision.recorded:
@@ -465,9 +500,8 @@ class Peer(RunnerHooks):
         # An idle peer waits here for the input of its next run.
         self._inbox: asyncio.Queue[RunInput] = asyncio.Queue()
 
-        # Active swarm reference and staged acceptance for `on_tool_call_end`.
+        # Active swarm reference bound when `run(...)` starts.
         self._swarm: _Swarm | None = None
-        self._pending_acceptance: tuple[str, object] | None = None
 
         # These values become the `PeerResult`.
         self._output: object | None = None
@@ -499,16 +533,12 @@ class Peer(RunnerHooks):
         self._output = result
         self._has_submission = True
 
-    def stage_acceptance(self, call_id: str, accepted_output: object) -> None:
-        """Stage swarm completion to fire once `ToolExecutor` finishes `call_id`."""
-        self._pending_acceptance = (call_id, accepted_output)
-
-    async def submit(self, result: str, *, call_id: str | None) -> str:
+    async def submit(self, result: str, *, run: ShimRun) -> str:
         """Forward one `submit_result` call to the active swarm."""
         if self._swarm is None:
             raise RuntimeError("Peer submission requires an active swarm run.")
 
-        return await self._swarm.submit(self, result, call_id=call_id)
+        return await self._swarm.submit(self, result, run=run)
 
     def wake(self, run_input: RunInput) -> None:
         """Start the next run of an idle peer."""
@@ -564,7 +594,7 @@ class Peer(RunnerHooks):
 
             return await on_failure(self._name, failure)
 
-    async def _wait_for_input(self, result: RunResult) -> RunInput:
+    async def _wait_for_input(self, result: RunResult) -> RunInput | None:
         """Keep the outcome of a completed run, and wait for the next input."""
         # An empty answer does not replace an earlier answer, and a chat reply
         # never replaces an explicit accepted or recorded submission.
@@ -572,6 +602,9 @@ class Peer(RunnerHooks):
             self._output = result.final_output
 
         self._state = result.run_state
+        if self._swarm is not None and self._swarm.has_ended:
+            return None
+
         self._phase = _Phase.IDLE
 
         return await self._inbox.get()
@@ -579,24 +612,6 @@ class Peer(RunnerHooks):
     # A run that the swarm stops raises no `AgentRunError` and has no result, so only
     # these hooks get its conversation. Agents that the peer starts also use the
     # hooks, and only they have a parent.
-
-    async def on_tool_call_end(
-        self, task: Task, tool_call: ToolCall, result: object
-    ) -> None:
-        del result
-        if (
-            task.parent_task_id is None
-            and self._swarm is not None
-            and self._pending_acceptance is not None
-            and tool_call.id == self._pending_acceptance[0]
-        ):
-            _, accepted_output = self._pending_acceptance
-            self._pending_acceptance = None
-            # Complete the swarm and cancel this peer before the next model turn.
-            # `ToolExecutor`'s `finally:` still records `"Result accepted."` in
-            # the ledger so `PeerResult.state` keeps a valid conversation.
-            self._swarm.end(SwarmStatus.COMPLETED, output=accepted_output)
-            raise asyncio.CancelledError
 
     async def on_agent_error(
         self, task: Task, state: RunState, error: BaseException
@@ -644,7 +659,12 @@ async def run_peers(
             the outcome of each peer.
     """
     swarm = _Swarm(review=review)
-    work = asyncio.create_task(_run_until_all_end(swarm, peers, goal, on_failure))
+    peer_tasks = {
+        peer.name: asyncio.create_task(peer.run(goal, on_failure, swarm))
+        for peer in peers
+    }
+    watch_all = asyncio.create_task(_watch_all_ended(swarm, peers, peer_tasks))
+    caller_cancelled = False
     try:
         async with asyncio.timeout(timeout):
             await _wake_idle_peers(swarm, peers, new_inputs, poll_interval)
@@ -653,10 +673,19 @@ async def run_peers(
             SwarmStatus.LIMIT_REACHED,
             TimeoutError(f"The swarm reached its timeout of {timeout} seconds."),
         )
+    except asyncio.CancelledError:
+        caller_cancelled = True
+        raise
     finally:
+        watch_all.cancel()
+        winner = None if caller_cancelled else swarm.winner
+        for name, task in peer_tasks.items():
+            # Let the winning peer finish its tool-end hooks and state-store
+            # save before returning; cancel all other peers immediately.
+            if name != winner:
+                task.cancel()
         # A peer owns its runtime, so its task ends only after its cleanup.
-        work.cancel()
-        await asyncio.gather(work, return_exceptions=True)
+        await asyncio.gather(watch_all, *peer_tasks.values(), return_exceptions=True)
 
     status, error = swarm.ending
 
@@ -668,17 +697,16 @@ async def run_peers(
     )
 
 
-async def _run_until_all_end(
+async def _watch_all_ended(
     swarm: _Swarm,
     peers: Sequence[Peer],
-    goal: RunInput,
-    on_failure: OnFailure | None,
+    peer_tasks: Mapping[str, asyncio.Task[None]],
 ) -> None:
-    """Run all peers. An idle peer does not end, so they all end only as lost peers."""
-    # At a stop, this argument lets `gather` wait for the cleanup of each peer.
-    await asyncio.gather(
-        *(peer.run(goal, on_failure, swarm) for peer in peers), return_exceptions=True
-    )
+    """End the swarm as failed if every peer stops on its own (all peers lost)."""
+    # Use `asyncio.wait` rather than `gather` so cancelling this watcher does
+    # not cancel the winning peer task while it saves its state.
+    if peer_tasks:
+        await asyncio.wait(peer_tasks.values())
 
     # The error of the first peer is the error of the run.
     swarm.end(SwarmStatus.FAILED, peers[0].result().error)

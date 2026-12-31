@@ -1403,3 +1403,70 @@ async def test_run_swarm_divided_work_record_completes_with_mention_wakeup(
     }
     assert result.peers["peer-1"].output == "Backend module complete."
     assert result.peers["peer-2"].output == "Frontend module complete."
+
+
+@pytest.mark.asyncio
+async def test_later_swarm_continues_saved_winning_peer_and_hooks_see_tool_end(
+    client: Client, tmp_path: Path
+) -> None:
+    tool_events: list[tuple[str, str, object]] = []
+
+    class ToolObserver(RunnerHooks):
+        async def on_tool_call_start(self, task: Task, tool_call: Any) -> None:
+            tool_events.append(
+                ("start", tool_call.function.name, task.task_id.type.value)
+            )
+
+        async def on_tool_call_end(
+            self, task: Task, tool_call: Any, result: object
+        ) -> None:
+            tool_events.append(("end", tool_call.function.name, result))
+
+    async def review(name: str, submitted: str) -> ReviewResult:
+        del name, submitted
+        return ReviewResult.accept()
+
+    def stores(name: str) -> JsonFileStateStore:
+        return JsonFileStateStore(tmp_path / f"{name}.json")
+
+    async def first_peer_1(call: int) -> ModelResponse:
+        assert call == 0
+        return _call(SUBMIT_RESULT_TOOL_NAME, result="First swarm answer.")
+
+    first_model = _PeerModel({"peer-1": first_peer_1, "peer-2": _hold})
+    first = await _run_swarm(
+        "First goal.",
+        _peers(first_model),
+        communication=_communication(client),
+        review=review,
+        hooks=ToolObserver(),
+        state_store_factory=stores,
+    )
+
+    assert first.status is SwarmStatus.COMPLETED
+    assert first.output == "First swarm answer."
+    assert ("start", SUBMIT_RESULT_TOOL_NAME, "peer-1") in tool_events
+    assert ("end", SUBMIT_RESULT_TOOL_NAME, "Result accepted.") in tool_events
+
+    # A second swarm with the same state_store_factory continues from the winner's
+    # saved conversation, including the accepted submission and tool result.
+    async def second_peer_1(call: int) -> ModelResponse:
+        assert call == 0
+        return _call(SUBMIT_RESULT_TOOL_NAME, result="Second swarm answer.")
+
+    second_model = _PeerModel({"peer-1": second_peer_1, "peer-2": _hold})
+    second = await _run_swarm(
+        "Second goal.",
+        _peers(second_model),
+        communication=_communication(client),
+        review=review,
+        state_store_factory=stores,
+    )
+
+    assert second.status is SwarmStatus.COMPLETED
+    assert second.output == "Second swarm answer."
+    continued_request = json.dumps(second_model.requests["peer-1"][0])
+    assert "First goal." in continued_request
+    assert "First swarm answer." in continued_request
+    assert "Result accepted." in continued_request
+    assert "Second goal." in continued_request
