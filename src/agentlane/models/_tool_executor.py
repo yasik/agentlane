@@ -17,7 +17,6 @@ from pydantic import BaseModel
 
 from ..runtime import CancellationToken
 from ..tracing import Span, SpanError, function_span
-from ..util import gather_or_cancel
 from ._exceptions import ModelBehaviorError
 from ._interface import MessageDict, ModelTracing, Tools
 from ._tool import Tool, ToolExecutionContext
@@ -125,6 +124,8 @@ class ToolExecutor:
         self._context = context or ToolExecutionContext()
         self._tracing = tracing
         self._background: dict[str, asyncio.Task[None]] = {}
+        self._foreground: set[asyncio.Task[None]] = set()
+        self._finished = False
 
     @property
     def ledger(self) -> ToolCallLedger:
@@ -135,6 +136,11 @@ class ToolExecutor:
     def has_open_calls(self) -> bool:
         """Return whether any tool call has not been drained into history."""
         return self._ledger.has_open_calls
+
+    @property
+    def has_finished(self) -> bool:
+        """Return whether `finish()` ended the work of this executor."""
+        return self._finished
 
     @property
     def open_call_count(self) -> int:
@@ -207,7 +213,7 @@ class ToolExecutor:
             ModelBehaviorError: If a tool is not registered, or if a call has the ID
                 of an open call and other arguments.
         """
-        if not tool_calls:
+        if not tool_calls or self._finished:
             return
 
         # Resolve every tool before starting any call, so an unknown tool never
@@ -218,6 +224,8 @@ class ToolExecutor:
 
         async def run(call: ToolCall, tool: Tool[Any, Any]) -> None:
             nonlocal stopping
+            if self._finished:
+                return
             if stopping or self._token.is_cancelled:
                 raise asyncio.CancelledError
 
@@ -236,11 +244,52 @@ class ToolExecutor:
                 raise
 
         if tools.parallel_tool_calls and len(resolved) > 1:
-            await gather_or_cancel(run(call, tool) for call, tool in resolved)
+            await self._run_batch(
+                [asyncio.create_task(run(call, tool)) for call, tool in resolved]
+            )
             return
 
         for call, tool in resolved:
-            await run(call, tool)
+            if self._finished:
+                break
+            await self._run_batch([asyncio.create_task(run(call, tool))])
+
+    async def _run_batch(self, tasks: list[asyncio.Task[None]]) -> None:
+        """Wait for foreground tool tasks, honoring `finish()` and cancelling siblings on error."""
+        self._foreground.update(tasks)
+        try:
+            done_error: BaseException | None = None
+            pending: set[asyncio.Task[None]] = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
+                )
+                # Inspect completed tasks in call order so simultaneous failures
+                # always report the earliest call's error deterministically.
+                for task in tasks:
+                    if task not in done:
+                        continue
+                    error = _task_error(task)
+                    if error is None:
+                        continue
+                    if self._finished and isinstance(error, asyncio.CancelledError):
+                        continue
+                    if done_error is None:
+                        done_error = error
+                        for other in pending:
+                            if not other.done() and not other.cancelling():
+                                other.cancel()
+
+            if done_error is not None:
+                raise done_error
+        except BaseException:
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            self._foreground.difference_update(tasks)
 
     def start(
         self,
@@ -258,6 +307,8 @@ class ToolExecutor:
         """
         if self._token.is_cancelled:
             raise asyncio.CancelledError
+        if self._finished:
+            return
 
         existing = self._background.get(call.id)
         if existing is not None and not existing.done():
@@ -284,6 +335,9 @@ class ToolExecutor:
         required calls keep their results. A cancellation ends only the wait,
         not the calls; see `stop()`.
         """
+        if self._finished:
+            return
+
         required = set(call_ids)
 
         # If a required call already failed before `wait()` started, surface it
@@ -314,6 +368,10 @@ class ToolExecutor:
                     ),
                 )
 
+        # The other calls ended because of the finish, not because of an error.
+        if self._finished:
+            return
+
         # Reap every completed background task and retrieve every exception so
         # asyncio never reports an unobserved task error.
         required_error: BaseException | None = None
@@ -337,12 +395,29 @@ class ToolExecutor:
         if other_error is not None:
             raise other_error
 
+    def finish(self) -> None:
+        """End the work after the current call. Call this from `on_tool_end`.
+
+        The current call keeps its result. Every other active foreground and
+        background call is cancelled, no other call starts, and `execute()` and
+        `wait()` return without an error.
+        """
+        if self._finished:
+            return
+
+        self._finished = True
+        current = asyncio.current_task()
+        for task in (*self._foreground, *self._background.values()):
+            if task is not current and not task.done() and not task.cancelling():
+                task.cancel()
+
     async def stop(self) -> None:
         """Cancel the background calls that still run and wait for their cleanup."""
         tasks = list(self._background.values())
         self._background.clear()
         for task in tasks:
-            if not task.done():
+            # A second cancellation interrupts the cleanup that the first one started.
+            if not task.done() and not task.cancelling():
                 task.cancel()
 
         # Read each error, so that asyncio does not report it as lost.

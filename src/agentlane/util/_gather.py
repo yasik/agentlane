@@ -34,7 +34,8 @@ async def gather_or_cancel[ResultT](
         return await asyncio.gather(*tasks)
     except BaseException:
         for task in tasks:
-            if not task.done():
+            # A second cancellation interrupts the cleanup that the first one started.
+            if not task.done() and not task.cancelling():
                 task.cancel()
 
         # Observe cleanup results so they do not replace the original failure.

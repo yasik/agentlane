@@ -201,6 +201,10 @@ If `execute` raises, for example because a callback fails, call `executor.close(
 drain the remaining open calls with an interruption note for each unfinished call, and
 format each `ToolCallResult` with `executor.format_result(result)`.
 
+To end your loop with the result of a tool, call `executor.finish()` in `on_tool_end`. The
+executor cancels the other calls and starts no other call, and `execute` returns without an
+error. Then await `executor.stop()`, and use `executor.close()` as after an error.
+
 ### Sync and async tools
 
 The event loop is one thread that runs all async work in turn. Choose the

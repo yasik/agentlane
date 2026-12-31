@@ -82,10 +82,6 @@ _DELEGATION_TOOLS = (*_AGENT_TOOLS, *_HANDOFF_TOOLS)
 """All declarative tool types classified as delegation in run events."""
 
 
-class _FinishRunEarly(BaseException):
-    """Internal control signal raised after tool hooks when a shim finishes a run."""
-
-
 class _AgentDelegationLimit(LowercaseStrEnum):
     """The resource that prevents reserving another child agent."""
 
@@ -320,7 +316,7 @@ class RunLoop:
     async def _on_tool_call_end(self, call: ToolCall, result: object) -> None:
         await self._hooks.on_tool_call_end(self._agent, call, result)
         if self._shim_run is not None and self._shim_run.has_finished:
-            raise _FinishRunEarly
+            self._executor.finish()
 
     async def _start(self, model_scope: AsyncExitStack) -> Model[ModelResponse]:
         # Open the model session before binding controls or starting the run.
@@ -369,7 +365,9 @@ class RunLoop:
                 if model is None:
                     model = await self._start(model_scope)
                 if completed is not None:
-                    await self._finish_tool_round(completed)
+                    finished = await self._finish_tool_round(completed)
+                    if finished is not None:
+                        return finished
 
                 turn = await self._prepare_turn()
 
@@ -391,6 +389,8 @@ class RunLoop:
             result = await self._finish_turn(turn, response, completed, model_span)
             if result is not None:
                 return result
+            if self._executor.has_finished:
+                return await self._finish_early()
 
     def _completed_answer(self, turn: PreparedTurn) -> RunResult | None:
         """Return the saved final answer if the model has no new work to do."""
@@ -417,21 +417,37 @@ class RunLoop:
 
         return self._result(message.content)
 
-    async def _finish_tool_round(self, completed: ModelStreamEvent) -> None:
-        """Give the results of the last response to the conversation."""
+    async def _finish_tool_round(self, completed: ModelStreamEvent) -> RunResult | None:
+        """Give the results of the last response to the conversation.
+
+        Return a result if a shim ended the run with one of the tools.
+        """
         # A successor of the provider already runs without these results.
         if self._inherited_turn is not None or not self._executor.has_open_calls:
-            return
+            return None
 
         # Wait for the results that the model requires. Without a result to deliver,
         # wait for the next background call.
         await self._executor.wait(completed.required_tool_call_ids)
+        if self._executor.has_finished:
+            return await self._finish_early()
 
         # Commit tool outputs together before reporting the end of the round.
         results = self._executor.take_results()
         if results:
             self._state.append_history_items(results)
             self._emit_snapshot(RunStateSnapshotBoundary.TOOL_ROUND_END)
+
+        return None
+
+    async def _finish_early(self) -> RunResult:
+        """Return the output that a shim gave to `ShimRun.finish`."""
+        # No turn follows, so each call that did not finish gets a note.
+        await self._executor.stop()
+        self._commit_closed_tools()
+        self._emit_snapshot(RunStateSnapshotBoundary.TOOL_ROUND_END)
+
+        return self._result(self._shim_run.final_output if self._shim_run else None)
 
     async def _prepare_turn(self) -> PreparedTurn:
         if (
@@ -629,6 +645,10 @@ class RunLoop:
             for shim in self._active_shims:
                 await shim.on_input_messages(self._state, completed.input_messages)
 
+        # The run needs nothing more from this response.
+        if self._executor.has_finished:
+            return None
+
         # A steered response can need results that the run does not know.
         if not self._executor.knows(completed.required_tool_call_ids):
             raise ModelBehaviorError(
@@ -733,20 +753,12 @@ class RunLoop:
             if agent_tool_names
             else tools
         )
-        try:
-            await self._executor.execute(
-                calls,
-                tools=exec_tools,
-                parent_span=span,
-                timeout_exempt=agent_tool_names | turn.timeout_exempt_tools,
-            )
-        except _FinishRunEarly:
-            self._commit_closed_tools()
-            self._emit_snapshot(RunStateSnapshotBoundary.TOOL_ROUND_END)
-            final_output = (
-                self._shim_run.final_output if self._shim_run is not None else None
-            )
-            return self._result(final_output)
+        await self._executor.execute(
+            calls,
+            tools=exec_tools,
+            parent_span=span,
+            timeout_exempt=agent_tool_names | turn.timeout_exempt_tools,
+        )
 
         return None
 

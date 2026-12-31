@@ -255,3 +255,214 @@ async def test_cancelled_token_starts_no_other_call() -> None:
 
     assert _results(executor) == {"cancel": "output"}
     assert not executor.ledger.has_open_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+async def test_finish_stops_the_other_calls_and_starts_no_more(
+    background: bool,
+) -> None:
+    ended: list[str] = []
+
+    async def on_tool_end(call: ToolCall, result: object) -> None:
+        del result
+        executor.finish()
+
+        # The callback itself can continue after the finish.
+        await asyncio.sleep(0)
+        ended.append(call.id)
+
+    executor = ToolExecutor(on_tool_end=on_tool_end)
+    tools = _tools(fast, blocked, slow)
+    calls = [_call("fast"), _call("blocked")]
+
+    async with asyncio.timeout(1):
+        if background:
+            for call in calls:
+                executor.start(call, tools=tools)
+            await executor.wait(["fast", "blocked"])
+        else:
+            await executor.execute(calls, tools=tools)
+        await executor.execute([_call("slow")], tools=tools)
+        executor.start(_call("slow"), tools=tools)
+        await executor.stop()
+
+    assert ended == ["fast"]
+    assert _results(executor) == {"fast": "output"}
+    assert not executor.ledger.start_counts.get("slow")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("others", [["blocked"], ["blocked", "stubborn"]])
+async def test_background_call_finishes_during_other_calls(
+    others: list[str], background: bool
+) -> None:
+    """The finish ends calls that `execute` or `wait` still waits for."""
+    ended: list[str] = []
+
+    async def stubborn() -> str:
+        try:
+            return await blocked()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)
+            return "partial"
+
+    def on_tool_end(call: ToolCall, result: object) -> None:
+        del result
+        if call.id != "fast":
+            executor.finish()
+        ended.append(call.id)
+
+    executor = ToolExecutor(on_tool_end=on_tool_end)
+    tools = Tools(
+        tools=[fast, slow, blocked, stubborn],
+        tool_call_timeout=5,
+        parallel_tool_calls=True,
+    )
+    calls = [_call(name) for name in others]
+
+    async with asyncio.timeout(1):
+        await executor.execute([_call("fast")], tools=tools)
+        executor.start(_call("slow"), tools=tools)
+        if background:
+            for call in calls:
+                executor.start(call, tools=tools)
+            await executor.wait(others)
+        else:
+            await executor.execute(calls, tools=tools)
+        await executor.stop()
+
+    # A tool that returns after its cancellation keeps its result.
+    expected = ["fast", "slow", *(name for name in others if name == "stubborn")]
+    assert ended == expected
+    assert list(_results(executor)) == expected
+
+
+@pytest.mark.asyncio
+async def test_timeout_error_of_a_callback_is_not_a_finish() -> None:
+    def on_tool_end(call: ToolCall, result: object) -> None:
+        raise TimeoutError("hook")
+
+    executor = ToolExecutor(on_tool_end=on_tool_end)
+
+    with pytest.raises(TimeoutError, match="hook"):
+        await executor.execute([_call("fast")], tools=_tools(fast))
+
+
+@pytest.mark.asyncio
+async def test_second_finish_does_not_interrupt_a_cleanup() -> None:
+    cleanup_started, cleaned = asyncio.Event(), False
+
+    async def partial() -> str:
+        try:
+            return await blocked()
+        except asyncio.CancelledError:
+            await cleanup_started.wait()
+            return "partial"
+
+    async def resource() -> str:
+        nonlocal cleaned
+        try:
+            return await blocked()
+        finally:
+            cleanup_started.set()
+            await asyncio.sleep(0.01)
+            cleaned = True
+
+    def on_tool_end(call: ToolCall, result: object) -> None:
+        del call, result
+        executor.finish()
+
+    executor = ToolExecutor(on_tool_end=on_tool_end)
+    tools = _tools(slow, partial, resource)
+    for name in ("slow", "partial", "resource"):
+        executor.start(_call(name), tools=tools)
+
+    await executor.wait(["slow"])
+    await executor.stop()
+
+    assert list(_results(executor)) == ["slow", "partial"]
+    assert cleaned
+
+
+@pytest.mark.asyncio
+async def test_finish_from_external_task_stops_foreground_execute_and_wait() -> None:
+    started = asyncio.Event()
+
+    async def wait_forever() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    executor = ToolExecutor()
+    tools = _tools(wait_forever)
+
+    async def finish_externally() -> None:
+        await started.wait()
+        executor.finish()
+
+    async with asyncio.timeout(1):
+        finisher = asyncio.create_task(finish_externally())
+        await executor.execute([_call("wait_forever")], tools=tools)
+        await finisher
+        # `wait()` returns immediately once `finish()` has already ended work.
+        await executor.wait(["wait_forever"])
+        await executor.stop()
+
+    assert executor.has_finished
+
+
+@pytest.mark.asyncio
+async def test_parallel_start_hook_failure_prevents_later_tools_from_starting() -> None:
+    started: list[str] = []
+
+    async def first_tool() -> str:
+        started.append("first_tool")
+        return "first"
+
+    async def second_tool() -> str:
+        started.append("second_tool")
+        return "second"
+
+    def on_tool_start(call: ToolCall) -> None:
+        if call.id == "first_tool":
+            raise PermissionError("blocked by start hook")
+
+    executor = ToolExecutor(on_tool_start=on_tool_start)
+    tools = Tools(tools=[first_tool, second_tool], parallel_tool_calls=True)
+
+    with pytest.raises(PermissionError, match="blocked by start hook"):
+        await executor.execute(
+            [_call("first_tool"), _call("second_tool")],
+            tools=tools,
+        )
+
+    assert started == []
+    assert not executor.ledger.start_counts.get("second_tool")
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_parallel_hook_failures_report_first_call_error() -> None:
+    async def run_once() -> None:
+        gate = asyncio.Event()
+        ready = 0
+
+        async def on_tool_end(call: ToolCall, result: object) -> None:
+            nonlocal ready
+            del result
+            ready += 1
+            if ready == 2:
+                gate.set()
+            await gate.wait()
+            raise RuntimeError(f"failed:{call.id}")
+
+        executor = ToolExecutor(on_tool_end=on_tool_end)
+        tools = Tools(tools=[fast, slow], parallel_tool_calls=True)
+
+        async with asyncio.timeout(1):
+            with pytest.raises(RuntimeError, match="failed:fast"):
+                await executor.execute([_call("fast"), _call("slow")], tools=tools)
+
+    for _ in range(50):
+        await run_once()

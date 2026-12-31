@@ -100,10 +100,14 @@ class ShimRun:
         self._hooks.append(hook)
 
     def finish(self, output: object = None) -> None:
-        """Finish the run cleanly after the current tool call completes.
+        """End the run after the current tool call, without another model turn.
 
-        All tool-end hooks, conversation history commits, and state-store saves
-        still run, and no further model turn is started.
+        Call this from the handler of a tool. The end hooks of that tool still run,
+        and the agent saves its conversation. The other tool calls that still run are
+        cancelled, and each one gets a note in the conversation.
+
+        Args:
+            output: Final output of the run.
         """
         self._finished = True
         self._final_output = output

@@ -471,7 +471,7 @@ its next revision. A `RunState` has no revision, so to continue the revision of 
 `AgentSnapshot`, restore the agent with `snapshot=`.
 
 If the conversation already ends with the final answer of the model, and no shim
-[adds input](./shims.md#add-input), the run returns that answer and does not call the
+[adds input](./shims.md#add-input-and-commit-observers), the run returns that answer and does not call the
 model.
 
 `DefaultAgent.fork(...)` also accepts `RunState`. That creates a branch from

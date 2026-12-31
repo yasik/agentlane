@@ -38,7 +38,7 @@ The core types are:
 
 1. `Shim`: the single extension contract.
 2. `ShimRun`: the explicit per-run context (`agent_id`, `agent_name`, `model`,
-   `state`, `add_hook(...)`) owned by the run loop.
+   `state`, `add_hook(...)`, `finish(...)`) owned by the run loop.
 3. `ShimWrapper`: the delegate-by-default decorator base for wrapping another
    shim.
 4. `PreparedTurn`: the transactional draft for one model turn.
@@ -456,6 +456,44 @@ Hooks registered via `run.add_hook(...)` apply to that run only (including
 `on_agent_start`, `on_llm_start`, `on_llm_end`, `on_tool_call_start`,
 `on_tool_call_end`, `on_agent_error`, and `on_agent_end`). They reach a
 delegated child only when the child inherits the shim and opens its own run.
+
+### End the run from a tool
+
+To end a run with the result of a tool, call `run.finish(output)` in the handler of the
+tool. For example, a tool that submits accepted work can end the run:
+
+```python
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
+from agentlane.models import as_tool
+
+
+class SubmitShim(Shim):
+    @property
+    def name(self) -> str:
+        return "submit"
+
+    async def open_run(self, run: ShimRun) -> Shim:
+        return _SubmitRun(run)
+
+
+class _SubmitRun(SubmitShim):
+    def __init__(self, run: ShimRun) -> None:
+        @as_tool
+        async def submit(result: str) -> str:
+            """Submit the finished result."""
+            run.finish(result)
+            return "Submitted."
+
+        self._tool = submit
+
+    async def prepare_turn(self, turn: PreparedTurn) -> None:
+        turn.add_tools((self._tool,))
+```
+
+The run ends after `on_tool_call_end` and makes no other model call. `RunResult.final_output`
+is the value that you give to `finish(...)`. The conversation keeps the result of the tool,
+and an agent with a state store saves it. The harness cancels the other tool calls that
+still run, and each one gets a note in the conversation.
 
 ### Child delegation (`for_child`)
 
