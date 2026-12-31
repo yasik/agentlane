@@ -422,11 +422,9 @@ class _Swarm:
             if decision.recorded:
                 peer.record_submission(result)
                 self.record(decision.resolve_output(result))
-                assert decision.feedback is not None
-                return decision.feedback
+                return decision.feedback or "Work recorded."
 
-            assert decision.feedback is not None
-            return decision.feedback
+            return decision.feedback or "Submission rejected."
         finally:
             if not keep_locked:
                 self._review_in_progress = False
@@ -588,12 +586,12 @@ class Peer(RunnerHooks):
         del result
         if (
             task.parent_task_id is None
+            and self._swarm is not None
             and self._pending_acceptance is not None
             and tool_call.id == self._pending_acceptance[0]
         ):
             _, accepted_output = self._pending_acceptance
             self._pending_acceptance = None
-            assert self._swarm is not None
             # Complete the swarm and cancel this peer before the next model turn.
             # `ToolExecutor`'s `finally:` still records `"Result accepted."` in
             # the ledger so `PeerResult.state` keeps a valid conversation.
