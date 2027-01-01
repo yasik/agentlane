@@ -116,6 +116,11 @@ result = result.with_state(working)
 - Add compatibility paths only for an identified supported consumer or version.
   Preserve established contracts without inventing aliases, migrations, or
   fallbacks for hypothetical consumers.
+- Before extending or keeping a multi-layer abstraction (such as mirrored
+  definition and session hierarchies, wrapper pairs, or binding contexts),
+  count its real consumers in production code and check whether its lifetime
+  matches how callers execute it. Retire speculative layers that serve zero or
+  one consumer when a simpler contract covers every real use case.
 
 ## Complete behavior
 
@@ -133,6 +138,20 @@ result = result.with_state(working)
   programming defects, and cancellation. Handle them at the boundary that owns
   recovery. The [tool error contract](./python/tool-design.md#error-results)
   applies to model-facing handlers, not every framework function.
+- Never use exceptions for normal control flow across tracing spans, hook
+  chains, or task boundaries. An exception that crosses a span, hook fan-out,
+  or background task triggers failure semantics (errored spans, skipped
+  downstream hooks, skipped state persistence, or unhandled task exits). Model
+  normal early completion as explicit state on the owning executor or loop.
+- When a feature ends an operation early, verify the full completion path:
+  trace spans record no error, every observer hook receives matched start and
+  end callbacks, persisted state is committed and resumable in a later run,
+  both foreground and background execution paths exit cleanly, sibling cleanup
+  is not interrupted, and external cancellation still wins.
+- When a model-facing tool changes how an agent completes or reports work,
+  state that rule plainly in both the tool description and the agent
+  instructions (including when plain text replies do not count), and verify
+  real model compliance on representative prompts.
 - Preserve cancellation and cleanup. Do not turn cancellation into success or
   a normal tool error, or commit partial state as a completed run.
 
@@ -148,6 +167,11 @@ result = result.with_state(working)
   algorithms or state transitions, without a large mocked application setup.
 - For affected async paths, verify cancellation, early close, cleanup, and state
   commitment at the owning boundary. Existing coverage can satisfy this check.
+- Before replacing or refactoring an async concurrency primitive, list every
+  failure-path invariant of the previous implementation (same-tick abort,
+  deterministic error order, cleanup isolation, non-owning waits) and add
+  repeated or randomized concurrency checks to verify them.
 - Verify new common public workflows with small runnable examples. Separate
   presentation code from essential framework setup and state which dependencies
-  are mocked. Use the repository verification workflow for final checks.
+  are mocked. Run both the repository verification script and `trunk check`
+  before handoff so security and formatting linters cover every changed file.

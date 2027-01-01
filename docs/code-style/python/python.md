@@ -153,13 +153,31 @@ field: FieldType
   consumer can recover the rest.
 - Do not add logging as a substitute for surfacing an error. Prefer raising or
   returning a clear value over logging-and-continuing.
+- Do not use `assert` for runtime guards in production code under `src/` or
+  `packages/` (`assert` is stripped under `-O` and flagged by `bandit/B101`);
+  guard conditions with `if` and raise an explicit exception or return a
+  fallback value.
 - Define error codes as enums when structured responses need them.
 
 ## Async and concurrency
 
 - Prefer `async` and `await` for I/O-bound operations.
 - Pass `CancellationToken` through async call chains for cancellation support.
-- Use `asyncio.gather()` for concurrent operations when appropriate.
+- Use `asyncio.gather()` only when the caller owns the child tasks and
+  cancelling the wait must also cancel those tasks. Use `asyncio.wait()` for
+  non-owning watchers so cancelling the watcher does not cancel tasks owned
+  elsewhere.
+- When cancelling tasks in a loop, skip tasks that are already done or already
+  cancelling (`if not task.done() and not task.cancelling(): task.cancel()`),
+  so a second cancellation cannot interrupt cleanup started by the first.
+- Never iterate over the unordered `done` set returned by `asyncio.wait(...)`
+  to select which error to raise. Iterate over the original ordered task list
+  (`for task in tasks: if task not in done: continue`) so simultaneous failures
+  report deterministically.
+- Guard concurrent batches with a shared abort flag checked before starting
+  work (for example, `if stopping: raise asyncio.CancelledError`) so a
+  synchronous failure in an earlier task prevents later queued tasks from
+  starting on the same event-loop tick.
 - Respect the owning client's timeout and cancellation contract. Do not add
   duplicate timeout layers or arbitrary defaults. Expose and document a bound
   when required; host-controlled approval waits can remain unbounded when that
