@@ -42,14 +42,14 @@ These facts help you write the instructions:
 The three topologies differ in who gives work and in how long an agent keeps its
 conversation:
 
-|                         | [Centralized](./centralized.md)         | Hierarchical                                   | [Swarm](./swarm.md)                    |
-| ----------------------- | --------------------------------------- | ---------------------------------------------- | -------------------------------------- |
-| Agents                  | Helpers that the coordinator creates    | Roles that you declare                         | Equal peers that you declare           |
-| Who gives work          | The coordinator                         | The coordinator and the roles                  | Nobody. All peers get the same goal.   |
-| Conversation            | New for each helper                     | Each role continues its own                    | One run for each peer                  |
-| Messages between agents | None                                    | Channels                                       | Channels                               |
-| Result                  | One answer from the coordinator         | One answer from the coordinator                | One answer from each peer              |
-| Use it when             | The parts of the work are not known yet | The work needs the same experts more than once | Several agents can make progress alone |
+|                         | [Centralized](./centralized.md)         | Hierarchical                                   | [Swarm](./swarm.md)                               |
+| ----------------------- | --------------------------------------- | ---------------------------------------------- | ------------------------------------------------- |
+| Agents                  | Helpers that the coordinator creates    | Roles that you declare                         | Equal peers that you declare                      |
+| Who gives work          | The coordinator                         | The coordinator and the roles                  | Nobody. All peers get the same goal.              |
+| Conversation            | New for each helper                     | Each role continues its own                    | Each peer continues its own                       |
+| Messages between agents | None                                    | Channels                                       | Channels                                          |
+| Result                  | One answer from the coordinator         | One answer from the coordinator                | One answer from each peer, or one accepted result |
+| Use it when             | The parts of the work are not known yet | The work needs the same experts more than once | Several agents can make progress alone            |
 
 Some settings also differ:
 

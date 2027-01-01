@@ -120,9 +120,10 @@ class ReviewResult:
         """Record the peer's work without stopping the swarm.
 
         Use this for divided work (each peer submits its own part) or open-ended
-        time/budget-based swarms (peers checkpoint best work until `timeout` or
-        `ModelCallLimit`). Recorded work is preserved in `PeerResult.output` and
-        `SwarmResult.output` even if a limit stops the swarm later.
+        time/budget-based swarms (peers checkpoint best work until the `timeout`, a
+        `ModelCallLimit`, or a `TokenLimit`). Recorded work is preserved in
+        `PeerResult.output` and `SwarmResult.output` even if a limit stops the swarm
+        later.
 
         Args:
             feedback: Non-blank message returned to the peer as the tool result.
@@ -181,7 +182,8 @@ type OnFailure = Callable[[str, AgentRunError], Awaitable[RunInput | None]]
 """Decide what a failed peer does next.
 
 The swarm calls the function after each failed run of a peer. It does not call
-the function for a limit (`max_turns` or a `ModelCallLimit`) or for the timeout.
+the function for a limit (`max_turns`, a `ModelCallLimit`, or a `TokenLimit`) or for
+the timeout.
 
 The function gets the name of the peer and the error of its run. It returns the
 input of the next run of that peer: `error.state` continues from the failure. It

@@ -70,12 +70,12 @@ async def run_swarm(
     peers continue. A message that mentions an idle peer starts it again. The
     peer gets the new messages and gives a new answer, which replaces the
     earlier one. An empty answer does not replace it. The call returns when all
-    peers are idle and no mention waits.
+    peers are idle and no mention waits, or when `review` accepts a result.
 
-    By default, a peer that fails stops all other peers. The timeout and a
-    `ModelCallLimit` always stop them. These endings return a result with the
-    answers and the partial work. Cancellation of this call stops all peers and
-    propagates.
+    By default, a peer that fails stops all other peers. The timeout, a
+    `ModelCallLimit`, and a `TokenLimit` always stop them. These endings return a
+    result with the answers and the partial work. Cancellation of this call stops all
+    peers and propagates.
 
     To continue after a failed peer, give `on_failure`. The other peers then
     continue, and the function decides what the failed peer does next. This one
@@ -94,11 +94,11 @@ async def run_swarm(
     ```
 
     Only the timeout applies by default, because the work of a peer can take many
-    steps. To limit the model calls of the full swarm, put a new `ModelCallLimit`
-    in `hooks` for each run.
+    steps. To limit the model calls or the tokens of the full swarm, put a new
+    `ModelCallLimit` or `TokenLimit` in `hooks` for each run.
 
-    The swarm has no completion protocol: describe rules such as proposals or
-    votes in the instructions, or supply tools for them. Messages stay in the
+    Only `review` checks results. Describe other rules, such as proposals or
+    votes, in the instructions, or supply tools for them. Messages stay in the
     database of the channel server, so use a new database for a run that must
     not see them.
 
@@ -128,8 +128,8 @@ async def run_swarm(
         max_turns: Maximum model turns of each agent in one run. The default is no
             limit. A peer that reaches it stops the swarm. A peer that starts
             again counts its turns from zero.
-        hooks: Runner hooks that all peers share, so one `ModelCallLimit` counts
-            the calls of the full swarm. Put it before other hooks. Each
+        hooks: Runner hooks that all peers share, so one `ModelCallLimit` or
+            `TokenLimit` counts for the full swarm. Put it before other hooks. Each
             callback receives the task that runs it, and
             `task.task_id.type.value` is the peer name.
         state_store_factory: Function that gets the name of a peer and returns the
@@ -265,7 +265,8 @@ def create_peer(
 
     The application also gives the same goal to each peer. It owns the timeout,
     the reaction to a failed peer, and the collection of the answers. The peer
-    has no limit by default, so set a timeout or a `ModelCallLimit`.
+    has no limit by default, so set a timeout, a `ModelCallLimit`, or a
+    `TokenLimit`.
 
     Args:
         peer: Description of the peer. Its name must be unique in the swarm and
@@ -281,8 +282,8 @@ def create_peer(
             channels for each peer.
         max_turns: Maximum model turns of the peer in one run. The default is no
             limit. At the limit, the run of the peer fails.
-        hooks: Runner hooks for this peer. A `ModelCallLimit` counts only the
-            calls in this process, so it does not include peers in other
+        hooks: Runner hooks for this peer. A `ModelCallLimit` or `TokenLimit` counts
+            only the calls in this process, so it does not include peers in other
             processes.
         state_store: Store for the conversation of the peer. The agent loads it at
             construction and saves it after each successful run.
