@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import time
-from contextlib import suppress
 from typing import Literal
 
 from agentlane_openai import ResponsesClient
@@ -72,26 +71,21 @@ async def run_demo() -> None:
     first_response_finished: float | None = None
 
     # Observe the public stream while the harness owns dispatch and tool cleanup.
-    try:
-        async with asyncio.timeout(90):
-            async for event in stream:
-                if event.async_tool_call is not None:
-                    async_call_ids.add(event.async_tool_call.id)
-                if event.kind == ModelStreamEventKind.TEXT_DELTA and event.text:
-                    if len(started) > len(finished):
-                        text_during_tools += 1
-                    print(event.text, end="", flush=True)
-                if (
-                    event.kind == ModelStreamEventKind.COMPLETED
-                    and first_response_finished is None
-                ):
-                    first_response_finished = time.monotonic() - started_at
+    async with stream, asyncio.timeout(90):
+        async for event in stream:
+            if event.async_tool_call is not None:
+                async_call_ids.add(event.async_tool_call.id)
+            if event.kind == ModelStreamEventKind.TEXT_DELTA and event.text:
+                if len(started) > len(finished):
+                    text_during_tools += 1
+                print(event.text, end="", flush=True)
+            if (
+                event.kind == ModelStreamEventKind.COMPLETED
+                and first_response_finished is None
+            ):
+                first_response_finished = time.monotonic() - started_at
 
-            result = await stream.result()
-    finally:
-        await stream.aclose()
-        with suppress(Exception, asyncio.CancelledError):
-            await stream.result()
+        result = await stream.result()
 
     # A normal parallel tool batch is insufficient: require native async events
     # and model text while at least one tool is still running.

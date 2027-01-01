@@ -200,13 +200,13 @@ class LocalBashExecutor:
             await _discard_cancelled_tasks(cleanup_tasks)
             combined_output.close()
 
-        output = _truncate_combined_output(combined_output)
-        full_output_path = combined_output.path
-        if output.truncated and full_output_path is None:
+        # Keep the log only when the result does not contain the full output.
+        output = combined_output.truncated()
+        full_output_path = None
+        if output.truncated:
             full_output_path = combined_output.materialize()
-        if not output.truncated:
+        else:
             combined_output.discard()
-            full_output_path = None
 
         return BashExecutionResult(
             command=request.command,
@@ -270,16 +270,6 @@ class _CombinedOutputRecorder:
         self._path: Path | None = None
         self._lock = asyncio.Lock()
         self._closed = False
-
-    @property
-    def path(self) -> Path | None:
-        """Return the temp log path when the recorder opened one."""
-        return self._path
-
-    @property
-    def dropped(self) -> bool:
-        """Return whether bytes were dropped from the in-memory tail."""
-        return self._dropped
 
     async def write(self, chunk: bytes) -> None:
         if not chunk:
@@ -370,10 +360,22 @@ class _CombinedOutputRecorder:
             self._buffer_bytes -= len(dropped.chunk)
             self._dropped = True
 
-    def text(self) -> str:
-        """Decode the retained chronological output tail."""
-        output = b"".join(chunk.chunk for chunk in self._chunks)
-        return output.decode("utf-8", errors="replace")
+    def truncated(self) -> TruncatedOutput:
+        """Return the end of the output, within the limits of a tool result."""
+        tail = b"".join(chunk.chunk for chunk in self._chunks)
+        output = truncate_output(
+            tail.decode("utf-8", errors="replace"),
+            max_lines=BASH_MAX_LINES,
+            max_bytes=BASH_MAX_BYTES,
+            tail=True,
+            include_marker=False,
+        )
+
+        # The recorder can drop bytes before this step makes the output shorter.
+        return TruncatedOutput(
+            text=output.text,
+            truncated=output.truncated or self._dropped,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,17 +540,3 @@ async def _discard_cancelled_tasks(tasks: set[asyncio.Task[Any]]) -> None:
 async def _propagate_stream_task_errors(tasks: set[asyncio.Task[None]]) -> None:
     for task in tasks:
         await task
-
-
-def _truncate_combined_output(recorder: _CombinedOutputRecorder) -> TruncatedOutput:
-    output = truncate_output(
-        recorder.text(),
-        max_lines=BASH_MAX_LINES,
-        max_bytes=BASH_MAX_BYTES,
-        tail=True,
-        include_marker=False,
-    )
-    if not recorder.dropped and not output.truncated:
-        return output
-
-    return TruncatedOutput(text=output.text, truncated=True)

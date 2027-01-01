@@ -2,7 +2,12 @@
 
 from ._agent import Agent
 from ._constants import DEFAULT_AGENT_TOOL_NAME
-from ._errors import MaxTurnsExceededError, ModelCallLimitError
+from ._errors import (
+    AgentRunError,
+    MaxTurnsExceededError,
+    ModelCallLimitError,
+    TokenLimitError,
+)
 from ._events import (
     HarnessEventType,
     RunAgentEndEvent,
@@ -31,7 +36,8 @@ from ._lifecycle import AgentDescriptor, DefaultAgentTool, DefaultHandoff
 from ._model_call_limit import ModelCallLimit
 from ._run import (
     ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX,
-    LiveRunStateView,
+    NextInput,
+    RunFailure,
     RunHistoryItem,
     RunInput,
     RunInstructions,
@@ -39,13 +45,13 @@ from ._run import (
     RunResultRecord,
     RunState,
     ShimState,
-    copy_run_state,
 )
 from ._runner import Runner
 from ._snapshot import AgentSnapshot
 from ._state_store import StateStore
 from ._stream import RunStream
 from ._task import Task
+from ._token_limit import TokenLimit
 from ._tool_result import (
     PlanUpdateResult,
     ToolError,
@@ -71,6 +77,7 @@ __all__ = [
     "DEFAULT_AGENT_TOOL_NAME",
     "Agent",
     "AgentDescriptor",
+    "AgentRunError",
     "AgentSnapshot",
     "DefaultAgentTool",
     "DefaultHandoff",
@@ -78,10 +85,10 @@ __all__ = [
     "INHERIT_TOOLS",
     "InheritTools",
     "JsonFileStateStore",
-    "LiveRunStateView",
     "MaxTurnsExceededError",
     "ModelCallLimit",
     "ModelCallLimitError",
+    "NextInput",
     "OVERRIDE_TOOLS",
     "OverrideTools",
     "PlanUpdateResult",
@@ -94,6 +101,7 @@ __all__ = [
     "RunEventStream",
     "RunHandoffEndEvent",
     "RunHandoffStartEvent",
+    "RunFailure",
     "RunHistoryItem",
     "RunInput",
     "RunInstructions",
@@ -119,12 +127,13 @@ __all__ = [
     "Runner",
     "RunnerHooks",
     "Task",
+    "TokenLimit",
+    "TokenLimitError",
     "ToolConfig",
     "ToolError",
     "ToolFailure",
     "ToolOutcome",
     "coerce_runner_hooks",
-    "copy_run_state",
     "inherited_tool_names",
     "resolve_tools",
     "tool_outcome",

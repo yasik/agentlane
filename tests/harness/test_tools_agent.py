@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -517,6 +518,20 @@ def test_helper_that_holds_a_slot_gets_thread_limit_without_waiting() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_handoff_start_turn_ends_with_the_handoff(fails: bool) -> None:
+    state = AgentDelegationState(max_depth=1, max_threads=1)
+    target = AgentId.from_values("worker", "target")
+
+    with suppress(LookupError):
+        with state.handoff(recipient=target, run_start_turn=0):
+            assert state.run_start_turn(target, default=5) == 0
+            if fails:
+                raise LookupError("delivery failed")
+
+    assert state.run_start_turn(target, default=5) == 5
+
+
 def test_cancelled_slot_wait_reserves_no_slot() -> None:
     async def scenario() -> None:
         state = AgentDelegationState(max_depth=1, max_threads=1)
@@ -539,7 +554,7 @@ def test_cancelled_slot_wait_reserves_no_slot() -> None:
             await waiting
 
         # After release, exactly one slot is free again.
-        await state.release_child(child_id=first)
+        state.release_child(child_id=first)
         third = AgentId.from_values("worker", "third")
         reserved = await asyncio.wait_for(
             state.reserve_child(parent_id=root, child_id=third), timeout=1.0
@@ -556,7 +571,7 @@ def test_cancelled_slot_wait_reserves_no_slot() -> None:
         assert not blocked.done()
 
         # A release wakes the waiting call.
-        await state.release_child(child_id=third)
+        state.release_child(child_id=third)
         assert await asyncio.wait_for(blocked, timeout=1.0) is None
 
     asyncio.run(scenario())
@@ -577,9 +592,9 @@ def test_slot_waits_work_across_separate_event_loops() -> None:
         )
         await asyncio.sleep(0)
         assert not waiting.done()
-        await state.release_child(child_id=first)
+        state.release_child(child_id=first)
         assert await asyncio.wait_for(waiting, timeout=1.0) is None
-        await state.release_child(child_id=second)
+        state.release_child(child_id=second)
 
     # A runner is often reused across separate `asyncio.run(...)` calls.
     asyncio.run(wait_for_slot("one"))

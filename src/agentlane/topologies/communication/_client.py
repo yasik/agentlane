@@ -19,6 +19,7 @@ from ._types import (
     MessageKind,
     Position,
     PostMessageRequest,
+    ReadLastMentionsRequest,
     ReadMessagesRequest,
     ReadUpdateRequest,
     SearchMessagesRequest,
@@ -41,6 +42,9 @@ _MESSAGES = TypeAdapter(list[Message])
 
 _UPDATE = TypeAdapter(Update)
 """Validate the new information for one agent."""
+
+_LAST_MENTIONS = TypeAdapter(dict[str, int])
+"""Validate the last mention of each agent."""
 
 _SNAPSHOT = TypeAdapter(Snapshot)
 """Validate full exports from the service."""
@@ -218,6 +222,22 @@ class Client:
         )
 
         return await self._request("GET", "updates", _UPDATE, query=request)
+
+    async def read_last_mentions(self, *, after: int = 0) -> dict[str, int]:
+        """Return the number of the last message that mentions each agent.
+
+        One request answers for all agents, and it reads no message text. An
+        agent has a new mention when its number is higher than the
+        `Position.message` of its last update. A message does not count for its
+        own author.
+
+        Args:
+            after: Message number. The result has only the agents that a later
+                message mentions.
+        """
+        request = ReadLastMentionsRequest(after_message=after)
+
+        return await self._request("GET", "mentions", _LAST_MENTIONS, query=request)
 
     async def post_message(
         self,

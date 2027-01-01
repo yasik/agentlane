@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any, cast
+from typing import cast
 
 from pydantic import BaseModel, Field
 
@@ -12,13 +12,11 @@ from agentlane.models import (
     ToolExecutionContext,
     Tools,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken
 
 from .._constants import DEFAULT_SKILLS_SHIM_NAME
 from .._run import ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX, RunState, ShimState
-from .._tooling import exclude_tools, filter_tools
-from ..shims import BoundShim, PreparedTurn, Shim, ShimBindingContext
+from ..shims import PreparedTurn, Shim, ShimRun
 from ._catalog import SkillCatalog
 from ._loader import SkillLoader
 from ._loader_fs import FilesystemSkillLoader
@@ -41,22 +39,39 @@ class ActivateSkillInput(BaseModel):
     )
 
 
-class _BoundSkillsShim(BoundShim):
-    """Bound skills shim session for one concrete agent instance."""
+class _SkillsRun(Shim):
+    """Per-run skills session bound to one discovered catalog and run state."""
+
+    __slots__ = (
+        "_activation_lock",
+        "_catalog",
+        "_definition",
+        "_loaded_skill_content",
+        "_request_messages",
+        "_shim_name",
+        "_state",
+        "_supplied_skill_names",
+        "_system_prompt",
+        "_tool",
+        "_tool_name",
+    )
 
     def __init__(
         self,
         *,
+        definition: "SkillsShim",
         shim_name: str,
         catalog: SkillCatalog,
         system_prompt: str,
         tool_name: str,
+        state: RunState,
     ) -> None:
+        self._definition = definition
         self._shim_name = shim_name
         self._catalog = catalog
         self._system_prompt = system_prompt
         self._tool_name = tool_name
-        self._current_run_state: RunState | None = None
+        self._state = state
         self._loaded_skill_content: dict[str, str] = {}
         self._request_messages: list[MessageDict] = []
         self._supplied_skill_names: set[str] = set()
@@ -66,30 +81,27 @@ class _BoundSkillsShim(BoundShim):
             handler=self._activate_skill,
         )
 
-    async def on_run_start(
-        self,
-        state: RunState,
-        transient_state: RunContext[Any],
-    ) -> None:
-        del transient_state
-        self._current_run_state = state
+    @property
+    def name(self) -> str:
+        return self._shim_name
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        self._current_run_state = turn.run_state
-
         if len(self._catalog) == 0:
             return
 
         turn.add_tools((self._tool,))
-        turn.tools = apply_active_skill_tool_filters(
-            tools=turn.tools,
-            catalog=self._catalog,
-            shim_state=turn.run_state.shim_state,
-            active_names_key=active_skill_names_key(self._shim_name),
+        turn.replace_tools(
+            apply_active_skill_tool_filters(
+                tools=turn.tools,
+                catalog=self._catalog,
+                shim_state=turn.run_state.shim_state,
+                active_names_key=active_skill_names_key(self._shim_name),
+            )
         )
+        turn.on_prepared(self._on_request_prepared)
 
     async def prepare_request(self, turn: PreparedTurn) -> None:
-        if len(self._catalog) == 0 or turn.run_state.turn_count != 1:
+        if len(self._catalog) == 0 or turn.turn_count != 1:
             return
 
         # Other shims can remove the tool in `prepare_turn`. The skills are of no use
@@ -109,15 +121,21 @@ class _BoundSkillsShim(BoundShim):
         )
         turn.append_system_instruction(skills_prompt)
 
-    async def on_request_prepared(
+    def for_child(
         self,
-        turn: PreparedTurn,
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        del visible_tools
+        return self._definition if inherit_all else None
+
+    def _on_request_prepared(
+        self,
         messages: list[MessageDict],
         error: BaseException | None,
     ) -> None:
         """Track instruction visibility after every request transform."""
-        del turn
-
         # History can contain instructions removed by a request transform.
         # Deduplicate against what the model actually receives, including system
         # content. Forget same-batch deliveries at the next request boundary.
@@ -154,7 +172,7 @@ class _BoundSkillsShim(BoundShim):
 
             # Activation persists for tool policy even when compaction drops the
             # instructions. A failed load must not mark a new skill as active.
-            await self._require_shim_state().append_if_unique(
+            await self._state.shim_state.append_if_unique(
                 active_skill_names_key(self._shim_name), skill_name, lambda value: value
             )
             if _skill_content_is_visible(content, self._request_messages):
@@ -163,13 +181,6 @@ class _BoundSkillsShim(BoundShim):
             self._supplied_skill_names.add(skill_name)
 
             return content
-
-    def _require_shim_state(self) -> ShimState:
-        """Return the persisted shim state for the current run."""
-        if self._current_run_state is None:
-            raise RuntimeError("SkillsShim activation requires an active run state.")
-
-        return self._current_run_state.shim_state
 
 
 class SkillsShim(Shim):
@@ -237,13 +248,14 @@ class SkillsShim(Shim):
             key=active_skill_names_key(self._name),
         )
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        del context
-        return _BoundSkillsShim(
+    async def open_run(self, run: ShimRun) -> Shim:
+        return _SkillsRun(
+            definition=self,
             shim_name=self._name,
             catalog=await self._resolve_catalog(),
             system_prompt=self._system_prompt,
             tool_name=self._tool_name,
+            state=run.state,
         )
 
     async def _resolve_catalog(self) -> SkillCatalog:
@@ -256,7 +268,7 @@ class SkillsShim(Shim):
 async def discover_skill_catalog(loader: SkillLoader) -> SkillCatalog:
     """Discover skills once and return a shareable `SkillCatalog`.
 
-    `SkillsShim` discovers skills inside `bind(...)`, so an application that
+    `SkillsShim` discovers skills inside `open_run(...)`, so an application that
     needs the discovered manifests elsewhere (for example to map skill names to
     their roots) would otherwise have to discover a second time with a parallel
     loader and assert the two name sets agree. Building the catalog here and
@@ -370,17 +382,20 @@ def apply_active_skill_tool_filters(
         )
         if (manifest := catalog.get(skill_name)) is not None
     ]
-    if not active_manifests:
+    if tools is None or not active_manifests:
         return tools
 
-    filtered_tools = tools
     denied_names = frozenset(
         tool_name
         for manifest in active_manifests
         for tool_name in manifest.disallowed_tools
     )
     if denied_names:
-        filtered_tools = exclude_tools(filtered_tools, names=denied_names)
+        tools = tools.without(denied_names)
+
+        # With no permitted tool, the turn has no tool configuration.
+        if not tools.tools:
+            return None
 
     explicit_tool_sets = [
         manifest.tools for manifest in active_manifests if manifest.tools is not None
@@ -389,6 +404,6 @@ def apply_active_skill_tool_filters(
         allowed_names = frozenset(
             tool_name for tool_names in explicit_tool_sets for tool_name in tool_names
         )
-        filtered_tools = filter_tools(filtered_tools, names=allowed_names)
+        tools = tools.only(allowed_names)
 
-    return filtered_tools
+    return tools

@@ -5,7 +5,7 @@ from typing import cast
 import pytest
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     TEXT_MAX_BYTES,
     TEXT_MAX_LINES,
@@ -424,7 +424,6 @@ def test_read_tool_permission_request_includes_runner_correlation_context(
 def test_read_tool_prompt_metadata_renders_through_shim(tmp_path: Path) -> None:
     async def scenario() -> None:
         shim = HarnessToolsShim((read_tool(cwd=tmp_path),))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -432,12 +431,12 @@ def test_read_tool_prompt_metadata_renders_through_shim(tmp_path: Path) -> None:
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["read"]
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

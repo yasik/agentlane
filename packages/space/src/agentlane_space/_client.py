@@ -7,7 +7,6 @@ import posixpath
 import re
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import replace
 from typing import Any, Self, cast
 from uuid import uuid4
 
@@ -356,17 +355,11 @@ class SpaceSandbox:
                 # Retain valid identifiers even if attachment validation fails.
                 if isinstance(payload, dict):
                     fields = cast(dict[str, object], payload)
-                    self._last_command = replace(
-                        identity,
+                    self._last_command = identity.accepted(
                         process_id=_process_id(fields.get("process_id")),
                         session_id=_process_id(fields.get("session_id")),
                     )
                 created = CreatedCommand.model_validate(payload)
-                self._last_command = replace(
-                    identity,
-                    process_id=created.process_id,
-                    session_id=created.session_id,
-                )
                 if created.sandbox_id != self.sandbox_id:
                     raise SpaceError(
                         "SPACE returned an unexpected sandbox identity.",

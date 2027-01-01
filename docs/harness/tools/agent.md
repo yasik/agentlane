@@ -119,7 +119,8 @@ The result contains the following lines:
   The line is present only when the helper run itself failed.
 - **`Detail`**: the first line of the error message, with a maximum of 500
   characters. The line is present only for errors that the harness writes:
-  `ModelBehaviorError`, `MaxTurnsExceededError`, and `ModelCallLimitError`.
+  `ModelBehaviorError`, `MaxTurnsExceededError`, `ModelCallLimitError`, and
+  `TokenLimitError`.
   Other error messages, such
   as provider messages and tracebacks, do not go to the model.
 - **`Partial work`**: the helper's assistant text and tool results after its
@@ -133,3 +134,6 @@ To get the full exception and the helper's run state, use the
 
 If the arguments of a call are invalid, no helper starts. The model gets the
 validation error and can correct the call.
+
+If the harness cannot start a helper, for example because its setup raises, the model gets
+the generic failure of [a tool that raises](../../models/overview.md#tool-exceptions).

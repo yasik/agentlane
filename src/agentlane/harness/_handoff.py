@@ -2,7 +2,7 @@
 
 import json
 import re
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, is_dataclass
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -21,13 +21,16 @@ from ._constants import (
     HANDOFF_DESCRIPTION_TEMPLATE,
     HANDOFF_TOOL_RESULT_TEMPLATE,
 )
-from ._errors import MaxTurnsExceededError, ModelCallLimitError
-from ._hooks import RunnerHooks
+from ._errors import MaxTurnsExceededError, ModelCallLimitError, TokenLimitError
 from ._render import render_request_messages
-from ._run import RunHistoryItem, RunResult, RunState, copy_run_state
-from ._task import Task
+from ._run import RunFailure, RunHistoryItem, RunResult, RunState
 
-_SAFE_DETAIL_ERRORS = (ModelBehaviorError, MaxTurnsExceededError, ModelCallLimitError)
+_SAFE_DETAIL_ERRORS = (
+    ModelBehaviorError,
+    MaxTurnsExceededError,
+    ModelCallLimitError,
+    TokenLimitError,
+)
 """Error types whose messages the harness writes, so a model may read them."""
 
 
@@ -142,43 +145,9 @@ def delegated_agent_id(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class DelegatedRunFailure:
-    """Failure of one delegated child run, recorded where the run ended."""
-
-    error: BaseException
-    """Exception that ended the child run."""
-
-    state: RunState
-    """Copy of the child's working state at the failure."""
-
-
-class DelegatedRunCapture(RunnerHooks):
-    """Record the failure of one delegated child run.
-
-    Run hooks also reach the child's own children, so the capture keeps only
-    the failure of the child it was created for.
-    """
-
-    def __init__(self, child_id: AgentId) -> None:
-        self._child_id = child_id
-        self.failure: DelegatedRunFailure | None = None
-
-    async def on_agent_error(
-        self,
-        task: Task,
-        state: RunState,
-        error: BaseException,
-    ) -> None:
-        if task.task_id != self._child_id:
-            return
-
-        self.failure = DelegatedRunFailure(error=error, state=copy_run_state(state))
-
-
 def delegated_result_text(
     outcome: DeliveryOutcome,
-    failure: DelegatedRunFailure | None = None,
+    failure: RunFailure | None = None,
 ) -> str:
     """Render one delegated delivery outcome into tool-result text.
 
@@ -202,18 +171,20 @@ def delegated_result_text(
 
 def require_handoff_result(
     outcome: DeliveryOutcome,
-    failure: DelegatedRunFailure | None,
+    failure: RunFailure | None,
 ) -> RunResult:
-    """Return the delivered delegated run result or raise for transfer failure.
+    """Return the delivered delegated run result or raise the error of the child.
 
-    The delivery outcome keeps only the text of an error, so the raised error has
-    the original error of the child run as its cause.
+    The delivery outcome keeps only the text of an error.
     """
     if outcome.status != DeliveryStatus.DELIVERED:
+        if failure is not None:
+            raise failure.error
+
         message = outcome.error.message if outcome.error else "unknown delivery failure"
         raise RuntimeError(
-            "Handoff delivery failed with " f"status={outcome.status.value}: {message}"
-        ) from (failure.error if failure else None)
+            f"Handoff delivery failed with status={outcome.status.value}: {message}"
+        )
 
     payload = outcome.response_payload
     if not isinstance(payload, RunResult):
@@ -226,7 +197,7 @@ def require_handoff_result(
 
 def _delegated_failure_text(
     outcome: DeliveryOutcome,
-    failure: DelegatedRunFailure | None,
+    failure: RunFailure | None,
 ) -> str:
     """Render a failed delegation with safe error detail and partial work."""
     lines = [

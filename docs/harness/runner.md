@@ -5,12 +5,13 @@ Once a run has been accepted and a working
 over. It turns that state into one or more model calls, executes tool work, and
 decides whether control stays local or moves to another agent.
 
-[`Runner`](../../src/agentlane/harness/_runner.py) validates run dependencies,
-starts execution, and completes the caller's stream.
+[`Runner`](../../src/agentlane/harness/_runner.py) starts the run of an `Agent`
+and completes the caller's stream.
 [`RunLoop`](../../src/agentlane/harness/_run_loop.py) owns one run's model and
-tool turns, history, and cleanup.
-[`AgentDelivery`](../../src/agentlane/harness/_agent_delivery.py) creates child
-agents, delivers delegated input, and closes child streams.
+tool turns, history, and cleanup, and delivers work to child agents.
+[`Agent`](../../src/agentlane/harness/_agent.py) creates its child agents. A child
+gets the runner of its parent. It can inherit the tools of its parent, but not the
+handoffs.
 [`RunResult`](../../src/agentlane/harness/_run.py) records what came out of the
 loop, [`RunnerHooks`](../../src/agentlane/harness/_hooks.py) exposes useful
 observation points, and
@@ -108,16 +109,17 @@ Before each model call, the runner works from one
 
 That object carries:
 
-1. the working `RunState` (which itself holds the persisted instructions and
-   history)
+1. the draft of the turn: its instructions, its history, and its turn number
 2. the effective visible tools for the turn
 3. the effective model arguments for the turn
 4. per-run transient state shared across shim callbacks
+5. the working `RunState`, which is the conversation without this turn
 
-Instructions are not a separate top-level field. They live inside the run state
-and are read or mutated through the run state, including the
+Shims read and change the draft, for example with the
 `set_system_instruction(...)` and `append_system_instruction(...)` helpers on
-the prepared turn.
+the prepared turn. When the request is complete, the runner writes the draft to
+the run state. A turn whose preparation fails or is cancelled does not change
+the run state.
 
 If bound shims exist, they are called in descriptor order to adjust that
 prepared turn before the runner builds the canonical message list. They may
@@ -208,15 +210,18 @@ Each emitted item is a `RunEvent`, a union tagged by `RunEventKind`:
    first-party plan-tool call
 
 `RunStateSnapshotEvent` boundaries are named by `RunStateSnapshotBoundary`:
-`run_start`, `turn_prepared`, `tool_round_end`, and `run_end`. The snapshot
+`run_start`, `turn_prepared`, `tool_round_end`, and `run_end`. The runner emits
+`turn_prepared` after it writes a prepared turn to the run state, so a turn whose
+preparation fails has no such event. The snapshot
 itself is compact (`turn_count`, `history_length`, `response_count`, and a copy
-of `shim_state`) rather than the full working state.
+of `shim_state`) rather than the full working state. A tool round that the token
+stops has no `tool_round_end` event.
 
 Working history contains the
 [ephemeral messages](../models/overview.md#ephemeral-context) of the run, so
 `history_length` at `run_start`, `turn_prepared`, and `tool_round_end` counts
 them. The runner removes them before `run_end`, so `history_length` at
-`run_end` equals the length of the committed history.
+`run_end` equals the length of the history in the final state.
 
 ### Tool success and failure
 
@@ -299,65 +304,61 @@ Two scope contracts matter for consumers that aggregate run telemetry:
 
 ## Stream Cancellation And Closure
 
-For `DefaultAgent`, a cancelled `run(...)` reports a `RuntimeError` with
-delivery status `canceled`. The `run_stream(...)` and `run_events(...)`
-interfaces report cancellation with `asyncio.CancelledError`. Cancelled runs
-do not commit partial `RunState`. The `on_agent_error` hook receives the
-working state instead; see [Hooks And Retries](#hooks-and-retries). Token
-cancellation stops an awaited model call in streamed and terminal runs, also
-when the `Model` client does not read its token. A blocking call in a worker
-thread is the exception; see
+When a token cancels a `DefaultAgent` run, `run(...)` and both streams raise an
+`AgentRunError` with `asyncio.CancelledError` as its `cause`. When you close a
+stream or cancel the task that waits for `run(...)`, you get
+`asyncio.CancelledError` itself. The agent does not keep the `RunState` of a
+cancelled run. The `AgentRunError` and the `on_agent_error` hook have the working state instead;
+see [Failed runs](./default-agents.md#failed-runs).
+
+The token interrupts the start of a run and each turn until the model response is
+complete. This includes the `on_agent_start` and `on_llm_start` hooks, the shims, and
+an awaited model call, also when the `Model` client does not read its token. A
+blocking call in a worker thread is the exception; see
 [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+
+After the response, the token does not interrupt the tools or the child agents of
+the turn. They get the token and stop by themselves, so the run keeps the results
+that they return. A tool that ignores the token delays the end of the run. If the
+turn has no parallel tool calls, the run does not start its other calls. The
+exception is an [async tool](../models/overview.md#steering-and-async-tools): the run
+cancels an async tool that is still active.
+
 Cancelling a run on a shared runtime leaves that runtime available for later
 runs. Shim cleanup finishes before the next delivery for the same agent starts.
 
-`run_events(...)` and `run_stream(...)` both return a stream handle that
-exposes `aclose()` (inherited from the shared
-[`BaseRunStream`](../../src/agentlane/harness/_stream_base.py)). The
-cancellation contract is:
+### Close a stream
 
-1. **`aclose()` stops the underlying run.** When you pass a
-   `cancellation_token` to `run_events(...)`, the runner wires
-   `token.cancel` as the stream's `on_close` hook. Calling `await
-stream.aclose()` therefore cancels that token, which propagates through the
-   async run chain and stops the in-flight provider request. `aclose()` also
-   runs the stream's cleanup callbacks (cancelling the internal run task and any
-   approval-forwarding task) and ends the iterator. Without a
-   `cancellation_token`, `aclose()` still ends the iterator and runs cleanups,
-   but there is no token to cancel, so a blocking provider call already in
-   flight is not interrupted by closure alone.
-
-2. **Cancelling the consuming task does not close the stream.** If you iterate
-   the stream from a task and cancel that task, the `CancelledError` unwinds
-   your `async for`, but it does not call `aclose()` for you. The underlying run
-   task and provider request keep going until they finish or are cancelled
-   another way. To stop the run when a consumer goes away, call `aclose()`
-   explicitly — typically in a `finally` around the consumption loop, or by
-   cancelling the same `cancellation_token` you handed to `run_events(...)`.
-
-3. **`result()` must be retrieved after `aclose()`.** `aclose()` fails the
-   stream's result future with `asyncio.CancelledError`. Await `result()` (and
-   swallow `CancelledError`) after closing so asyncio does not log a
-   "Future exception was never retrieved" warning. The shared
-   `close_stream_callback` / `_close_stream` helpers in `_stream_base.py` follow
-   exactly this close-then-drain pattern.
-
-The recommended host pattern is to own the `cancellation_token`, pass it into
-`run_events(...)`, consume the stream in a `try`/`finally`, and call
-`await stream.aclose()` in the `finally` so a dying consumer always stops the
-provider-side request:
+`run_events(...)` and `run_stream(...)` return a stream. Use it in an `async with`
+block, so that the run stops when your code leaves the block:
 
 ```python
-token = CancellationToken()
-stream = await agent.run_events(prompt, cancellation_token=token)
-try:
+stream = await agent.run_events(prompt)
+async with stream:
     async for event in stream:
         handle(event)
-finally:
-    await stream.aclose()
-    with contextlib.suppress(asyncio.CancelledError):
-        await stream.result()
+
+    result = await stream.result()
 ```
+
+The end of the block calls `stream.close()`. You can also call `close()` yourself.
+The function `contextlib.aclosing` needs an `aclose()` method, so the stream also has
+one, which does the same. The following rules apply:
+
+- **The run stops.** `close()` cancels the task of the run, which stops an awaited
+  provider call. A blocking call in a worker thread continues; see
+  [Cooperative cancellation for blocking I/O](#cooperative-cancellation-for-blocking-io).
+- **`close()` does not wait.** The run can finish its cleanup after the block ends.
+- **The iteration ends.** After that, `result()` raises `asyncio.CancelledError`,
+  unless the run ended before. If you do not need the outcome, do not call `result()`.
+- **Your token stays usable.** A stream of `DefaultAgent` or `Agent` has its own
+  cancellation token, so `close()` does not cancel the `cancellation_token` that you
+  gave. A stream of a direct `Runner` call uses your token itself, so `close()`
+  cancels it.
+
+If you do not close a stream, its run continues when you stop the iteration, also when
+the task that reads the stream is cancelled. A cancelled `cancellation_token` stops the
+run too.
 
 ### Cooperative cancellation for blocking I/O
 
@@ -401,14 +402,14 @@ to resume the conversation. The persisted `shim_state` survives across resumes.
 persist history that you copy from hooks or from `RunLLMStartEvent.messages`,
 because it can contain ephemeral messages.
 
-`turn_count` counts turns _started_, not completed: the runner increments it at
-the start of each turn, before shims prepare the turn and before the model is
-called. While turn N is being prepared or executed, `turn_count` is `N`, so the
-first turn observes `turn_count == 1`. A later run of the same conversation
-continues the count, so after a run finishes, `RunResult.turn_count` is the
-total number of turns of all completed runs so far.
-Gate first-turn logic on `turn_count == 1` rather than reading it as a
-completed-turns count.
+`RunState.turn_count` counts turns _started_, not completed: the runner counts a
+turn when it writes the prepared turn to the run state, immediately before the
+model call. A turn whose preparation fails does not count. While shims prepare
+turn N, `RunState.turn_count` is `N - 1` and `PreparedTurn.turn_count` is `N`.
+From the model call of turn N, `RunState.turn_count` is `N`. A later run of the
+same conversation continues the count, so after a run finishes,
+`RunResult.turn_count` is the total number of turns of all completed runs so far.
+In a shim, use `turn.turn_count == 1` to find the first turn.
 
 ## Request Ownership
 
@@ -430,36 +431,36 @@ raw message dictionaries itself.
 
 When the model returns tool calls, the runner appends that assistant turn to the
 working history, executes the tool calls, appends tool results, and asks the
-model again.
+model again. If the run fails, each call of the run that has no result gets a note as
+its result, because models reject a conversation that has a call without a result.
 
-Ordinary executable tools run through
-[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py). The runner also
-enforces tool visibility and loop-safety limits so a run cannot keep requesting
-the same tools forever.
+Each run has one
+[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py) and one
+[`ToolCallLedger`](../../src/agentlane/models/_tool_ledger.py). The executor runs the
+tools and the helper agents, and records each start and result in the ledger. The
+runner then moves the results from the ledger to the history. A handoff does not use
+the executor, because the run ends with the result of the next agent.
 
-For each ordinary executable tool call, the runner also builds an explicit
-`ToolExecutionContext` containing the run id, agent name, and model tool-call
-id. `ToolExecutor` passes that context to the tool handler; permission policies
+The runner also enforces tool visibility and loop-safety limits so a run cannot keep
+requesting the same tools forever.
+
+The runner gives the executor one `ToolExecutionContext` with the run id and the agent
+name. The executor adds the model tool-call id and passes the context to the tool
+handler, so each handler receives the context of its own call. Permission policies
 and approval callbacks can use it for audit or UI correlation without relying
-on hidden process-local state. The executor accepts these contexts as a mapping
-keyed by model tool-call id because one model response can contain multiple
-tool calls. The tool handler receives only its own single context.
+on hidden process-local state.
 
 ### Live Run-State View
 
-The runner also stamps a read-only view of the live run onto each ordinary
+The runner also puts a read-only view of the live run on each ordinary
 tool's context as `context.run_state`, typed as
-[`RunStateView`](../../src/agentlane/models/_tool.py) and implemented by
-[`LiveRunStateView`](../../src/agentlane/harness/_run.py). It lets a tool
-observe the run it is executing inside without an app-built side channel:
+[`RunStateView`](../../src/agentlane/models/_tool.py). The view is the
+[`RunState`](../../src/agentlane/harness/_run.py) of the run, which implements
+the protocol. It is not a copy. It lets a tool observe the run it is executing
+inside without an app-built side channel:
 
-- `run_state.task_id` — the stable task identity for the run. `context.run_id`
-  is guaranteed to equal `str(run_state.task_id)`, so per-run stores may be
-  keyed by either field consistently. This is the documented, stable
-  relationship between `run_id` and task identity.
-- `run_state.shim_state` — the live persisted shim-owned state, read-only. The
-  view reads through to current values, so state a shim writes earlier in the
-  run is visible to later tool calls.
+- `run_state.shim_state` — the live persisted shim-owned state. State that a
+  shim writes earlier in the run is visible to later tool calls.
 - `run_state.active_skill_names` — the names of skills active for the run. A
   skills shim records these under a `shim_state` key ending in
   [`ACTIVE_SKILL_NAMES_STATE_KEY_SUFFIX`](../../src/agentlane/harness/_run.py)
@@ -468,15 +469,16 @@ observe the run it is executing inside without an app-built side channel:
   read this instead of reaching for a private state key.
 
 `context.run_state` is `None` when a tool runs outside a runner loop (for
-example a direct `tool.run(...)` call). The view is read-only; a tool that
-needs to persist state should do so through its own shim, never by mutating the
-run.
+example a direct `tool.run(...)` call). The `RunStateView` type has no method
+that changes the run, and the type checker rejects a write. A tool that needs
+to persist state must do so through its own shim, not through this view.
 
-The read-only boundary is enforced at the top-level `shim_state` mapping:
-inserting, replacing, or deleting keys through `context.run_state.shim_state`
-raises `TypeError`. Values stored under those keys are ordinary shim-owned
-objects. Shims that expose nested containers should expose immutable values when
-they need stronger protection.
+To key a per-run store, use `context.run_id`. It is the task id of the agent
+that runs the tool, as a string.
+
+Only the type protects the run. `context.run_state` is the state of the run, so
+no check at run time stops a write through `context.run_state.shim_state`. Do
+not write to it.
 
 ## Agent-As-Tool
 
@@ -494,7 +496,10 @@ returns.
 When the child run fails, the tool result names the error and returns the
 child's partial work, so the caller model can retry, reassign, or stop. For the
 result format, see [Failed helper runs](./tools/agent.md#failed-helper-runs).
-A failed handoff raises an error, because the original agent does not resume.
+
+A failed handoff ends the run with the original error, because the first agent does not
+resume. If the arguments of a handoff are invalid, control does not transfer. The model
+gets the validation error and can correct the call.
 
 The first-party base `agent` tool is the generic spawned-helper form of this
 pattern. It accepts a one-word logging/tracing `name` plus a complete `task`
@@ -563,10 +568,14 @@ run events on `is_root`.
 When a run raises, including a cancelled run, the harness calls
 `on_agent_error(task, state, error)` and then `on_agent_end(task, None)`.
 `state` is the run's working state at the failure: the messages and responses
-that the run produced before the error. The harness discards that state after
-the hooks return, so copy what you keep. A failed delegated run reaches this
-hook with the child task, so you can keep a failed helper's history. An error
-that the hook raises does not replace the run error.
+that the run produced before the error. Each tool call that did not finish has a
+note as its result, so a later run can continue the state. The state is the one in
+`AgentRunError.state`. The harness does not change it after the hooks return, so a hook
+can keep it. To change it, call `state.branch()`. To continue a failed `DefaultAgent` run, you do not need a
+hook; see [Failed runs](./default-agents.md#failed-runs). A failed delegated run
+reaches this hook with the child task, so you can keep a failed helper's
+history. An error that the hook raises does not replace the run error. The run error
+gets a note with the type of each cleanup error.
 
 When a run starts more model turns than `max_turns` allows, the runner raises
 `MaxTurnsExceededError`, a `RuntimeError` subclass exported from
@@ -600,6 +609,7 @@ The following settings limit how long an agent works:
 | `Runner(max_turns=...)`               | `128`   | One run, with the agents it hands off to | The run fails with `MaxTurnsExceededError`.                    |
 | `Tools(max_tool_round_trips=...)`     | `None`  | One agent in one run                     | The model gets no more tools and must answer with what it has. |
 | [`ModelCallLimit`](#model-call-limit) | Not set | All agents and runs that use the hook    | The next model call fails with `ModelCallLimitError`.          |
+| [`TokenLimit`](#token-limit)          | Not set | All agents and runs that use the hook    | The next model call fails with `TokenLimitError`.              |
 
 A turn is one model call and the tool calls that it requests. Each run of a
 conversation starts a new count of turns, so a persistent agent can continue for
@@ -610,9 +620,7 @@ With `Tools(tool_choice="required")`, the model must call a tool in each turn, s
 it cannot give a final answer. Set `max_tool_round_trips` too. At that limit, the
 model gets no more tools and answers.
 
-`DefaultAgent.run(...)` raises a `RuntimeError` that keeps only the message of
-these errors. To get the error type, use the `on_agent_error` hook or a streamed
-run.
+A `DefaultAgent` raises an `AgentRunError`, and its `cause` is one of these errors.
 
 ### Model-call limit
 
@@ -630,14 +638,14 @@ fails, and `on_agent_error` receives the error. The default retry policy does
 not retry it. If you supply `is_retryable`, return `False` for this error.
 
 ```python
-from agentlane.harness import ModelCallLimit
+from agentlane.harness import AgentRunError, ModelCallLimit
 
 limit = ModelCallLimit(300)
 agent = DefaultAgent(..., hooks=[limit, tracing_hooks])
 
 try:
     result = await agent.run(task)
-except RuntimeError:
+except AgentRunError:
     if not limit.exceeded:
         raise
     ...  # The run used its model-call budget.
@@ -645,11 +653,44 @@ except RuntimeError:
 print(limit.calls)  # Calls that started; never more than max_calls.
 ```
 
-`DefaultAgent.run` raises a `RuntimeError` that keeps only the error message,
-so use `limit.exceeded` to learn whether the limit stopped the run. Put the
+Use `limit.exceeded` to learn whether the limit stopped the run. Put the
 limit before other hooks, so that they do not see the rejected call. The count
 lives in one process: with a distributed runtime, each worker has its own
 count.
+
+### Token limit
+
+`TokenLimit(max_tokens)` is a hook that limits the total tokens used across all
+runs that share it. Its `on_llm_end` accumulates `total_tokens`,
+`prompt_tokens`, and `completion_tokens` from each completed response's `usage`
+payload. Responses without `usage` count as zero. Delegated children inherit the
+hook, so one instance shares one token budget across a run and its helpers, or
+across all peers in a swarm.
+
+Once `tokens` reaches `max_tokens`, the next `on_llm_start` raises
+`TokenLimitError` before sending the request. A response that crosses the limit
+on its final answer still succeeds when no further model call starts.
+Concurrent model calls can exceed `max_tokens` because usage arrives only after
+each response completes. Compaction shim calls do not pass through hooks.
+
+```python
+from agentlane.harness import AgentRunError, TokenLimit
+
+limit = TokenLimit(500_000)
+agent = DefaultAgent(..., hooks=[limit, tracing_hooks])
+
+try:
+    result = await agent.run(task)
+except AgentRunError:
+    if not limit.exceeded:
+        raise
+    ...  # The run used its token budget.
+
+print(limit.tokens, limit.prompt_tokens, limit.completion_tokens)
+```
+
+Put `TokenLimit` before other hooks so they do not see the rejected call. The
+default retry policy does not retry `TokenLimitError`.
 
 ## Related Docs
 

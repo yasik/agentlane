@@ -21,6 +21,7 @@ from agentlane.topologies.communication import (
     OmittedMessages,
     Position,
     PostMessageRequest,
+    ReadLastMentionsRequest,
     ReadMessagesRequest,
     ReadUpdateRequest,
     SearchMessagesRequest,
@@ -143,6 +144,14 @@ class Store:
             omitted_messages=_describe_omitted(messages[len(shown_messages) :]),
             omitted_channels=len(channels) - len(shown_channels),
         )
+
+    def read_last_mentions(self, request: ReadLastMentionsRequest) -> dict[str, int]:
+        """Find the last message that mentions each agent, after one message."""
+        rows = self._connection.execute(_queries.LAST_MENTIONS, request.model_dump())
+
+        return {
+            row["agent"]: row["message"] for row in rows if row["message"] is not None
+        }
 
     def snapshot(self) -> Snapshot:
         """Read all channels, in the order of their creation."""

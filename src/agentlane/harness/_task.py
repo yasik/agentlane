@@ -6,6 +6,8 @@ from typing import Any, Self
 from agentlane.messaging import AgentId, AgentType
 from agentlane.runtime import BaseAgent, Engine, RuntimeEngine
 
+from ._run import RunFailure, RunState
+
 
 class Task(BaseAgent):
     """Base harness task primitive.
@@ -42,6 +44,16 @@ class Task(BaseAgent):
     def parent_task_id(self) -> AgentId | None:
         """Return the id of the delegating task, or ``None`` for a root task."""
         return self._parent_task_id
+
+    @property
+    def run_state(self) -> RunState | None:
+        """Return the saved conversation, if the task runs and saves runs."""
+        return None
+
+    @property
+    def run_failure(self) -> RunFailure | None:
+        """Return the failure of the last run, if the task runs and records runs."""
+        return None
 
     @classmethod
     def create_factory(cls, *args: Any, **kwargs: Any) -> Callable[[Engine], BaseAgent]:

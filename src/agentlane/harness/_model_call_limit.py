@@ -23,9 +23,8 @@ class ModelCallLimit(RunnerHooks):
     default retry policy does not retry this error. A custom `is_retryable`
     predicate must also return `False` for it.
 
-    The run fails with this error, and `on_agent_error` receives it.
-    `DefaultAgent.run` raises a `RuntimeError` that keeps only the error
-    message, so check `exceeded` to learn whether the limit stopped a run.
+    The run fails with this error, and `on_agent_error` receives it. Check
+    `exceeded` to learn whether the limit stopped a run.
 
     The count lives in this process. With a distributed runtime, each worker
     process has its own count.

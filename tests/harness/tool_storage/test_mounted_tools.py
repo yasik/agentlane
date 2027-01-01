@@ -20,7 +20,7 @@ from agentlane.harness.filesystem import (
     MountedFileSystem,
     MountedReader,
 )
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     HarnessToolDefinition,
     HarnessToolsShim,
@@ -476,14 +476,13 @@ async def test_injected_tools_prompt_explains_both_namespaces(
     reader = MountedFileSystem({"tenant": storage}) if mounted else storage
     definitions = base_harness_tools(reader=reader, cwd=tmp_path, storage_cwd="tenant")
     shim = HarnessToolsShim(definitions)
-    bound = await shim.bind(cast(ShimBindingContext, object()))
-    state = RunState(instructions="Base", history=[], responses=[], turn_count=1)
+    state = RunState(instructions="Base", history=[], responses=[])
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await bound.prepare_turn(turn)
-    await bound.prepare_request(turn)
+    await shim.prepare_turn(turn)
+    await shim.prepare_request(turn)
 
     # Check the model-visible instructions, not only the tool metadata.
-    prompt = cast(str, state.instructions)
+    prompt = cast(str, turn.instructions)
     expected_cwd = "/tenant" if mounted else "tenant"
     assert f"working directory '{expected_cwd}'" in prompt
     if mounted:

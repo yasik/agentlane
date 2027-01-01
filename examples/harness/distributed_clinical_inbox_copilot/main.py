@@ -67,7 +67,6 @@ from examples.harness.distributed_clinical_inbox_copilot.ui import (  # noqa: E4
     drain_telemetry,
     print_final_summary,
     refresh_dashboard,
-    update_runtime_node,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -80,6 +79,18 @@ class SessionState:
     session_id: str
     chart_snapshot: str | None = None
     review_counter: int = 0
+
+    def load_chart(self, snapshot: str) -> None:
+        """Keep the chart snapshot that the next reviews use."""
+        self.chart_snapshot = snapshot
+
+    def start_review(self) -> tuple[str, str]:
+        """Start the next review and return its id and the loaded chart."""
+        if self.chart_snapshot is None:
+            raise RuntimeError("Chart snapshot must be loaded before parallel review.")
+
+        self.review_counter += 1
+        return f"review-{self.review_counter:02d}", self.chart_snapshot
 
 
 class ReviewCompletionTracker:
@@ -167,7 +178,39 @@ class WorkerProcessHandle:
     role: str
     label: str
     process: asyncio.subprocess.Process
-    stderr_task: asyncio.Task[None] | None = None
+    _stderr_task: asyncio.Task[None] | None = field(default=None, init=False)
+
+    def forward_stderr(self, telemetry: DemoTelemetry) -> None:
+        """Start to forward the stderr lines of the subprocess to the timeline."""
+        self._stderr_task = asyncio.create_task(self._drain_stderr(telemetry))
+
+    async def stop(self) -> None:
+        """Terminate the subprocess and clean up the stderr task."""
+        if self.process.returncode is None:
+            self.process.terminate()
+            try:
+                await asyncio.wait_for(self.process.wait(), timeout=5.0)
+            except TimeoutError:
+                self.process.kill()
+                await self.process.wait()
+
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            await asyncio.gather(self._stderr_task, return_exceptions=True)
+
+    async def _drain_stderr(self, telemetry: DemoTelemetry) -> None:
+        """Forward stderr lines until the subprocess closes the pipe."""
+        if self.process.stderr is None:
+            return
+
+        while True:
+            raw_line = await self.process.stderr.readline()
+            if not raw_line:
+                return
+
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if line:
+                telemetry.emit("topology", f"{self.label} stderr: {line}")
 
 
 def _new_local_workers() -> list[tuple[str, WorkerAgentRuntime]]:
@@ -192,6 +235,34 @@ class RuntimeCluster:
     worker_processes: list[WorkerProcessHandle] = field(
         default_factory=_new_worker_processes
     )
+
+    def add_local_workers(self, workers: list[tuple[str, WorkerAgentRuntime]]) -> None:
+        """Take ownership of started workers that run in this process."""
+        self.local_workers.extend(workers)
+
+    def add_worker_process(self, handle: WorkerProcessHandle) -> None:
+        """Take ownership of one started worker subprocess."""
+        self.worker_processes.append(handle)
+
+    async def stop(self, state: DemoUIState) -> None:
+        """Stop child processes, local workers, controller worker, and host."""
+        for handle in reversed(self.worker_processes):
+            await handle.stop()
+            state.topology_nodes[handle.label].mark_stopped()
+
+        for label, worker in reversed(self.local_workers):
+            if worker.is_running:
+                await worker.stop_when_idle()
+            state.topology_nodes[label].mark_stopped()
+
+        if self.copilot_worker.is_running:
+            await self.copilot_worker.stop_when_idle()
+        state.topology_nodes["copilot-worker"].mark_stopped()
+
+        # The workers use the host, so stop it last.
+        if self.host.is_running:
+            await self.host.stop_when_idle()
+        state.topology_nodes["host"].mark_stopped()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -378,13 +449,11 @@ async def start_cluster(
     cluster: RuntimeCluster | None = None
     try:
         await host.start()
-        host_node = update_runtime_node(
-            state,
-            label="host",
+        host_node = state.topology_nodes["host"]
+        host_node.mark_ready(
             address=host.address,
             worker_id="control-plane",
             pid=str(os.getpid()),
-            node_state="ready",
         )
         telemetry.emit("host", f"→ distributed host listening at {host_node.address}")
 
@@ -413,13 +482,11 @@ async def start_cluster(
             delivery_mode=DeliveryMode.STATEFUL,
         )
         await copilot_worker.start()
-        copilot_node = update_runtime_node(
-            state,
-            label="copilot-worker",
+        copilot_node = state.topology_nodes["copilot-worker"]
+        copilot_node.mark_ready(
             address=copilot_worker.address,
             worker_id=copilot_worker.worker_id or "unknown",
             pid=str(os.getpid()),
-            node_state="ready",
         )
         telemetry.emit(
             "topology",
@@ -441,18 +508,19 @@ async def start_cluster(
                     state=state,
                     telemetry=telemetry,
                 )
-                cluster.worker_processes.append(handle)
+                cluster.add_worker_process(handle)
         else:
-            cluster.local_workers = await start_in_process_workers(
+            local_workers = await start_in_process_workers(
                 args=args,
                 host_address=host.address,
                 state=state,
                 telemetry=telemetry,
             )
+            cluster.add_local_workers(local_workers)
         return cluster
     except Exception:
         if cluster is not None:
-            await stop_cluster(cluster, state)
+            await cluster.stop(state)
         else:
             if copilot_worker is not None and copilot_worker.is_running:
                 await copilot_worker.stop_when_idle()
@@ -482,13 +550,11 @@ async def start_in_process_workers(
 
     await asyncio.gather(*(worker.start() for _, worker in workers))
     for label, worker in workers:
-        node = update_runtime_node(
-            state,
-            label=label,
+        node = state.topology_nodes[label]
+        node.mark_ready(
             address=worker.address,
             worker_id=worker.worker_id or "unknown",
             pid=str(os.getpid()),
-            node_state="ready",
         )
         telemetry.emit(
             "topology",
@@ -547,22 +613,18 @@ async def launch_worker_process(
             timeout_seconds=args.worker_start_timeout_seconds,
         )
     except Exception:
-        await stop_worker_process(
-            WorkerProcessHandle(
-                role=role,
-                label=WORKER_ROLE_TO_LABEL[role],
-                process=process,
-            )
-        )
+        await WorkerProcessHandle(
+            role=role,
+            label=WORKER_ROLE_TO_LABEL[role],
+            process=process,
+        ).stop()
         raise
     label = str(ready["label"])
-    node = update_runtime_node(
-        state,
-        label=label,
+    node = state.topology_nodes[label]
+    node.mark_ready(
         address=str(ready["address"]),
         worker_id=str(ready["worker_id"]),
         pid=str(ready["pid"]),
-        node_state="ready",
     )
     telemetry.emit(
         "topology",
@@ -576,7 +638,7 @@ async def launch_worker_process(
         label=label,
         process=process,
     )
-    handle.stderr_task = asyncio.create_task(drain_process_stderr(handle, telemetry))
+    handle.forward_stderr(telemetry)
     return handle
 
 
@@ -626,57 +688,6 @@ async def read_worker_ready(
     return payload
 
 
-async def drain_process_stderr(
-    handle: WorkerProcessHandle,
-    telemetry: DemoTelemetry,
-) -> None:
-    """Forward subprocess stderr lines into the UI timeline."""
-    if handle.process.stderr is None:
-        return
-    while True:
-        raw_line = await handle.process.stderr.readline()
-        if not raw_line:
-            return
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if line:
-            telemetry.emit("topology", f"{handle.label} stderr: {line}")
-
-
-async def stop_cluster(cluster: RuntimeCluster, state: DemoUIState) -> None:
-    """Stop child processes, local workers, controller worker, and host."""
-    for handle in reversed(cluster.worker_processes):
-        await stop_worker_process(handle)
-        update_runtime_node(state, label=handle.label, node_state="stopped")
-
-    for label, worker in reversed(cluster.local_workers):
-        if worker.is_running:
-            await worker.stop_when_idle()
-        update_runtime_node(state, label=label, node_state="stopped")
-
-    if cluster.copilot_worker.is_running:
-        await cluster.copilot_worker.stop_when_idle()
-    update_runtime_node(state, label="copilot-worker", node_state="stopped")
-
-    if cluster.host.is_running:
-        await cluster.host.stop_when_idle()
-    update_runtime_node(state, label="host", node_state="stopped")
-
-
-async def stop_worker_process(handle: WorkerProcessHandle) -> None:
-    """Terminate one subprocess worker and clean up drain tasks."""
-    if handle.process.returncode is None:
-        handle.process.terminate()
-        try:
-            await asyncio.wait_for(handle.process.wait(), timeout=5.0)
-        except TimeoutError:
-            handle.process.kill()
-            await handle.process.wait()
-
-    if handle.stderr_task is not None:
-        handle.stderr_task.cancel()
-        await asyncio.gather(handle.stderr_task, return_exceptions=True)
-
-
 async def publish_review_and_wait(
     *,
     args: argparse.Namespace,
@@ -689,11 +700,7 @@ async def publish_review_and_wait(
     patient_message: str,
 ) -> AggregatedClinicalReview:
     """Publish one clinical review request and wait for distributed fan-in."""
-    if session.chart_snapshot is None:
-        raise RuntimeError("Chart snapshot must be loaded before parallel review.")
-
-    session.review_counter += 1
-    review_id = f"review-{session.review_counter:02d}"
+    review_id, chart_snapshot = session.start_review()
     tracker.register(review_id)
     telemetry.emit(
         "system",
@@ -716,7 +723,7 @@ async def publish_review_and_wait(
         clinician_name=inputs.clinician_name,
         patient_label=inputs.patient_label,
         patient_message=patient_message,
-        chart_snapshot=session.chart_snapshot,
+        chart_snapshot=chart_snapshot,
     )
     ack = await copilot_worker.publish_message(
         request,
@@ -753,7 +760,7 @@ async def run_smoke_review(
     cluster: RuntimeCluster,
 ) -> None:
     """Run a model-free distributed review through the same worker topology."""
-    session.chart_snapshot = build_chart_snapshot(inputs)
+    session.load_chart(build_chart_snapshot(inputs))
     review = await publish_review_and_wait(
         args=args,
         inputs=inputs,
@@ -764,7 +771,7 @@ async def run_smoke_review(
         copilot_worker=cluster.copilot_worker,
         patient_message=inputs.patient_message,
     )
-    state.final_output = format_review_for_model(review)
+    state.finish(format_review_for_model(review))
     CONSOLE.print(
         f"smoke_review={review.review_id} findings={len(review.findings)} "
         f"urgent={review.urgent_flag} mode={state.process_mode}"
@@ -794,7 +801,7 @@ async def run_model_demo(
     async def load_patient_snapshot(patient_label: str) -> str:
         """Load the concise chart snapshot for the current patient."""
         snapshot = build_chart_snapshot(inputs)
-        session.chart_snapshot = snapshot
+        session.load_chart(snapshot)
         telemetry.emit(
             "tool",
             f"→ loaded chart snapshot for {patient_label}",
@@ -891,7 +898,7 @@ async def run_model_demo(
                 if isinstance(result.final_output, str)
                 else str(result.final_output)
             )
-            state.final_output = final_output
+            state.finish(final_output)
         finally:
             telemetry_done.set()
             await telemetry_task
@@ -944,7 +951,7 @@ async def run_demo(args: argparse.Namespace) -> None:
             )
     finally:
         if cluster is not None:
-            await stop_cluster(cluster, state)
+            await cluster.stop(state)
 
     print_final_summary(state)
 

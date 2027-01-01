@@ -74,7 +74,7 @@ class DefaultCompactorConfig:
     """Validated defaults for the stock summary-plus-tail compactor."""
 
     prompt: str = DEFAULT_COMPACTION_PROMPT
-    """Prompt sent to the summarizer model for the compacted history head."""
+    """Last user message of the summary request, after the history to compact."""
 
     summary_bridge: str = DEFAULT_SUMMARY_BRIDGE
     """Bridge text prepended to the generated summary in replacement history."""

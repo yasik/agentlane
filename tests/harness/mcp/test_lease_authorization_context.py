@@ -287,19 +287,16 @@ async def test_http_lifecycle_keeps_opener_context_after_other_lease_requests(
 
 def test_nested_mcp_operations_inherit_only_authorization_context() -> None:
     context = _context("A")
-    with mcp_operation(authorization_context=context) as outer:
-        outer.http_status = 401
-        outer.authorization_generation = 7
-        outer.expected_authorization_generation = 6
-        outer.retry_reason = "unauthorized"
-        outer.secrets.add(_token("A"))
+    with mcp_operation(
+        authorization_context=context, expected_authorization_generation=6
+    ) as outer:
+        outer.record_http_status(401)
+        outer.observe_authorization(7)
         with mcp_operation() as inner:
             assert inner.authorization_context is context
-            assert inner.http_status is None
+            assert inner.failure_kind is None
             assert inner.authorization_generation is None
             assert inner.expected_authorization_generation is None
-            assert inner.retry_reason is None
-            assert inner.secrets == set()
         with mcp_operation(authorization_context=_context("B")) as explicit:
             assert explicit.authorization_context is not context
 

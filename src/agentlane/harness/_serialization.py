@@ -14,6 +14,16 @@ from agentlane.models import PromptSpec, PromptTemplateBase
 
 from ._public_projection import project_messages
 
+_OMIT_FROM_RECORD_KEY = "omit_from_record"
+"""Key of the dataclass field metadata that keeps a field out of a record."""
+
+OMIT_FROM_RECORD = {_OMIT_FROM_RECORD_KEY: True}
+"""Dataclass field metadata for a field that a record does not contain.
+
+Use it for a field that describes the object in this process and is not part of
+the data that a host receives, for example the phase of a run state.
+"""
+
 
 def serialize_value(value: object) -> JsonValue:
     """Convert supported values and omit internal messages from stream records."""
@@ -95,6 +105,7 @@ def _serialize_compound(value: object, active: set[int]) -> JsonValue:
         return {
             field.name: _serialize_value(getattr(value, field.name), active)
             for field in fields(value)
+            if _OMIT_FROM_RECORD_KEY not in field.metadata
         }
 
     if isinstance(value, (list, tuple)):

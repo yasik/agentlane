@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from itertools import count
-from typing import cast
+from typing import Self, cast
 
 from ._permissions import (
     ToolPermissionDecision,
@@ -39,6 +39,14 @@ class ToolApprovalRecord:
     approval_required_decision: ToolPermissionDecision
     status: ToolApprovalStatus
     final_decision: ToolPermissionDecision | None = None
+
+    def resolved(self, decision: ToolPermissionDecision) -> Self:
+        """Return the record of the same request with its final decision."""
+        return replace(
+            self,
+            status=ToolApprovalStatus.RESOLVED,
+            final_decision=decision,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,13 +148,7 @@ class ToolApprovalBroker:
             status=ToolApprovalStatus.PENDING,
         )
         self._emit(pending_record)
-        self._emit(
-            replace(
-                pending_record,
-                status=ToolApprovalStatus.RESOLVED,
-                final_decision=decision,
-            )
-        )
+        self._emit(pending_record.resolved(decision))
         return decision
 
     def pending(self) -> tuple[ToolApprovalRecord, ...]:
@@ -210,18 +212,12 @@ class ToolApprovalBroker:
         if record is None or record.status != ToolApprovalStatus.PENDING:
             return False
 
-        completed_record = replace(
-            record,
-            status=ToolApprovalStatus.RESOLVED,
-            final_decision=decision,
-        )
-
         self._records.pop(request_id, None)
         waiter = self._waiters.pop(request_id, None)
         if waiter is not None and not waiter.done():
             waiter.set_result(decision)
 
-        self._emit(completed_record)
+        self._emit(record.resolved(decision))
         return True
 
     def _discard(self, request_id: str) -> None:

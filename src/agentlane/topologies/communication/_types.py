@@ -211,6 +211,13 @@ class ReadUpdateRequest(_Record):
     """Characters of message and channel records at which the update is truncated."""
 
 
+class ReadLastMentionsRequest(_Record):
+    """Select the mentions after one message."""
+
+    after_message: int = Field(default=0, ge=0)
+    """Message number. Only later messages count."""
+
+
 class PostMessageRequest(_Record):
     """Content to append to a channel."""
 

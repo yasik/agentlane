@@ -3,7 +3,6 @@
 import contextlib
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from copy import deepcopy
-from dataclasses import replace
 from typing import Any, cast
 
 from openai.resources.responses.responses import AsyncResponsesConnection
@@ -72,11 +71,8 @@ class ResponsesSession:
         """Leave unresolved receipts unknown when the connection scope ends."""
         self._active_response_id = None
         for receipt in self._steering:
-            if receipt.status in {
-                SteeringStatus.SUBMITTED.value,
-                SteeringStatus.ACCEPTED.value,
-            }:
-                receipt.status = SteeringStatus.UNKNOWN.value
+            if receipt.is_pending:
+                receipt.mark_unknown()
 
     async def stream(
         self,
@@ -105,7 +101,7 @@ class ResponsesSession:
                 previous_response_id=receipt.previous_response_id,
             )
         except BaseException:
-            receipt.status = SteeringStatus.UNKNOWN.value
+            receipt.mark_unknown()
             self._active_response_id = None
 
             # The SDK send may have reached the server. End this connection
@@ -232,8 +228,7 @@ class ResponsesSession:
         # Commit the applied input in the same order as its receipts.
         inputs: list[MessageDict] = []
         for receipt in applied:
-            receipt.status = SteeringStatus.APPLIED.value
-            receipt.response_id = response.id
+            receipt.apply(response.id)
             inputs.append(
                 {"role": MessageRole.USER.value, "content": receipt.input}
                 if isinstance(receipt.input, str)
@@ -266,7 +261,7 @@ class ResponsesSession:
                 kind=ModelStreamEventKind.PROVIDER,
                 raw=raw,
                 provider_event_type=raw.type,
-                steering=[replace(r) for r in applied],
+                steering=[receipt.snapshot() for receipt in applied],
             )
             yield ModelStreamEvent(
                 kind=ModelStreamEventKind.COMPLETED,
@@ -289,7 +284,7 @@ class ResponsesSession:
                 kind=ModelStreamEventKind.PROVIDER,
                 raw=raw,
                 provider_event_type=raw.type,
-                steering=[replace(r) for r in applied],
+                steering=[receipt.snapshot() for receipt in applied],
                 input_messages=inputs,
             )
         else:
@@ -310,14 +305,13 @@ class ResponsesSession:
 
         # Record acceptance without adding input to history until a successor starts.
         if receipt is not None:
-            receipt.id = raw.steer.id
-            receipt.status = SteeringStatus.ACCEPTED.value
+            receipt.accept(raw.steer.id)
 
         return ModelStreamEvent(
             kind=ModelStreamEventKind.PROVIDER,
             raw=raw,
             provider_event_type=raw.type,
-            steering=[replace(receipt)] if receipt else None,
+            steering=[receipt.snapshot()] if receipt else None,
         )
 
     def _steering_failed_events(
@@ -338,15 +332,13 @@ class ResponsesSession:
             None,
         )
         if receipt is not None:
-            receipt.id = raw.steer.id or receipt.id
-            receipt.status = SteeringStatus.FAILED.value
-            receipt.error = raw.error.model_dump(mode="json")
+            receipt.fail(raw.error.model_dump(mode="json"), id=raw.steer.id)
 
         yield ModelStreamEvent(
             kind=ModelStreamEventKind.PROVIDER,
             raw=raw,
             provider_event_type=raw.type,
-            steering=[replace(receipt)] if receipt else None,
+            steering=[receipt.snapshot()] if receipt else None,
         )
 
         # Release the saved terminal response when no steering submission remains.
@@ -386,10 +378,7 @@ class ResponsesSession:
         )
 
     def _has_pending_steering(self) -> bool:
-        return any(
-            r.status in {SteeringStatus.SUBMITTED.value, SteeringStatus.ACCEPTED.value}
-            for r in self._steering
-        )
+        return any(receipt.is_pending for receipt in self._steering)
 
     def _response_finished_event(
         self,

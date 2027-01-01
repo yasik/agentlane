@@ -156,6 +156,17 @@ class RuntimeNode:
     pid: str = "pending"
     state: str = "starting"
 
+    def mark_ready(self, *, address: str, worker_id: str, pid: str) -> None:
+        """Show the node as ready at its bound address and process."""
+        self.address = address
+        self.worker_id = worker_id
+        self.pid = pid
+        self.state = "ready"
+
+    def mark_stopped(self) -> None:
+        """Show the node as stopped and keep its last address and process."""
+        self.state = "stopped"
+
 
 def build_topology_nodes() -> dict[str, RuntimeNode]:
     """Build the initial topology metadata before sockets are bound."""

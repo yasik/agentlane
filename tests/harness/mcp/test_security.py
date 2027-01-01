@@ -34,7 +34,7 @@ from agentlane.harness.mcp._result import render_mcp_result
 from agentlane.harness.mcp._sdk import exception_kind
 from agentlane.harness.mcp._validation import validate_redirect
 from agentlane.messaging import AgentId
-from agentlane.models import ModelTracing, ToolExecutor, ToolFailure, Tools
+from agentlane.models import ToolExecutor, ToolFailure, Tools
 from agentlane.runtime import CancellationToken
 
 from ..tools_test_utils import (
@@ -306,14 +306,14 @@ async def test_auth_failure_context_is_isolated_between_parallel_requests() -> N
         event_hooks={"response": [record_http_failure]},
     ) as client:
 
-        async def call(path: str) -> tuple[str | None, str | None]:
+        async def call(path: str) -> str | None:
             with mcp_operation() as operation:
                 await client.get(f"https://example.test/{path}")
-                return operation.failure_kind, operation.retry_reason
+                return operation.failure_kind
 
         denied, allowed = await asyncio.gather(call("denied"), call("allowed"))
-    assert denied == ("authorization", "unauthorized")
-    assert allowed == (None, None)
+    assert denied == "authorization"
+    assert allowed is None
     assert len(provider.invalidated) == 2
 
 
@@ -346,7 +346,6 @@ async def test_auth_retry_keeps_the_final_http_failure_category(
         with mcp_operation() as operation:
             await client.get("https://example.test/mcp")
             assert operation.failure_kind == expected_kind
-            assert operation.http_status == final_status
     assert calls == 2
 
 
@@ -384,8 +383,6 @@ async def test_auth_retry_without_response_keeps_transport_failure_category(
             assert (
                 operation.failure_kind or exception_kind(caught.value)
             ) == expected_kind
-            assert operation.http_status is None
-            assert operation.retry_reason == "unauthorized"
     assert calls == 2
     assert len(provider.invalidated) == 1
 
@@ -634,7 +631,7 @@ async def test_sdk_logs_obey_boundary_without_affecting_unrelated_logs(
         )
         tools = await lease.tools()
         await ToolExecutor().execute(
-            tool_calls=[
+            [
                 make_tool_call(
                     tool_id="safe-call",
                     name="security__echo",
@@ -642,7 +639,6 @@ async def test_sdk_logs_obey_boundary_without_affecting_unrelated_logs(
                 )
             ],
             tools=Tools(tools=tools),
-            tracing=ModelTracing.DISABLED,
         )
         await lease.release()
     logging.getLogger("mcp.client.streamable_http").debug("unrelated-client-message")

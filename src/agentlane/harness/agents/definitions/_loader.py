@@ -1,7 +1,6 @@
 """Load markdown agent files into `AgentDescriptor` values."""
 
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 
 from agentlane.models import Model, ModelResponse, Tools
@@ -87,11 +86,10 @@ def with_subagents(
     _reject_duplicate_delegation_names(children)
 
     if link is SubagentLink.HANDOFF:
-        existing = descriptor.handoffs or ()
-        return replace(descriptor, handoffs=existing + children)
+        return descriptor.with_added_handoffs(children)
 
     child_tools = Tools(tools=tuple(child.as_tool() for child in children))
-    return replace(descriptor, tools=_with_child_tools(descriptor.tools, child_tools))
+    return descriptor.with_tools(_with_child_tools(descriptor.tools, child_tools))
 
 
 def _descriptor_from_markdown(

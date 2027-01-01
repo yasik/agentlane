@@ -1,8 +1,8 @@
 """Shared streaming event primitives for model clients."""
 
 import enum
-from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any, Literal, cast
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from typing import Any, Literal, Self, cast
 
 from pydantic import BaseModel
 from strenum import LowercaseStrEnum
@@ -55,16 +55,59 @@ class SteeringReceipt:
     response_id: str | None = None
     error: object | None = None
 
+    @property
+    def is_pending(self) -> bool:
+        """Return whether the provider can still apply or reject this input."""
+        return self.status in {
+            SteeringStatus.SUBMITTED.value,
+            SteeringStatus.ACCEPTED.value,
+        }
+
+    def accept(self, id: str) -> None:
+        """Record that the provider queued the input under this ID."""
+        self.id = id
+        self.status = SteeringStatus.ACCEPTED.value
+
+    def apply(self, response_id: str) -> None:
+        """Record the successor response that uses the input."""
+        self.response_id = response_id
+        self.status = SteeringStatus.APPLIED.value
+
+    def fail(self, error: object, id: str | None = None) -> None:
+        """Record the provider error, and the provider ID if the provider sent one."""
+        self.id = id or self.id
+        self.error = error
+        self.status = SteeringStatus.FAILED.value
+
+    def mark_unknown(self) -> None:
+        """Record that no one can confirm the outcome of the send."""
+        self.status = SteeringStatus.UNKNOWN.value
+
+    def snapshot(self) -> Self:
+        """Return a receipt that keeps the current outcome, for a stream event."""
+        return replace(self)
+
 
 class ModelStreamEventKind(enum.StrEnum):
     """Normalized event kinds emitted by streaming model clients."""
 
     PROVIDER = "provider"
+    """Provider-specific raw event carrying optional steering or async tool calls."""
+
     TEXT_DELTA = "text_delta"
+    """Incremental assistant text chunk."""
+
     TOOL_CALL_ARGUMENTS_DELTA = "tool_call_arguments_delta"
+    """Incremental JSON argument chunk for a streamed tool call."""
+
     REASONING = "reasoning"
+    """Incremental reasoning or thinking output from the model."""
+
     COMPLETED = "completed"
+    """Terminal stream event carrying the final `ModelResponse`."""
+
     ERROR = "error"
+    """Terminal error event emitted when the model stream fails."""
 
 
 def _serialize_stream_value(value: object) -> object:

@@ -1,7 +1,5 @@
 """Budgeted preservation from a client-owned block ranking."""
 
-from dataclasses import replace
-
 from ._errors import CompactionError
 from ._types import PreservationRanker, PreservationRequest, PreservationSelection
 
@@ -41,7 +39,7 @@ class RankedPreservationSelector:
 
             # A large block can be skipped while a later smaller block fits.
             # Price the full candidate because retained state can avoid injection.
-            candidate = replace(selection, block_ids=(*selection.block_ids, block_id))
+            candidate = selection.with_block(block_id)
             if request.estimate_tokens(candidate) <= budget:
                 selection = candidate
 

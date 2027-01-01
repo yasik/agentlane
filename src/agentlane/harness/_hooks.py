@@ -55,9 +55,11 @@ class RunnerHooks:
         Args:
             task: Harness task or agent whose run failed.
             state: Working run state at the failure. It holds the messages and
-                responses that the run produced before the error. The harness
-                discards this state after the hooks return, so copy the values
-                that you keep.
+                responses that the run produced before the error. Each tool
+                call that did not finish has a note as its result.
+                It is the state in `AgentRunError.state`, and the harness
+                does not change it after the hooks return. A hook can keep
+                it. To change it, call `branch()`.
             error: Exception that ended the run.
         """
         _ = task
@@ -84,6 +86,10 @@ class RunnerHooks:
         response: ModelResponse,
     ) -> None:
         """Handle the end of one LLM request.
+
+        The harness calls this hook one time for each complete response. An
+        error of the hook ends the run and does not repeat the model call. The
+        cancellation token does not interrupt the hook.
 
         Args:
             task: Harness task or agent being executed.
@@ -204,26 +210,6 @@ def coerce_runner_hooks(
     if len(flattened_hooks) == 1:
         return flattened_hooks[0]
     return _MergedRunnerHooks(flattened_hooks)
-
-
-def runner_hooks_without(
-    hooks: RunnerHooks,
-    excluded: Sequence[RunnerHooks],
-) -> RunnerHooks:
-    """Return ``hooks`` without the given hook instances.
-
-    Args:
-        hooks: Normalized hooks from ``coerce_runner_hooks``.
-        excluded: Hook instances to remove, compared by identity.
-
-    Returns:
-        RunnerHooks: The remaining hooks, in their original order.
-    """
-    excluded_ids = {id(hook) for hook in excluded}
-
-    return coerce_runner_hooks(
-        [hook for hook in runner_hook_leaves(hooks) if id(hook) not in excluded_ids]
-    )
 
 
 def runner_hook_leaves(hooks: RunnerHooks) -> tuple[RunnerHooks, ...]:

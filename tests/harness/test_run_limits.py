@@ -4,6 +4,7 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     MaxTurnsExceededError,
     Runner,
     RunnerHooks,
@@ -23,7 +24,7 @@ from .tools_test_utils import (
 
 
 class _Errors(RunnerHooks):
-    """Keep the original errors, because `DefaultAgent.run` raises only text."""
+    """Keep the original error of each failed run."""
 
     def __init__(self) -> None:
         self.errors: list[BaseException] = []
@@ -136,7 +137,9 @@ async def test_turn_limit_starts_again_for_a_resumed_state() -> None:
 
     # The limit must also start again when a different agent resumes the state.
     resumed = DefaultAgent(descriptor=descriptor, runner=Runner(max_turns=2))
-    result = await resumed.run(first.run_state)
+    state = first.run_state.branch()
+    state.append_history_items(["second"])
+    result = await resumed.run(state)
 
     assert result.final_output == "done"
     assert result.turn_count == 4
@@ -159,19 +162,35 @@ async def test_handoffs_share_the_turn_limit_of_the_run(streaming: bool) -> None
     # An earlier run must not reduce the limit of the next one.
     if streaming:
         await (await agent.run_stream("hello")).result()
-        with pytest.raises(MaxTurnsExceededError):
+        with pytest.raises(AgentRunError, match="turn limit of 3"):
             await (await agent.run_stream("work")).result()
     else:
         await agent.run("hello")
-        with pytest.raises(RuntimeError, match="turn limit of 3"):
+        with pytest.raises(AgentRunError, match="turn limit of 3"):
             await agent.run("work")
 
     assert len(model.calls) == 1 + 3
     assert isinstance(errors.errors[0], MaxTurnsExceededError)
 
-    # An agent that handed off must still find the error of its target.
-    if not streaming:
-        assert errors.errors[1].__cause__ is errors.errors[0]
+    # An agent that handed off reports the error of its target.
+    assert all(error is errors.errors[0] for error in errors.errors)
+
+
+@pytest.mark.asyncio
+async def test_handoffs_of_the_first_run_share_its_turn_limit() -> None:
+    model = SequenceModel(
+        [_call(name, '{"task":"go"}') for name in ("b", "a", "b", "a")]
+    )
+    first = AgentDescriptor(name="a", model=model)
+    second = AgentDescriptor(name="b", model=model, handoffs=(first,))
+    first.handoffs = (second,)
+    agent = DefaultAgent(descriptor=first, runner=Runner(max_turns=3))
+
+    # The first run starts at turn zero, which is also a valid start turn.
+    with pytest.raises(AgentRunError, match="turn limit of 3"):
+        await agent.run("work")
+
+    assert len(model.calls) == 3
 
 
 @pytest.mark.asyncio

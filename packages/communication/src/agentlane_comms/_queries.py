@@ -192,6 +192,26 @@ ORDER BY id
 """
 """Select unseen channels that one agent did not create and does not follow."""
 
+LAST_MENTIONS = """
+SELECT agent, (
+    SELECT later.message FROM mentions AS later
+    JOIN messages ON number = later.message
+    WHERE later.agent = mentions.agent
+        AND later.message > :after_message
+        AND author != later.agent
+    ORDER BY later.message DESC
+    LIMIT 1
+) AS message
+FROM mentions
+GROUP BY agent
+"""
+"""Find the last unseen message of another author that mentions each agent.
+
+The search for each agent starts at its last mention and stops at the first
+match, so its time does not increase with the number of unseen mentions. An
+agent without a match has no message.
+"""
+
 LAST_POSITION = """
 SELECT
     (SELECT ifnull(max(number), 0) FROM messages) AS message,

@@ -1,16 +1,11 @@
 import asyncio
 from pathlib import Path
-from typing import cast
 
 import pytest
 
 from agentlane.harness import AgentDescriptor
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import (
-    ExcludeToolsShim,
-    PreparedTurn,
-    ShimBindingContext,
-)
+from agentlane.harness.shims import ExcludeToolsShim, PreparedTurn
 from agentlane.harness.tools import (
     BASE_TOOL_NAMES,
     GitignoreMatcher,
@@ -233,7 +228,6 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
             "Use read to examine files instead of cat or sed.",
         )
         shim = HarnessToolsShim((definition,))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
 
         first_turn = PreparedTurn(
@@ -241,15 +235,15 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
             tools=Tools(tools=[existing]),
             model_args=None,
         )
-        await bound.prepare_turn(first_turn)
-        await bound.prepare_request(first_turn)
+        await shim.prepare_turn(first_turn)
+        await shim.prepare_request(first_turn)
 
         assert first_turn.tools is not None
         assert [tool.name for tool in first_turn.tools.normalized_tools] == [
             "existing",
             "read",
         ]
-        assert state.instructions == (
+        assert first_turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"
@@ -258,17 +252,18 @@ def test_harness_tools_shim_merges_tools_and_appends_prompt_once() -> None:
             "- Use read to examine files instead of cat or sed.\n"
             "</default_tools>"
         )
-        instructions_after_first = state.instructions
+        instructions_after_first = first_turn.instructions
+        state.apply(first_turn)
 
         second_turn = PreparedTurn(
             run_state=state,
             tools=Tools(tools=[existing]),
             model_args=None,
         )
-        await bound.prepare_turn(second_turn)
-        await bound.prepare_request(second_turn)
+        await shim.prepare_turn(second_turn)
+        await shim.prepare_request(second_turn)
 
-        assert state.instructions == instructions_after_first
+        assert second_turn.instructions == instructions_after_first
 
     asyncio.run(scenario())
 
@@ -317,7 +312,6 @@ def test_harness_tools_shim_renders_shim_level_prompt_guidelines() -> None:
                 "Use workspace-relative paths.",
             ),
         )
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
         turn = PreparedTurn(
             run_state=state,
@@ -325,14 +319,14 @@ def test_harness_tools_shim_renders_shim_level_prompt_guidelines() -> None:
             model_args=None,
         )
 
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert definition.prompt_guidelines == (
             "Use workspace-relative paths.",
             "Use read to examine files instead of cat or sed.",
         )
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

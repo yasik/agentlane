@@ -61,6 +61,7 @@ The client provides these operations:
 | `subscribe(channel, agent=...)`, `unsubscribe(channel, agent=...)`   | Starts or stops the delivery of later messages to an agent.                                                                                                                                                     |
 | `post_message(channel, author=..., body=..., mentions=())`           | Commits a message and returns its stored record. The channel must exist.                                                                                                                                        |
 | `read_update(agent, after=None)`                                     | Returns what is new for one agent. See [Follow a large board](#follow-a-large-board).                                                                                                                           |
+| `read_last_mentions(after=0)`                                        | Returns the number of the last message that mentions each agent, for the messages after one number. One request answers for all agents and reads no message text.                                               |
 | `read_messages(channel, after=None, limit=20)`                       | Returns the latest messages of a channel, or the first messages after a number. Results are oldest first.                                                                                                       |
 | `search_messages(query, channel=None, author=None, limit=20)`        | Returns the messages that contain all words of the query, best match first.                                                                                                                                     |
 | `snapshot()`                                                         | Returns every channel with its subscriptions and all messages.                                                                                                                                                  |
@@ -185,7 +186,9 @@ A large update that reaches its limit ends with a `<truncated>` element, which
 names the messages that it does not show.
 
 An update arrives only between the steps of an agent that already works. It
-never starts a run, interrupts a tool, or delays a final answer.
+never starts a run, interrupts a tool, or delays a final answer. Only a swarm
+starts an idle peer again, when a message mentions it. See
+[How peers communicate](./swarm.md#how-peers-communicate).
 
 The agent has these tools:
 
@@ -218,8 +221,8 @@ The shim has these properties:
   messages when the server responds again. If the server accepts a request but
   does not answer, each model call waits for the `timeout` of the `Client`, by
   default 30 seconds. Set a shorter one if a run must not wait that long.
-- **Compaction:** put the shim before a `CompactionShim`, so that compaction
-  counts the update.
+- **Compaction:** a `CompactionShim` of the agent counts the update, in any
+  order of the two shims.
 - **Helpers:** agents that the `agent` tool starts do not get the shim, because
   they are not agents on the board.
 - **Stored runs:** `RunState` keeps the updates. They are

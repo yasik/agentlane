@@ -1,8 +1,14 @@
 import abc
 import enum
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Literal, Self, cast
 
 import httpx
@@ -69,14 +75,14 @@ class Config:
     should be passed as client kwargs or per-call model args instead of being
     normalized into this shared config.
 
-    Note on ``enforce_structured_output`` behavior:
-    1. If ``True``, the schema should not be included in the prompt. The client
+    Note on `enforce_structured_output` behavior:
+    1. If `True`, the schema should not be included in the prompt. The client
        will enforce schema-constrained output via the model API (e.g., response
        format / structured output settings).
-    2. ``True`` may not be compatible with certain model features (e.g., Anthropic
+    2. `True` may not be compatible with certain model features (e.g., Anthropic
        extended thinking mode). In such cases, disable those features or set
-       ``enforce_structured_output=False``.
-    3. If ``False``, the schema must be passed in the prompt manually (e.g., as part
+       `enforce_structured_output=False`.
+    3. If `False`, the schema must be passed in the prompt manually (e.g., as part
        of the system/user instructions) to guide the model toward the desired
        structure.
     """
@@ -104,8 +110,8 @@ class Config:
     """Base URL for the LLM client.
 
     For standard OpenAI: overrides the default API endpoint.
-    For Azure: the Azure resource endpoint (e.g., ``https://your-resource.openai.azure.com/``).
-    For LiteLLM: forwarded as both ``base_url`` and ``api_base``.
+    For Azure: the Azure resource endpoint (e.g., `https://your-resource.openai.azure.com/`).
+    For LiteLLM: forwarded as both `base_url` and `api_base`.
     """
 
     default_headers: dict[str, str] | None = None
@@ -141,6 +147,22 @@ class Config:
     created from the same factory, enabling global rate limiting per model.
     """
 
+    def with_options(self, options: Mapping[str, Any]) -> tuple[Self, dict[str, Any]]:
+        """Apply the options that are settings of this configuration.
+
+        Args:
+            options: Settings of this configuration and other options, by name.
+
+        Returns:
+            The configuration with its new settings, and the options that are not
+            settings of it, such as default arguments of the model call.
+        """
+        names = {config_field.name for config_field in fields(self)}
+        settings = {name: options[name] for name in options if name in names}
+        others = {name: options[name] for name in options if name not in names}
+
+        return replace(self, **settings), others
+
     def to_trace_settings(self) -> dict[str, Any]:
         """Convert the configuration to trace settings."""
         trace_settings: dict[str, Any] = {}
@@ -167,13 +189,6 @@ type ToolSource = ToolSpec[Any] | ToolFunction
 normalized into native `Tool` instances once so the rest of the framework can
 work with one canonical schema surface.
 """
-
-
-def _normalize_tool(tool: ToolSource) -> ToolSpec[Any]:
-    """Return one canonical tool schema from the accepted developer input."""
-    if isinstance(tool, ToolSpec):
-        return cast(ToolSpec[Any], tool)  # type: ignore[redundant-cast]
-    return Tool.from_function(tool)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,10 +241,38 @@ class Tools:
     tool_choice="required", because the model cannot answer before the limit.
     """
 
+    _tools_by_name: dict[str, ToolSpec[Any]] = field(
+        init=False, repr=False, compare=False
+    )
+    _executable_tools: tuple[Tool[Any, Any], ...] = field(
+        init=False, repr=False, compare=False
+    )
+
     def __post_init__(self) -> None:
-        """Normalize plain callables into native ``Tool`` values once."""
-        normalized_tools = tuple(_normalize_tool(tool) for tool in self.tools)
-        object.__setattr__(self, "tools", normalized_tools)
+        """Normalize plain callables into native `Tool` values once and index them."""
+        normalized_tools: list[ToolSpec[Any]] = []
+        by_name: dict[str, ToolSpec[Any]] = {}
+        executable: list[Tool[Any, Any]] = []
+
+        # Keep first-wins precedence on duplicate names, matching turn tool merges.
+        for source in self.tools:
+            tool: ToolSpec[Any] = (
+                cast(ToolSpec[Any], source)  # type: ignore[redundant-cast]
+                if isinstance(source, ToolSpec)
+                else Tool.from_function(source)
+            )
+            normalized_tools.append(tool)
+            name = tool.name
+            if name not in by_name:
+                by_name[name] = tool
+            if isinstance(tool, Tool):
+                executable.append(
+                    cast(Tool[Any, Any], tool)  # type: ignore[redundant-cast]
+                )
+
+        object.__setattr__(self, "tools", tuple(normalized_tools))
+        object.__setattr__(self, "_tools_by_name", by_name)
+        object.__setattr__(self, "_executable_tools", tuple(executable))
 
     @property
     def normalized_tools(self) -> tuple[ToolSpec[Any], ...]:
@@ -239,13 +282,91 @@ class Tools:
     @property
     def executable_tools(self) -> tuple[Tool[Any, Any], ...]:
         """Return only executable native tools from the normalized tool set."""
-        executable_tools: list[Tool[Any, Any]] = []
-        for tool in self.normalized_tools:
-            if isinstance(tool, Tool):
-                executable_tools.append(
-                    cast(Tool[Any, Any], tool)  # type: ignore[redundant-cast]
-                )
-        return tuple(executable_tools)
+        return self._executable_tools
+
+    def tool(self, name: str) -> ToolSpec[Any] | None:
+        """Return the normalized tool schema with `name`, or `None` if absent."""
+        return self._tools_by_name.get(name)
+
+    def executable_tool(self, name: str) -> Tool[Any, Any] | None:
+        """Return the executable native tool with `name`, or `None` if absent."""
+        tool = self._tools_by_name.get(name)
+        if isinstance(tool, Tool):
+            return cast(Tool[Any, Any], tool)  # type: ignore[redundant-cast]
+
+        return None
+
+    def with_tools(self, tools: Sequence[ToolSource]) -> Self:
+        """Return the same settings with these tools."""
+        return replace(self, tools=tools)
+
+    def with_parallel_calls(self) -> Self:
+        """Return the same tools, which the model can call in parallel."""
+        return replace(self, parallel_tool_calls=True)
+
+    def only(self, names: Collection[str]) -> Self:
+        """Return the same settings with only the named tools."""
+        return self.with_tools(
+            [tool for tool in self.normalized_tools if tool.name in names]
+        )
+
+    def without(self, names: Collection[str]) -> Self:
+        """Return the same settings without the named tools."""
+        return self.with_tools(
+            [tool for tool in self.normalized_tools if tool.name not in names]
+        )
+
+    def intersect(self, inherited: Self) -> Self:
+        """Keep the tools of `inherited` that this configuration also permits.
+
+        Disables tool use when either configuration sets `tool_choice="none"` or
+        when no permitted tool remains.
+        """
+        if (
+            self.tool_choice == ToolChoice.NONE.value
+            or inherited.tool_choice == ToolChoice.NONE.value
+        ):
+            return self._without_tool_use()
+
+        kept = [
+            tool
+            for tool in inherited.normalized_tools
+            if tool.name in self._tools_by_name
+        ]
+        if not kept:
+            return self._without_tool_use()
+
+        return self.with_tools(kept)
+
+    def after_calls(self, call_counts: Mapping[str, int], *, round_trips: int) -> Self:
+        """Return the tools that a run can still use after these calls.
+
+        Args:
+            call_counts: Number of calls that the run made, by tool name.
+            round_trips: Number of LLM → tool → LLM cycles that the run made.
+        """
+        if self.tool_choice == ToolChoice.NONE.value:
+            return self
+
+        # The model must answer without tools after the last round trip.
+        if (
+            self.max_tool_round_trips is not None
+            and round_trips >= self.max_tool_round_trips
+        ):
+            return self._without_tool_use()
+
+        # Remove the tools that have no calls left.
+        exhausted = {
+            name
+            for name, limit in (self.tool_call_limits or {}).items()
+            if call_counts.get(name, 0) >= limit
+        }
+        remaining = self.without(exhausted) if exhausted else self
+
+        return remaining if remaining.tools else self._without_tool_use()
+
+    def _without_tool_use(self) -> Self:
+        return replace(self, tools=(), tool_choice=ToolChoice.NONE.value)
 
     def as_args(self) -> dict[str, Any]:
         """Render the configuration into the kwargs expected by LiteLLM."""
@@ -310,9 +431,9 @@ class Model[TResponse](abc.ABC):
 
     @property
     def tracing(self) -> ModelTracing:
-        """Tracing mode configured for this model (defaults to ``DISABLED``).
+        """Tracing mode configured for this model (defaults to `DISABLED`).
 
-        Concrete clients return the mode set on their ``Config``.
+        Concrete clients return the mode set on their `Config`.
         """
         return ModelTracing.DISABLED
 
@@ -329,9 +450,9 @@ class Model[TResponse](abc.ABC):
     ) -> TResponse:
         """Get the response from the LLM.
 
-        When ``parent_span`` is provided, it is a generation span already opened
+        When `parent_span` is provided, it is a generation span already opened
         and owned by the caller (the harness runner); implementations record
-        model metadata and usage onto it. When it is ``None``, implementations
+        model metadata and usage onto it. When it is `None`, implementations
         open and own their own generation span.
         """
         raise NotImplementedError("get_response method must be implemented")
@@ -349,11 +470,11 @@ class Model[TResponse](abc.ABC):
         """Return a stream of model events.
 
         The default implementation preserves backward compatibility for
-        non-streaming model implementations by calling ``get_response(...)`` and
-        emitting one terminal ``COMPLETED`` event. Concrete provider clients can
+        non-streaming model implementations by calling `get_response(...)` and
+        emitting one terminal `COMPLETED` event. Concrete provider clients can
         override this with real streaming support.
 
-        See :meth:`get_response` for ``parent_span`` semantics.
+        See `get_response` for `parent_span` semantics.
         """
 
         async def _fallback() -> AsyncIterator[ModelStreamEvent]:

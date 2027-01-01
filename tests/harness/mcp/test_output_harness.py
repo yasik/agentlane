@@ -72,7 +72,7 @@ class _Peer:
         self.calls.append((name, arguments))
         # Simulate a catalog-change notification before the next model turn.
         for connection in self.opened:
-            connection.catalog_revision += 1
+            connection.invalidate_catalog()
         return self.result
 
     @asynccontextmanager
@@ -93,7 +93,7 @@ def fixture_output_peer(install_connection: ConnectionInstaller) -> _Peer:
 
     async def prepare(connection: MCPConnection) -> None:
         peer.opened.append(connection)
-        connection.client = peer
+        connection.become_ready(peer, None)
 
     install_connection(prepare)
     return peer
@@ -388,7 +388,10 @@ async def test_tool_cancellation_waits_for_active_file_write(
 
         # Wait for cancellation to reach the writer before releasing the write.
         async with asyncio.timeout(5):
-            while not any(task.cancelling() for task in connection.active_calls):
+            while not any(
+                task.cancelling()
+                for task in connection._active_calls  # pyright: ignore[reportPrivateUsage]
+            ):
                 await asyncio.sleep(0.01)
         assert backend.files == {}
         assert shutdown is None or not shutdown.done()

@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from ripgrepy import RipGrepNotFound, Ripgrepy
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn
 from agentlane.harness.tools import (
     TEXT_MAX_BYTES,
     HarnessToolsShim,
@@ -629,16 +629,15 @@ def test_grep_tool_prompt_metadata_renders_through_harness_tools_shim(
     async def scenario() -> None:
         definition = grep_tool(cwd=tmp_path)
         shim = HarnessToolsShim((definition,))
-        bound = await shim.bind(cast(ShimBindingContext, object()))
         state = run_state()
 
         turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await bound.prepare_turn(turn)
-        await bound.prepare_request(turn)
+        await shim.prepare_turn(turn)
+        await shim.prepare_request(turn)
 
         assert turn.tools is not None
         assert [tool.name for tool in turn.tools.normalized_tools] == ["grep"]
-        assert state.instructions == (
+        assert turn.instructions == (
             "Base\n\n"
             "<default_tools>\n"
             "Available tools:\n"

@@ -1,15 +1,17 @@
 """Delegated-agent visibility: hooks, lineage, and failure detail."""
 
 import asyncio
-from typing import Any
 
 import pytest
 
 from agentlane.harness import (
+    RESTRICT_TOOLS,
     AgentDescriptor,
+    DefaultAgentTool,
     DefaultHandoff,
     MaxTurnsExceededError,
     RunAgentStartEvent,
+    RunFailure,
     Runner,
     RunnerHooks,
     RunState,
@@ -17,20 +19,18 @@ from agentlane.harness import (
     ShimState,
     Task,
 )
-from agentlane.harness._handoff import DelegatedRunFailure, delegated_result_text
+from agentlane.harness._handoff import delegated_result_text
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import Shim
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.messaging import DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import (
-    MessageDict,
     ModelBehaviorError,
     ModelResponse,
     ToolCall,
     Tools,
 )
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
-from agentlane.tracing import Span
+from agentlane.runtime import SingleThreadedRuntimeEngine
 
 from .tools_test_utils import (
     SequenceModel,
@@ -66,8 +66,9 @@ class _HookShim(Shim):
     def name(self) -> str:
         return "hook-shim"
 
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return (self._hooks,)
+    async def open_run(self, run: ShimRun) -> Shim:
+        run.add_hook(self._hooks)
+        return self
 
 
 def _call(name: str, arguments: str) -> ModelResponse:
@@ -238,39 +239,6 @@ def test_nested_children_report_their_direct_parent() -> None:
     asyncio.run(scenario())
 
 
-class _ScriptedModel(SequenceModel):
-    """Return queued responses and raise queued exceptions in order."""
-
-    def __init__(self, steps: list[ModelResponse | BaseException]) -> None:
-        super().__init__([])
-        self._steps = list(steps)
-
-    async def get_response(
-        self,
-        messages: list[MessageDict],
-        extra_call_args: dict[str, object] | None = None,
-        schema: object | None = None,
-        tools: Tools | None = None,
-        cancellation_token: CancellationToken | None = None,
-        parent_span: Span[Any] | None = None,
-        **kwargs: object,
-    ) -> ModelResponse:
-        step = self._steps.pop(0)
-        if isinstance(step, BaseException):
-            raise step
-
-        self._responses.append(step)
-        return await super().get_response(
-            messages,
-            extra_call_args=extra_call_args,
-            schema=schema,
-            tools=tools,
-            cancellation_token=cancellation_token,
-            parent_span=parent_span,
-            **kwargs,
-        )
-
-
 class _ErrorHooks(RunnerHooks):
     def __init__(self) -> None:
         self.events: list[tuple[str, str]] = []
@@ -306,7 +274,7 @@ def test_agent_error_receives_working_state_before_agent_end() -> None:
             hooks=hooks,
             descriptor=AgentDescriptor(
                 name="Lead",
-                model=_ScriptedModel([_echo_call("call_1"), failure]),
+                model=SequenceModel([_echo_call("call_1"), failure]),
                 tools=Tools(tools=[echo_tool("echo")]),
             ),
         )
@@ -338,7 +306,7 @@ def test_agent_error_reports_turn_limit_and_cancellation() -> None:
             hooks=hooks,
             descriptor=AgentDescriptor(
                 name="Lead",
-                model=_ScriptedModel(steps),
+                model=SequenceModel(steps),
                 tools=Tools(tools=[echo_tool("echo")]),
             ),
         )
@@ -369,7 +337,7 @@ def test_agent_error_is_not_called_for_successful_runs() -> None:
             hooks=hooks,
             descriptor=AgentDescriptor(
                 name="Lead",
-                model=_ScriptedModel([make_assistant_response(content="done")]),
+                model=SequenceModel([make_assistant_response(content="done")]),
             ),
         )
 
@@ -389,7 +357,7 @@ def test_agent_error_reports_failed_helper_with_its_history() -> None:
                 make_assistant_response(content="parent answer"),
             ]
         )
-        worker_model = _ScriptedModel(
+        worker_model = SequenceModel(
             [_echo_call("worker_echo"), ConnectionError("provider down")]
         )
         agent = DefaultAgent(
@@ -436,7 +404,7 @@ def test_agent_error_hook_failure_keeps_the_run_error() -> None:
             hooks=hooks,
             descriptor=AgentDescriptor(
                 name="Lead",
-                model=_ScriptedModel([ConnectionError("provider down")]),
+                model=SequenceModel([ConnectionError("provider down")]),
             ),
         )
 
@@ -533,7 +501,74 @@ def test_invalid_agent_tool_arguments_return_an_error(arguments: str) -> None:
         # The model reads the error, corrects the call, and continues.
         assert result.final_output == "Done."
         error = _last_tool_result(model, 1)
-        assert error.startswith("Error: Invalid arguments for delegated tool 'agent'")
+        assert error.startswith("Invalid arguments for agent")
+
+    asyncio.run(scenario())
+
+
+def test_child_gets_the_model_settings_and_shims_of_its_parent() -> None:
+    model = SequenceModel([])
+    parent_args: dict[str, object] = {"temperature": 0.5}
+    inherited, own = _HookShim(RunnerHooks()), _HookShim(RunnerHooks())
+
+    default = AgentDescriptor(name="Child").as_child(
+        model=model, model_args=parent_args, inherited_shims=()
+    )
+    child = AgentDescriptor(
+        name="Child", model=SequenceModel([]), model_args={}, shims=(own,)
+    ).as_child(model=model, model_args=parent_args, inherited_shims=(inherited,))
+
+    assert default.model is model
+    assert default.model_args == {"temperature": 0.5}
+
+    # Empty arguments are a setting of the child, so it does not inherit others.
+    assert child.name == "Child"
+    assert child.model is not model
+    assert child.model_args == {}
+    assert child.shims == (inherited, own)
+
+
+def test_inherited_shim_adds_only_the_tools_that_the_child_can_use() -> None:
+    class AddTools(Shim):
+        """Changes the arguments too, which must not reach the descriptor."""
+
+        @property
+        def name(self) -> str:
+            return "add-tools"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools((echo_tool("read"), echo_tool("write")))
+            assert turn.model_args is not None
+            turn.model_args["seen"] = True
+
+    async def scenario() -> None:
+        lead_model = SequenceModel(
+            [
+                _call("agent", '{"name":"Worker","task":"Find it."}'),
+                make_assistant_response(content="Done."),
+            ]
+        )
+        child_model = SequenceModel([make_assistant_response(content="Found it.")])
+        descriptor = AgentDescriptor(
+            name="Lead",
+            model=lead_model,
+            model_args={"temperature": 0.5},
+            tools=Tools(
+                tools=[
+                    DefaultAgentTool(
+                        model=child_model, tools=RESTRICT_TOOLS.only("read")
+                    )
+                ]
+            ),
+            shims=(AddTools(),),
+        )
+
+        await DefaultAgent(descriptor=descriptor).run("go")
+
+        child_tools = child_model.call_tools[0]
+        assert child_tools is not None
+        assert [tool.name for tool in child_tools.normalized_tools] == ["read"]
+        assert descriptor.model_args == {"temperature": 0.5}
 
     asyncio.run(scenario())
 
@@ -556,7 +591,7 @@ def test_parallel_children_keep_their_own_failure_detail() -> None:
                 make_assistant_response(content="handled"),
             ]
         )
-        worker_model = _ScriptedModel([_ProviderRateLimitError("no")] * 3)
+        worker_model = SequenceModel([_ProviderRateLimitError("no")] * 3)
         lead = DefaultAgent(
             descriptor=AgentDescriptor(
                 name="Lead",
@@ -585,7 +620,7 @@ def test_failed_child_hides_messages_the_harness_did_not_write() -> None:
                 make_assistant_response(content="parent answer"),
             ]
         )
-        child_model = _ScriptedModel(
+        child_model = SequenceModel(
             [_ProviderRateLimitError("Traceback: key sk-secret at /srv/app.py")]
         )
         agent = DefaultAgent(
@@ -635,7 +670,7 @@ def test_failure_text_keeps_newest_partial_work_and_first_detail_line() -> None:
         responses=[],
         shim_state=ShimState(),
     )
-    failure = DelegatedRunFailure(
+    failure = RunFailure(
         error=ModelBehaviorError("Invalid tool call.\nraw response details"),
         state=state,
     )

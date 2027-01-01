@@ -6,14 +6,16 @@ from typing import cast
 
 from pydantic import BaseModel
 
-from agentlane.harness import RunState, Task
+from agentlane.harness import RunState
 from agentlane.harness.filesystem import MountedFileSystem
-from agentlane.harness.shims import PreparedTurn, ShimBindingContext
+from agentlane.harness.shims import PreparedTurn, ShimRun
 from agentlane.harness.skills import FilesystemSkillLoader, SkillsShim
 from agentlane.harness.tools import HarnessToolsShim, read_tool, write_tool
 from agentlane.messaging import AgentId
 from agentlane.models import Tool
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
+
+from ..tools_test_utils import SequenceModel
 
 
 def test_discover_mounted_equivalent_roots_returns_canonical_locations(
@@ -51,17 +53,17 @@ def test_activate_two_mounted_skills_keeps_resource_origins_and_session_writes(
                 write_tool(cwd=cwd, writer=mounted_skill_filesystem),
             )
         )
-        context = ShimBindingContext(
-            task=Task(
-                SingleThreadedRuntimeEngine(),
-                bind_id=AgentId.from_values("skill-path-test", "agent"),
-            )
-        )
         state = RunState(instructions=None, history=[], responses=[], turn_count=1)
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+        run = ShimRun(
+            agent_id=AgentId.from_values("skill-path-test", "agent"),
+            agent_name="skill-path-test",
+            model=SequenceModel([]),
+            state=state,
+        )
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
         for shim in (skills, tools):
-            bound = await shim.bind(context)
-            await bound.prepare_turn(turn)
+            active = await shim.open_run(run)
+            await active.prepare_turn(turn)
 
         assert turn.tools is not None
         native_tools: dict[str, Tool[BaseModel, object]] = {}

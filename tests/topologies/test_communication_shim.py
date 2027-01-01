@@ -20,11 +20,8 @@ from harness.tools_test_utils import (
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     Runner,
-    RunnerHooks,
-    RunState,
-    Task,
-    copy_run_state,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import PreparedTurn, Shim
@@ -41,10 +38,12 @@ from agentlane.topologies.communication import (
     ChannelSnapshot,
     Client,
     CommunicationShim,
+    Error,
     Message,
     Snapshot,
     Subscription,
 )
+from agentlane.topologies.communication._shim import read_mentioned
 
 
 def _call(tool: str, /, **arguments: object) -> ModelResponse:
@@ -82,22 +81,25 @@ def _agent(
     client: Client,
     model: SequenceModel,
     *,
+    name: str = "peer-2",
     tools: Tools | None = None,
     shims: tuple[Shim, ...] = (),
-    hooks: RunnerHooks | None = None,
     **options: Any,
 ) -> DefaultAgent:
     return DefaultAgent(
         descriptor=AgentDescriptor(
-            name="peer-2",
+            name=name,
             model=model,
             instructions="Research the task.",
             tools=tools,
-            shims=(CommunicationShim(client, agent="peer-2", **options), *shims),
+            shims=(CommunicationShim(client, agent=name, **options), *shims),
         ),
         runner=Runner(max_turns=100),
-        hooks=hooks,
     )
+
+
+def _answers(*texts: str) -> SequenceModel:
+    return SequenceModel([make_assistant_response(text) for text in texts])
 
 
 def _updates(messages: list[MessageDict]) -> list[str]:
@@ -268,18 +270,6 @@ async def test_truncated_update_names_what_it_does_not_show(client: Client) -> N
     ]
 
 
-class _KeepFailedState(RunnerHooks):
-    """Keep the state of a run that ends with an error."""
-
-    state: RunState | None = None
-
-    async def on_agent_error(
-        self, task: Task, state: RunState, error: BaseException
-    ) -> None:
-        del task, error
-        self.state = copy_run_state(state)
-
-
 class _RejectRequest(Shim):
     """Reject the model request, as a full context window does."""
 
@@ -300,17 +290,13 @@ async def test_resumed_agent_continues_at_its_position(client: Client) -> None:
     await client.post_message("findings", author="peer-1", body="Before")
 
     # A rejected request does not count as a delivery.
-    hooks = _KeepFailedState()
-    rejecting = _agent(
-        client, SequenceModel([]), shims=(_RejectRequest(),), hooks=hooks
-    )
-    with pytest.raises(Exception, match="does not fit"):
+    rejecting = _agent(client, SequenceModel([]), shims=(_RejectRequest(),))
+    with pytest.raises(AgentRunError, match="does not fit") as caught:
         await rejecting.run("Go.")
-    assert hooks.state is not None
-    assert not any("Before" in str(item) for item in hooks.state.history)
+    assert not any("Before" in str(item) for item in caught.value.state.history)
 
     model = SequenceModel([make_assistant_response("First")])
-    result = await _agent(client, model).run(hooks.state)
+    result = await _agent(client, model).run(caught.value.state)
     assert result.run_state is not None
     [update] = _updates(model.calls[0])
     assert "Before" in update
@@ -323,6 +309,105 @@ async def test_resumed_agent_continues_at_its_position(client: Client) -> None:
     assert first == update
     assert "After" in second
     assert "Before" not in second
+
+
+@pytest.mark.asyncio
+async def test_finished_agent_calls_the_model_only_for_news(client: Client) -> None:
+    await client.create_channel("findings", subscribers=["peer-2"])
+    model = SequenceModel(
+        [make_assistant_response("First"), make_assistant_response("Second")]
+    )
+    agent = _agent(client, model)
+    await agent.run("Go.")
+
+    # Nothing is new, so the agent has no work and keeps its answer.
+    result = await agent.run([])
+    assert result.final_output == "First"
+    assert len(model.calls) == 1
+
+    await client.post_message("findings", author="peer-1", body="News")
+    result = await agent.run([])
+    assert result.final_output == "Second"
+    assert "News" in _updates(model.calls[1])[-1]
+
+
+@pytest.mark.asyncio
+async def test_mention_check_starts_at_the_position_of_the_agent(
+    client: Client,
+) -> None:
+    await client.create_channel("findings", subscribers=["peer-2"])
+    await client.post_message(
+        "findings", author="peer-1", body="Before", mentions=["peer-2"]
+    )
+    model = _answers("First", "Second")
+    agent = _agent(client, model)
+    state = (await agent.run("Go.")).run_state
+    assert state is not None
+
+    # The agent already got the first mention. A message of a followed channel
+    # is not a mention.
+    await client.post_message("findings", author="peer-1", body="Followed")
+    assert await read_mentioned(client, {"peer-2": state}) == set()
+    assert await read_mentioned(client, {}) == set()
+
+    # The check does not move the position, so it gives the same answer until
+    # the next run of the agent gets the message.
+    await client.post_message(
+        "findings", author="peer-1", body="After", mentions=["peer-2"]
+    )
+    assert await read_mentioned(client, {"peer-2": state}) == {"peer-2"}
+    assert await read_mentioned(client, {"peer-2": state}) == {"peer-2"}
+    following = (await agent.run([])).run_state
+    assert following is not None
+    assert _updates(model.calls[1])[-1].count("After") == 1
+    assert await read_mentioned(client, {"peer-2": following}) == set()
+
+    # One request answers for agents at different positions. The other agent
+    # starts after all messages, so its position is the end of the board.
+    other = (
+        await _agent(client, _answers("Third"), name="peer-3").run("Go.")
+    ).run_state
+    assert other is not None
+    assert await read_mentioned(client, {"peer-2": state, "peer-3": other}) == {
+        "peer-2"
+    }
+    assert await read_mentioned(client, {"peer-2": following, "peer-3": other}) == set()
+
+
+@pytest.mark.asyncio
+async def test_mention_check_cannot_tell_when_the_server_does_not_respond(
+    client: Client,
+) -> None:
+    def lose_connection(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("private details", request=request)
+
+    state = (await _agent(client, _answers("Done")).run("Go.")).run_state
+    assert state is not None
+
+    transport = httpx.MockTransport(lose_connection)
+    async with Client("http://comms", transport=transport) as offline:
+        assert await read_mentioned(offline, {"peer-2": state}) is None
+
+    # A failure of the server can end later.
+    transport = httpx.MockTransport(lambda request: httpx.Response(500))
+    async with Client("http://comms", transport=transport) as failed:
+        assert await read_mentioned(failed, {"peer-2": state}) is None
+
+
+@pytest.mark.asyncio
+async def test_mention_check_raises_when_the_server_refuses_the_request(
+    client: Client,
+) -> None:
+    state = (await _agent(client, _answers("Done")).run("Go.")).run_state
+    assert state is not None
+
+    # A server without the request for mentions answers in this way.
+    transport = httpx.MockTransport(lambda request: httpx.Response(404))
+    async with Client("http://comms", transport=transport) as older:
+        with pytest.raises(Error) as raised:
+            await read_mentioned(older, {"peer-2": state})
+
+    assert raised.value.status_code == 404
 
 
 class _FailFirstUpdate(httpx.AsyncHTTPTransport):

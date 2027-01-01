@@ -2,16 +2,19 @@ import asyncio
 from collections.abc import Mapping
 from typing import Any
 
+import pytest
 from pydantic import BaseModel
 
 from agentlane.harness import Agent, AgentDescriptor, Runner, RunState, ShimState
+from agentlane.harness._run import RunHistoryItem
 from agentlane.harness._tooling import merge_tools
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.shims import (
-    BoundShim,
+    ExcludeToolsShim,
+    LimitToolsShim,
     PreparedTurn,
     Shim,
-    ShimBindingContext,
+    ShimRun,
 )
 from agentlane.messaging import AgentId
 from agentlane.models import (
@@ -25,6 +28,8 @@ from agentlane.models import (
 )
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
+
+from .tools_test_utils import named_tool
 
 
 def make_assistant_response(
@@ -190,7 +195,7 @@ class _AddEchoToolShim(Shim):
         return "add-echo-tool"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        turn.tools = merge_tools(turn.tools, (self._tool,))
+        turn.replace_tools(merge_tools(turn.tools, (self._tool,)))
 
 
 class _PersistCounterShim(Shim):
@@ -214,9 +219,13 @@ class _PersistCounterShim(Shim):
         turn.run_state.shim_state["persist-counter"] = count + 1
 
 
-class _PrivateCounterBoundShim(BoundShim):
+class _PrivateCounterRun(Shim):
     def __init__(self) -> None:
         self._count = 0
+
+    @property
+    def name(self) -> str:
+        return "private-counter"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self._count += 1
@@ -230,9 +239,9 @@ class _PrivateCounterShim(Shim):
     def name(self) -> str:
         return "private-counter"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        _ = context
-        return _PrivateCounterBoundShim()
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
+        return _PrivateCounterRun()
 
 
 class _FailAfterMutationShim(Shim):
@@ -241,7 +250,7 @@ class _FailAfterMutationShim(Shim):
         return "fail-after-mutation"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        if turn.run_state.turn_count >= 1:
+        if turn.turn_count >= 1:
             turn.run_state.shim_state["marker"] = "before-failure"
             raise RuntimeError("shim failure")
 
@@ -292,9 +301,9 @@ def test_default_agent_shim_can_transform_messages() -> None:
     asyncio.run(scenario())
 
 
-def test_prepared_turn_replace_history_copies_items() -> None:
-    content_parts = [{"type": "text", "text": "kept"}]
-    replacement = {"role": "assistant", "content": content_parts}
+def test_prepared_turn_replace_history_keeps_the_items_in_its_own_list() -> None:
+    replacement = {"role": "assistant", "content": "kept"}
+    items: list[RunHistoryItem] = [replacement]
     state = RunState(
         instructions=None,
         history=[{"role": "user", "content": "old"}],
@@ -306,14 +315,13 @@ def test_prepared_turn_replace_history_copies_items() -> None:
         model_args=None,
     )
 
-    turn.replace_history([replacement])
+    turn.replace_history(items)
+    items.append({"role": "user", "content": "added to the list of the shim"})
 
-    replacement["content"] = "mutated after replacement"
-    content_parts[0]["text"] = "mutated after replacement"
-    assert state.history == [
-        {"role": "assistant", "content": [{"type": "text", "text": "kept"}]}
-    ]
-    assert state.history[0] is not replacement
+    # An item does not change after it enters a conversation, so the turn shares it.
+    assert turn.history == [replacement]
+    assert turn.history[0] is replacement
+    assert state.history == [{"role": "user", "content": "old"}]
 
 
 def test_default_agent_shim_can_add_tools() -> None:
@@ -389,7 +397,7 @@ def test_default_agent_shim_state_persists_across_runs() -> None:
     asyncio.run(scenario())
 
 
-def test_default_agent_bound_shims_are_isolated_per_agent_instance() -> None:
+def test_default_agent_per_run_shims_are_isolated_per_run_and_agent() -> None:
     async def scenario() -> None:
         shared_shim = _PrivateCounterShim()
         runtime = SingleThreadedRuntimeEngine()
@@ -427,9 +435,11 @@ def test_default_agent_bound_shims_are_isolated_per_agent_instance() -> None:
         await agent_b.send_message("first", recipient=agent_b.id)
         await agent_a.send_message("second", recipient=agent_a.id)
 
+        # Each run opens an isolated per-run shim session; cross-run state
+        # lives in RunState.shim_state instead of in-memory attributes.
         assert model_a.calls[0][0]["content"] == "Base\nprivate-count=1"
         assert model_b.calls[0][0]["content"] == "Base\nprivate-count=1"
-        assert model_a.calls[1][0]["content"] == "Base\nprivate-count=2"
+        assert model_a.calls[1][0]["content"] == "Base\nprivate-count=1"
 
     asyncio.run(scenario())
 
@@ -450,12 +460,120 @@ def test_default_agent_failed_shim_work_does_not_commit_state() -> None:
             await agent.run("fail")
         except RuntimeError as exc:
             with_raised = True
-            assert str(exc) == (
-                "DefaultAgent run failed with delivery status "
-                "`handler_error`: shim failure"
-            )
+            assert str(exc) == "DefaultAgent run failed: shim failure"
 
         assert with_raised
         assert agent.run_state is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_limit_tools_shim_does_not_reserve_blocked_names_or_leak_inheritance() -> (
+    None
+):
+    seen_inherited: list[frozenset[str]] = []
+
+    class UniqueSource(Shim):
+        @property
+        def name(self) -> str:
+            return "source"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools(
+                (named_tool("allowed"), named_tool("blocked")),
+                require_unique_names=True,
+            )
+
+        def for_child(
+            self, *, visible_tools: frozenset[str], inherit_all: bool
+        ) -> Shim | None:
+            del inherit_all
+            seen_inherited.append(visible_tools)
+            return None
+
+    class LaterSource(Shim):
+        @property
+        def name(self) -> str:
+            return "later"
+
+        async def prepare_turn(self, turn: PreparedTurn) -> None:
+            turn.add_tools((named_tool("blocked"),), require_unique_names=True)
+
+    limited = LimitToolsShim(UniqueSource(), ("allowed",))
+    state = RunState(instructions="Base", history=[], responses=[])
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+
+    await limited.prepare_turn(turn)
+    await LaterSource().prepare_turn(turn)
+
+    assert turn.tools is not None
+    assert {tool.name for tool in turn.tools.normalized_tools} == {"allowed", "blocked"}
+    assert (
+        limited.for_child(
+            visible_tools=frozenset({"allowed", "blocked"}), inherit_all=False
+        )
+        is None
+    )
+    assert seen_inherited == [frozenset({"allowed"})]
+
+
+def test_shims_reject_bare_strings() -> None:
+    class DummyShim(Shim):
+        @property
+        def name(self) -> str:
+            return "dummy"
+
+    with pytest.raises(TypeError, match="not a string"):
+        ExcludeToolsShim(names="bash")
+    with pytest.raises(TypeError, match="not a string"):
+        LimitToolsShim(DummyShim(), "bash")
+
+
+def test_direct_runner_run_executes_agent_shims() -> None:
+    async def scenario() -> None:
+        model = _SequenceModel([make_assistant_response("done")])
+        runtime = SingleThreadedRuntimeEngine()
+        agent = Agent(
+            runtime,
+            Runner(),
+            bind_id=AgentId.from_values("direct-runner", "1"),
+            descriptor=AgentDescriptor(
+                name="DirectRunner",
+                model=model,
+                instructions="Base",
+                shims=(_AppendInstructionShim("direct", "Direct line"),),
+            ),
+        )
+        state = RunState(
+            instructions="Base",
+            history=[{"role": "user", "content": "hi"}],
+            responses=[],
+        )
+
+        result = await Runner().run(agent, state)
+
+        assert result.final_output == "done"
+        assert model.calls[0][0] == {
+            "role": "system",
+            "content": "Base\nDirect line",
+        }
+
+    asyncio.run(scenario())
+
+
+def test_prepared_turn_exclusions_and_instruction_edge_cases() -> None:
+    state = RunState(instructions="", history=[], responses=[])
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
+
+    turn.exclude_tools(frozenset({"blocked"}))
+    turn.add_tools((named_tool("blocked"), named_tool("ok")))
+    assert turn.tools is not None
+    assert [tool.name for tool in turn.tools.normalized_tools] == ["ok"]
+
+    turn.append_system_instruction("")
+    assert turn.instructions == ""
+    turn.append_system_instruction("First")
+    assert turn.instructions == "First"
+    turn.append_system_instruction("")
+    assert turn.instructions == "First"

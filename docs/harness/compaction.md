@@ -103,6 +103,9 @@ The default compactor does not decide when compaction should run. A shim still
 owns trigger evaluation, failure policy, observer reports, and the final
 `turn.replace_history(result.history)` call.
 
+The summary request has the agent's instructions, the history to compact, and the
+`prompt` of `DefaultCompactorConfig` as its last user message.
+
 The summary output cap is independent of the main-model output cap. The
 compactor removes `max_tokens`, `max_output_tokens`, and `max_completion_tokens`
 from the copied request arguments, then sets `max_tokens` to
@@ -375,7 +378,7 @@ Compaction decisions should use the same canonical request shape that the
 runner sends to the model. Use:
 
 ```python
-messages = render_request_messages(turn.run_state.instructions, turn.run_state.history)
+messages = render_request_messages(turn.instructions, turn.history)
 ```
 
 The helper accepts the same run-history item types as the runner, including
@@ -403,8 +406,8 @@ the main-model output in the budget.
 After all message transforms, the shim checks the final messages, tool schemas,
 and output allowance against `context_window`. This includes selected plan
 context and messages injected by other shims. If the
-request is too large, the harness restores the history from before turn
-preparation and raises `ContextOverflowError` before the main-model call.
+request is too large, the harness does not write the turn to the conversation and
+raises `ContextOverflowError` before the main-model call.
 System instructions remain
 complete. Use a smaller configured window to leave room for estimation error
 and provider framing.
@@ -500,14 +503,14 @@ successful `CompactionResult.history` with:
 turn.replace_history(result.history)
 ```
 
-`replace_history(...)` copies the provided items before installing them, so a
-caller can safely mutate local result objects after the prepared turn is
-updated.
+`replace_history(...)` puts the provided items in a new list. It does not copy
+the items, so do not change an item after you give it to the turn.
 
-All `prepare_turn(...)` callbacks finish before `prepare_request(...)` begins.
-Owners publish current state through `turn.preserved_context` during turn
-preparation. `CompactionShim.prepare_request(...)` then selects and summarizes
-against those contributions. `HarnessToolsShim` and `SkillsShim` add their
+All `prepare_turn(...)` and `prepare_input(...)` callbacks finish before
+`prepare_request(...)` begins. Owners publish current state through
+`turn.preserved_context` during turn preparation, and add input to the history
+in `prepare_input(...)`. `CompactionShim.prepare_request(...)` then selects and
+summarizes against those contributions. `HarnessToolsShim` and `SkillsShim` add their
 guidance to the system instruction in `prepare_request(...)`, because it depends
 on the final tools. Put `CompactionShim` after them, so that the first compaction
 check counts this text. Final request validation runs after every

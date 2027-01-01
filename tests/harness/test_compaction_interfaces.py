@@ -33,7 +33,9 @@ from agentlane.models import MessageDict
 
 
 def test_preservation_contracts_resolve_runtime_type_hints() -> None:
-    assert get_type_hints(PreparedTurn)["preserved_context"] == list[PreservedContext]
+    prop = vars(PreparedTurn)["preserved_context"]
+    assert isinstance(prop, property) and prop.fget is not None
+    assert get_type_hints(prop.fget)["return"] == list[PreservedContext]
     assert (
         get_type_hints(CompactionRequest)["preserved_context"]
         == tuple[PreservedContext, ...]

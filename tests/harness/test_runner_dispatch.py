@@ -4,7 +4,7 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from agentlane.harness import Agent, Runner, RunResult, RunState, Task
+from agentlane.harness import Agent, Runner, RunResult, RunState
 
 
 @pytest.mark.asyncio
@@ -44,36 +44,30 @@ async def test_runner_settles_stream_from_loop_outcome(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["run", "stream", "events"])
-@pytest.mark.parametrize("has_task_contract", [False, True])
-async def test_runner_rejects_invalid_dependencies_before_starting_loop(
-    mode: str, has_task_contract: bool
-) -> None:
-    agent = create_autospec(Agent if has_task_contract else Task, instance=True)
-    if has_task_contract:
-        agent.model = None
-
-    expected = "configured 'model'" if has_task_contract else "RunnerTask interface"
+async def test_runner_rejects_an_agent_without_a_model(mode: str) -> None:
+    agent = create_autospec(Agent, instance=True)
+    agent.model = None
+    expected = "configured `model`"
     state = RunState(instructions=None, history=["hello"], responses=[])
 
-    # Check the same dependency boundary through all three runner entry points.
-    with patch("agentlane.harness._runner.RunLoop", autospec=True):
-        runner = Runner()
-        if mode == "run":
+    # Check the same boundary through all three runner entry points.
+    runner = Runner()
+    if mode == "run":
+        with pytest.raises(RuntimeError, match=expected):
+            await runner.run(agent, state)
+    else:
+        stream = (
+            runner.run_stream(agent, state)
+            if mode == "stream"
+            else runner.run_events(agent, state)
+        )
+        try:
             with pytest.raises(RuntimeError, match=expected):
-                await runner.run(agent, state)
-        else:
-            stream = (
-                runner.run_stream(agent, state)
-                if mode == "stream"
-                else runner.run_events(agent, state)
-            )
-            try:
-                with pytest.raises(RuntimeError, match=expected):
-                    await stream.result()
-            finally:
-                await stream.aclose()
+                await stream.result()
+        finally:
+            await stream.aclose()
 
-    # Invalid dependencies must fail before the run state changes.
+    # The run must fail before the run state changes.
     assert state.turn_count == 0
     assert state.history == ["hello"]
     assert state.responses == []

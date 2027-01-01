@@ -1,27 +1,18 @@
 """Generic mutating extensibility primitives for the harness."""
 
-from ._base import (
-    BoundShim,
-    DelegatingBoundShim,
-    DelegatingShim,
-    Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
-)
+from ._base import Shim, ShimWrapper
 from ._errors import ToolNameCollisionError
 from ._exclude import ExcludeToolsShim
 from ._limit import LimitToolsShim
-from ._types import PreparedTurn
+from ._types import PreparedTurn, RequestPreparedCallback, ShimRun
 
 __all__ = [
-    "BoundShim",
-    "DelegatingBoundShim",
-    "DelegatingShim",
     "ExcludeToolsShim",
     "LimitToolsShim",
-    "Shim",
     "PreparedTurn",
-    "ShimBindingContext",
+    "RequestPreparedCallback",
+    "Shim",
+    "ShimRun",
+    "ShimWrapper",
     "ToolNameCollisionError",
-    "ToolSourceBinding",
 ]

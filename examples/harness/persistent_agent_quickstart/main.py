@@ -19,7 +19,7 @@ DEFAULT_STATE_PATH = Path(".agentlane/persistent-assistant.json")
 
 
 async def run_demo(*, prompt: str, state_path: Path) -> None:
-    """Continue one persistent conversation and print its committed revision."""
+    """Continue one persistent conversation and print its saved revision."""
     model = ResponsesClient(
         config=Config(
             api_key=os.environ["OPENAI_API_KEY"],
@@ -41,14 +41,14 @@ async def run_demo(*, prompt: str, state_path: Path) -> None:
     )
 
     result = await agent.run(prompt)
-    state = agent.run_state
-    if state is None:
-        raise RuntimeError("Expected a committed persistent state.")
+    snapshot = agent.snapshot()
+    if snapshot is None:
+        raise RuntimeError("Expected a saved conversation.")
 
     print(f"Assistant: {result.final_output}")
     print()
     print(f"Address: {agent.agent_id}")
-    print(f"Revision: {state.revision}")
+    print(f"Revision: {snapshot.revision}")
     print(f"State: {state_path}")
 
 

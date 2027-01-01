@@ -67,7 +67,6 @@ class DemoUIState:
     process_mode: str
     stream_text: str = ""
     reasoning_text: str = ""
-    last_reasoning_text: str = ""
     tool_arguments_text: str = ""
     phases: deque[str] = field(default_factory=lambda: deque(maxlen=6))
     timeline: deque[str] = field(default_factory=lambda: deque(maxlen=16))
@@ -78,17 +77,69 @@ class DemoUIState:
     )
     topology_nodes: dict[str, RuntimeNode] = field(default_factory=build_topology_nodes)
     final_output: str | None = None
+    _last_reasoning_chunk: str = field(default="", init=False)
 
-    def append_timeline(
-        self, actor: str, message: str, *, style: str | None = None
-    ) -> None:
-        """Append one formatted timeline line."""
-        actor_style = style or ACTOR_STYLES.get(actor, "white")
-        timestamp = datetime.now().strftime("%H:%M:%S")
+    def record_event(self, event: DemoEvent) -> None:
+        """Add one event to the timeline and update the specialist it reports on."""
+        actor_style = ACTOR_STYLES.get(event.actor, "white")
         self.timeline.append(
-            f"[dim][{timestamp}][/dim] [{actor_style}]{actor:<20}[/{actor_style}] "
-            f"[dim]|[/dim] {message}"
+            f"[dim][{event.timestamp}][/dim] "
+            f"[{actor_style}]{event.actor:<20}[/{actor_style}] "
+            f"[dim]|[/dim] {event.message}"
         )
+
+        # Remote events can name a target that has no status row.
+        if (
+            event.status_target is not None
+            and event.status_target in self.specialist_statuses
+        ):
+            # Keep each part of the status that the event does not give.
+            current_state, current_detail = self.specialist_statuses[
+                event.status_target
+            ]
+            self.specialist_statuses[event.status_target] = (
+                event.status_state or current_state,
+                event.status_detail or current_detail,
+            )
+
+    def begin_phase(self, phase: str) -> None:
+        """Show a new model phase. A repeat of the current phase has no effect."""
+        if self.phases and self.phases[-1] == phase:
+            return
+
+        self.phases.append(phase)
+        self.record_event(
+            DemoEvent(
+                timestamp=datetime.now().strftime("%H:%M:%S"),
+                actor="stream",
+                message=f"→ model phase `{phase}`",
+            )
+        )
+
+    def append_reasoning(self, chunk: str) -> None:
+        """Add one reasoning chunk without rewriting the earlier stream."""
+        if not chunk or chunk == self._last_reasoning_chunk:
+            return
+
+        # A chunk that extends the last chunk holds the full text so far.
+        if self._last_reasoning_chunk and chunk.startswith(self._last_reasoning_chunk):
+            self.reasoning_text = chunk
+        else:
+            self.reasoning_text += chunk
+
+        self._last_reasoning_chunk = chunk
+
+    def append_text(self, delta: str) -> None:
+        """Add one piece of the streamed answer."""
+        self.stream_text += delta
+
+    def append_tool_arguments(self, delta: str) -> None:
+        """Add one piece of the streamed tool arguments."""
+        self.tool_arguments_text += delta
+
+    def finish(self, final_output: str) -> None:
+        """Keep the final output for the summary after the dashboard exits."""
+        self.final_output = final_output
 
 
 class DemoTelemetry:
@@ -323,27 +374,8 @@ def _short_worker_id(worker_id: str) -> str:
     return worker_id[:8]
 
 
-def append_reasoning_chunk(state: DemoUIState, reasoning_chunk: str) -> None:
-    """Append one reasoning event without rewriting the earlier stream."""
-    if not reasoning_chunk:
-        return
-
-    if reasoning_chunk == state.last_reasoning_text:
-        return
-
-    if state.last_reasoning_text and reasoning_chunk.startswith(
-        state.last_reasoning_text
-    ):
-        state.reasoning_text = reasoning_chunk
-    else:
-        state.reasoning_text += reasoning_chunk
-
-    state.last_reasoning_text = reasoning_chunk
-
-
 async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
     """Consume top-level model stream events into the dashboard state."""
-    last_openai_phase: str | None = None
     async for event in stream:
         model_event = _coerce_stream_event(event)
         if (
@@ -355,16 +387,16 @@ async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
                 if isinstance(model_event.reasoning, str)
                 else str(model_event.reasoning)
             )
-            append_reasoning_chunk(state, reasoning_chunk)
+            state.append_reasoning(reasoning_chunk)
             continue
         if model_event.kind == ModelStreamEventKind.TEXT_DELTA and model_event.text:
-            state.stream_text += model_event.text
+            state.append_text(model_event.text)
             continue
         if (
             model_event.kind == ModelStreamEventKind.TOOL_CALL_ARGUMENTS_DELTA
             and model_event.arguments_delta
         ):
-            state.tool_arguments_text += model_event.arguments_delta
+            state.append_tool_arguments(model_event.arguments_delta)
             continue
         if (
             model_event.kind == ModelStreamEventKind.PROVIDER
@@ -372,10 +404,8 @@ async def consume_stream(stream: RunStream, state: DemoUIState) -> None:
         ):
             raw_item = getattr(model_event.raw, "item", None)
             raw_phase = getattr(raw_item, "phase", None)
-            if isinstance(raw_phase, str) and raw_phase != last_openai_phase:
-                last_openai_phase = raw_phase
-                state.phases.append(raw_phase)
-                state.append_timeline("stream", f"→ model phase `{raw_phase}`")
+            if isinstance(raw_phase, str):
+                state.begin_phase(raw_phase)
 
 
 async def drain_telemetry(
@@ -393,26 +423,7 @@ async def drain_telemetry(
         except TimeoutError:
             continue
 
-        apply_demo_event(state, event)
-
-
-def apply_demo_event(state: DemoUIState, event: DemoEvent) -> None:
-    """Apply one distributed or local UI event to render state."""
-    actor_style = ACTOR_STYLES.get(event.actor, "white")
-    state.timeline.append(
-        f"[dim][{event.timestamp}][/dim] "
-        f"[{actor_style}]{event.actor:<20}[/{actor_style}] "
-        f"[dim]|[/dim] {event.message}"
-    )
-    if (
-        event.status_target is not None
-        and event.status_target in state.specialist_statuses
-    ):
-        current_state, current_detail = state.specialist_statuses[event.status_target]
-        state.specialist_statuses[event.status_target] = (
-            event.status_state or current_state,
-            event.status_detail or current_detail,
-        )
+        state.record_event(event)
 
 
 async def refresh_dashboard(
@@ -426,28 +437,6 @@ async def refresh_dashboard(
         live.update(build_dashboard(state), refresh=True)
         await asyncio.sleep(0.1)
     live.update(build_dashboard(state), refresh=True)
-
-
-def update_runtime_node(
-    state: DemoUIState,
-    *,
-    label: str,
-    address: str | None = None,
-    worker_id: str | None = None,
-    pid: str | None = None,
-    node_state: str | None = None,
-) -> RuntimeNode:
-    """Update one topology node shown in the live dashboard."""
-    node = state.topology_nodes[label]
-    if address is not None:
-        node.address = address
-    if worker_id is not None:
-        node.worker_id = worker_id
-    if pid is not None:
-        node.pid = pid
-    if node_state is not None:
-        node.state = node_state
-    return node
 
 
 def print_final_summary(state: DemoUIState) -> None:

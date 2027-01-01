@@ -20,6 +20,7 @@ from agentlane.topologies.communication import (
     ErrorResponse,
     ListChannelsRequest,
     PostMessageRequest,
+    ReadLastMentionsRequest,
     ReadMessagesRequest,
     ReadUpdateRequest,
     SearchMessagesRequest,
@@ -241,6 +242,7 @@ class Server:
         app.router.add_get("/messages", self._read_messages)
         app.router.add_get("/messages/search", self._search_messages)
         app.router.add_get("/updates", self._read_update)
+        app.router.add_get("/mentions", self._read_last_mentions)
         app.router.add_get("/snapshot", self._snapshot)
         app.router.add_get("/health", self._health)
 
@@ -300,6 +302,13 @@ class Server:
         update = await self._call(lambda: store.read_update(query))
 
         return web.json_response(update.model_dump(mode="json"))
+
+    async def _read_last_mentions(self, request: web.Request) -> web.Response:
+        query = ReadLastMentionsRequest.model_validate(dict(request.query))
+        store = self._active_store()
+        mentions = await self._call(lambda: store.read_last_mentions(query))
+
+        return web.json_response(mentions)
 
     async def _snapshot(self, request: web.Request) -> web.Response:
         store = self._active_store()

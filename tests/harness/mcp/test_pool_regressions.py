@@ -24,8 +24,11 @@ from agentlane.harness.mcp import (
     MCPStreamableHTTPTransport,
 )
 from agentlane.harness.mcp import _connection as mcp_connection
+from agentlane.harness.mcp._auth import MCPAuthorizationState
 from agentlane.harness.mcp._connection import MCPConnection
 from agentlane.harness.mcp._sdk import load_mcp_dependencies
+from agentlane.harness.mcp._tools import native_tool
+from agentlane.harness.mcp._types import MCPRemoteTool
 from agentlane.models import ToolFailure
 from agentlane.runtime import CancellationToken
 
@@ -90,7 +93,7 @@ def fixture_peer(install_connection: ConnectionInstaller) -> _Peer:
         state.opened.append(connection)
         if state.opening_gate is not None:
             await state.opening_gate.wait()
-        connection.client = _Client(state, generation)
+        connection.become_ready(_Client(state, generation), None)
 
     install_connection(prepare)
     return state
@@ -187,12 +190,10 @@ async def test_cancelled_release_still_returns_its_pool_capacity(peer: _Peer) ->
         lease = await acquire_lease(
             manager, _server(), MCPAuthorizationContext(key="first")
         )
-        async with manager._lock:  # pyright: ignore[reportPrivateUsage]
-            releasing = asyncio.create_task(lease.release())
-            await asyncio.sleep(0)
-            releasing.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await releasing
+        releasing = asyncio.create_task(lease.release())
+        releasing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await releasing
         await lease.release()
         replacement = await acquire_lease(
             manager, _server(), MCPAuthorizationContext(key="second")
@@ -237,7 +238,7 @@ async def test_stale_catalog_dispatches_once_on_live_replacement(peer: _Peer) ->
             manager, _server(), MCPAuthorizationContext(key="identity")
         )
         await lease.tools()
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.fail_refresh = True
         tool = (await lease.tools())[0]
         assert len(peer.opened) == 2
@@ -257,7 +258,7 @@ async def test_cancelled_reconnect_waiter_does_not_cancel_shared_startup(
         first = await acquire_lease(manager, _server(), context)
         second = await acquire_lease(manager, _server(), context)
         tool = (await first.tools())[0]
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.opening_gate = asyncio.Event()
         token = CancellationToken()
         call = asyncio.create_task(tool.run(tool.args_type()(), token))
@@ -287,7 +288,7 @@ async def test_tool_timeout_includes_reconnect_without_cancelling_shared_owner(
             manager, server, MCPAuthorizationContext(key="identity")
         )
         tool = (await lease.tools())[0]
-        peer.opened[0].failed = True
+        peer.opened[0].fail()
         peer.opening_gate = asyncio.Event()
         result = await asyncio.wait_for(
             tool.run(tool.args_type()(), CancellationToken()), timeout=0.3
@@ -395,3 +396,68 @@ async def test_official_sdk_shutdown_bounds_blocked_cleanup_authorization(
     assert provider.cancelled.is_set()
     assert clients and all(client.is_closed for client in clients)
     assert _pool_size(manager) == 0
+
+
+def test_stale_generation_reject_does_not_poison_rotated_generation() -> None:
+    state = MCPAuthorizationState()
+    state.reject()
+    assert state.generation == 1
+
+    # A late rejection for generation 0 must not advance past generation 1.
+    state.reject(expected_generation=0)
+    assert state.generation == 1
+
+    # Rejecting the current generation still advances it.
+    state.reject(expected_generation=1)
+    assert state.generation == 2
+
+
+@pytest.mark.asyncio
+async def test_acquire_waits_for_in_flight_retirement_before_capacity_error(
+    peer: _Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with MCPClientManager(
+        MCPClientLimits(max_connections=1, shutdown_timeout_seconds=1.0)
+    ) as manager:
+        first = await acquire_lease(
+            manager, _server(), MCPAuthorizationContext(key="first")
+        )
+        connections = manager._connections  # pyright: ignore[reportPrivateUsage]
+        entry = next(iter(connections.values()))
+        gate = asyncio.Event()
+        original_close = MCPConnection.close
+
+        async def slow_close(self: MCPConnection) -> None:
+            if self is peer.opened[0]:
+                await gate.wait()
+            await original_close(self)
+
+        monkeypatch.setattr(MCPConnection, "close", slow_close)
+        await first.release()
+        manager._retire_locked(entry)  # pyright: ignore[reportPrivateUsage]
+
+        acquiring = asyncio.create_task(
+            acquire_lease(manager, _server(), MCPAuthorizationContext(key="second"))
+        )
+        await asyncio.sleep(0.02)
+        assert not acquiring.done()
+
+        gate.set()
+        second = await asyncio.wait_for(acquiring, timeout=1)
+        assert len(peer.opened) == 2
+        await second.release()
+
+
+def test_leading_hyphen_in_mcp_names_gets_valid_identifier_prefix() -> None:
+    async def dispatch(
+        name: str, arguments: dict[str, Any], token: CancellationToken
+    ) -> str:
+        del name, arguments, token
+        return "ok"
+
+    tool = native_tool(
+        replace(_server(), name="-srv"),
+        MCPRemoteTool(name="-tool", description=None, input_schema={"type": "object"}),
+        dispatch,
+    )
+    assert tool.name == "mcp_-srv__mcp_-tool"

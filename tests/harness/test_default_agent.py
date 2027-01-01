@@ -14,7 +14,6 @@ from agentlane.harness import (
     RunStream,
     Task,
 )
-from agentlane.harness._run import copy_run_state
 from agentlane.harness.agents import AgentBase, DefaultAgent
 from agentlane.models import (
     MessageDict,
@@ -171,7 +170,7 @@ class _RecordingRunner(Runner):
         del hooks
         del cancellation_token
 
-        copied = copy_run_state(state)
+        copied = state.branch()
         self.calls.append(copied)
 
         if not isinstance(agent, Agent):
@@ -180,8 +179,8 @@ class _RecordingRunner(Runner):
         state.turn_count += 1
         reply_text = f"{agent.name}:{_last_user_input(state)}"
         response = make_assistant_response(reply_text)
-        state.responses.append(response)
-        state.history.append(response)
+        state.add_response(response)
+        state.append_history_items([response])
 
         return RunResult(
             final_output=reply_text,
@@ -470,10 +469,8 @@ def test_default_agent_stream_entry_points_persist_state(tmp_path: Path) -> None
         second_result = await event_stream.result()
 
         stored = JsonFileStateStore(state_path).load()
-        assert first_result.run_state is not None
-        assert first_result.run_state.revision == 1
-        assert second_result.run_state is not None
-        assert second_result.run_state.revision == 2
+        assert first_result.run_state is first.run_state
+        assert second_result.run_state is second.run_state
         assert stored is not None
         assert stored.revision == 2
         assert event_model.calls == [
@@ -533,9 +530,10 @@ def test_default_agent_fork_branches_without_mutating_persisted_state() -> None:
         )
 
         first = await agent.run("first")
-        persisted_after_run = copy_run_state(agent.run_state)
-        if persisted_after_run is None:
+        persisted = agent.run_state
+        if persisted is None:
             raise AssertionError("Expected persisted state after first run.")
+        persisted_after_run = persisted.branch()
 
         branch = await agent.fork("branch")
 

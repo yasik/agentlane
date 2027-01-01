@@ -6,6 +6,7 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     AgentSnapshot,
     JsonFileStateStore,
     Runner,
@@ -75,6 +76,31 @@ class _ReplacingRunner(Runner):
         )
 
 
+class _OtherOwnerRunner(_ReplacingRunner):
+    """Return a state that a different owner froze."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.returned: RunState | None = None
+
+    async def run(
+        self,
+        agent: Task,
+        state: RunState,
+        *,
+        hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
+        cancellation_token: CancellationToken | None = None,
+    ) -> RunResult:
+        result = await super().run(
+            agent, state, hooks=hooks, cancellation_token=cancellation_token
+        )
+        self.returned = result.run_state
+        if self.returned is not None:
+            self.returned.freeze()
+
+        return result
+
+
 class _BlockingRunner(Runner):
     def __init__(self) -> None:
         super().__init__()
@@ -108,8 +134,8 @@ def _snapshot(*, revision: int, content: str) -> AgentSnapshot:
             instructions="Keep the conversation continuous.",
             history=[{"role": "user", "content": content}],
             responses=[],
-            revision=revision,
         ),
+        revision=revision,
     )
 
 
@@ -228,21 +254,17 @@ def test_default_agent_state_path_restores_continues_and_saves(
             agent_id=_AGENT_ID,
             state_path=state_path,
         )
-        first_result = await first.run("first question")
+        await first.run("first question")
 
         second_model = SequenceModel([make_assistant_response("second reply")])
         second = DefaultAgent(
             descriptor=AgentDescriptor(name="Assistant", model=second_model),
             state_path=state_path,
         )
-        second_result = await second.run("second question")
+        await second.run("second question")
 
         stored = JsonFileStateStore(state_path).load()
         assert stored is not None
-        assert first_result.run_state is not None
-        assert first_result.run_state.revision == 1
-        assert second_result.run_state is not None
-        assert second_result.run_state.revision == 2
         assert second.agent_id == _AGENT_ID
         assert second.run_state is not None
         assert second.run_state.instructions == "Keep the conversation continuous."
@@ -307,15 +329,76 @@ def test_default_agent_replacement_runner_keeps_revision_sequence(
         )
 
         first = await agent.run("first")
+        first_snapshot = agent.snapshot()
         second = await agent.run("second")
 
         stored = JsonFileStateStore(state_path).load()
         assert first.run_state is not None
-        assert first.run_state.revision == 1
+        assert first_snapshot is not None
+        assert first_snapshot.revision == 1
         assert second.run_state is not None
-        assert second.run_state.revision == 2
         assert stored is not None
         assert stored.revision == 2
+
+        # The agent keeps the conversation that the runner returned, not only
+        # the branch that the runner got.
+        assert (first.run_state.turn_count, second.run_state.turn_count) == (1, 2)
+        assert agent.run_state is second.run_state
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_agent_counts_the_revision_of_its_conversation() -> None:
+    def next_agent(snapshot: AgentSnapshot | None = None) -> DefaultAgent:
+        return DefaultAgent(
+            descriptor=AgentDescriptor(name="Assistant"),
+            runner=_ReplacingRunner(),
+            snapshot=snapshot,
+        )
+
+    def revision(agent: DefaultAgent) -> int | None:
+        snapshot = agent.snapshot()
+        return snapshot.revision if snapshot is not None else None
+
+    # Each successful run counts, also without a state store. A fork does not.
+    agent = next_agent()
+    result = await agent.run("first")
+    await agent.fork("a branch")
+    assert result.run_state is not None
+    await agent.run(result.run_state)
+    assert revision(agent) == 2
+
+    # A restored agent continues the count.
+    restored = next_agent(agent.snapshot())
+    assert revision(restored) == 2
+    await restored.run("next")
+    assert revision(restored) == 3
+
+    # The count continues after a reset, so an agent that loaded an earlier
+    # conversation cannot save over the new one.
+    restored.reset()
+    assert revision(restored) is None
+    await restored.run("first")
+    assert revision(restored) == 4
+
+
+def test_default_agent_takes_the_conversation_of_a_frozen_runner_state() -> None:
+    async def scenario() -> None:
+        runner = _OtherOwnerRunner()
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(name="Assistant"), runner=runner
+        )
+
+        result = await agent.run("first")
+
+        # The agent keeps its own state. The state of the other owner stays as
+        # it is.
+        assert result.run_state is not None
+        assert result.run_state is not runner.returned
+        assert result.run_state.turn_count == 1
+        assert runner.returned is not None
+        assert runner.returned.history == ["first"]
 
     asyncio.run(scenario())
 
@@ -345,9 +428,7 @@ def test_default_agent_explicit_state_uses_persisted_revision(
         result = await agent.run(replacement)
 
         stored = JsonFileStateStore(state_path).load()
-        assert replacement.revision == 0
-        assert result.run_state is not None
-        assert result.run_state.revision == 2
+        assert result.run_state is agent.run_state
         assert stored is not None
         assert stored.revision == 2
         assert model.calls[1] == [
@@ -423,7 +504,9 @@ def test_default_agent_state_path_save_failure_keeps_previous_baseline(
             state_path=state_path,
         )
         await agent.run("first question")
-        baseline = agent.run_state
+        kept = agent.run_state
+        assert kept is not None
+        baseline = kept.branch()
 
         def fail_save(
             self: JsonFileStateStore,
@@ -438,9 +521,10 @@ def test_default_agent_state_path_save_failure_keeps_previous_baseline(
 
         monkeypatch.setattr(JsonFileStateStore, "save", fail_save)
 
-        with pytest.raises(OSError, match="simulated save failure"):
+        with pytest.raises(AgentRunError, match="simulated save failure"):
             await agent.run("second question")
 
+        assert agent.run_state is kept
         assert agent.run_state == baseline
         stored = JsonFileStateStore(state_path).load()
         assert stored is not None
@@ -479,11 +563,12 @@ def test_default_agent_state_path_rejects_stale_process_state(
         )
         await first.run("first continuation")
 
-        with pytest.raises(ValueError, match=r"expected 1, found 2"):
+        with pytest.raises(AgentRunError, match=r"expected 1, found 2"):
             await stale.run("stale continuation")
 
-        assert stale.run_state is not None
-        assert stale.run_state.revision == 1
+        stale_snapshot = stale.snapshot()
+        assert stale_snapshot is not None
+        assert stale_snapshot.revision == 1
         stored = JsonFileStateStore(state_path).load()
         assert stored is not None
         assert stored.revision == 2

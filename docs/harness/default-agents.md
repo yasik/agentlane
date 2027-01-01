@@ -53,6 +53,9 @@ types. It defines four shared execution controls:
 3. `fork(...)`
 4. `reset()`
 
+`AgentBase` also has `run_until_stopped(...)`, which uses only `run(...)`. See
+[Wait for the next input](#wait-for-the-next-input).
+
 `DefaultAgent` also exposes `run_events(...)` for high-level lifecycle
 streaming without requiring every future `AgentBase` implementation to support
 that broader event surface immediately.
@@ -135,7 +138,7 @@ model resolution, tool policy, and sub-agent wiring.
 5. live streaming through `run_stream(...)`
 6. high-level lifecycle streaming through `run_events(...)`
 7. binding and reuse of any configured harness shims
-8. portable committed-state snapshots through `snapshot()`
+8. portable state snapshots through `snapshot()`
 9. atomic local persistence through `state_path=` or a custom `StateStore`
 
 It delegates the real orchestration to the existing runtime-facing harness
@@ -154,7 +157,10 @@ stack:
 1. `final_output` is the answer extracted from the terminal run turn
 2. `responses` is the raw `ModelResponse` list of the conversation, including this run
 3. `turn_count` is the number of model turns in the conversation, including this run
-4. `run_state` is the final resumable `RunState` when available
+4. `run_state` is the frozen `RunState` of the run when available. It is the
+   same object as `agent.run_state` after a primary run, not a copy, and it
+   does not change. For more information, see
+   [Agents](./agents.md).
 
 ```python
 result = await agent.run("I feel dizzy after starting a new medication.")
@@ -204,7 +210,7 @@ One `DefaultAgent` instance also serializes concurrent `run(...)` calls on
 itself so its saved conversation state stays coherent.
 
 `run_stream(...)` follows that same saved conversation and the same
-serialization rule. A streamed run commits the updated `RunState` only after
+serialization rule. A streamed run saves the updated `RunState` only after
 the stream completes successfully.
 
 `run_events(...)` follows the same state and serialization rule while yielding
@@ -214,7 +220,7 @@ If the descriptor declares shims, `DefaultAgent` binds them once for that
 concrete agent instance and reuses those bound sessions across repeated runs.
 
 Ephemeral messages apply to one run only. A run sends them on each model call,
-and the committed `RunState` does not contain them. The next run does not
+and the `RunState` that the agent keeps does not contain them. The next run does not
 receive them. See [Ephemeral context](../models/overview.md#ephemeral-context).
 
 ## Persistent State Path
@@ -235,7 +241,7 @@ result = await agent.run("Review semiconductor exposure.")
 
 If the file exists, construction restores its agent address, instructions,
 conversation, responses, shim state, turn count, and revision. The new prompt
-continues that state. After a successful primary run, the next committed
+continues that state. After a successful primary run, the next
 revision atomically replaces the file. A missing file is created after the
 first successful run. File read, JSON parsing, and snapshot validation errors
 propagate to the caller.
@@ -287,11 +293,15 @@ methods must check `expected_revision`. When `expected_revision` is not `None`,
 stale or non-increasing state changes. Use `state_path=` when the built-in
 `JsonFileStateStore` is sufficient.
 
+The revision is the number of the saved conversation. The agent increases it
+after each successful primary run. It is a part of the snapshot, not of the
+`RunState`, so read it from `agent.snapshot().revision`.
+
 ## Portable Snapshots
 
 `DefaultAgent.snapshot()` returns an `AgentSnapshot` for the latest completed
 run. It returns `None` before the first run completes. A snapshot requested
-while a run is active contains the previous committed state.
+while a run is active contains the state of the previous run.
 
 ```python
 from agentlane.harness import AgentDescriptor, AgentSnapshot
@@ -343,7 +353,7 @@ The model receives `view` during this run only. The next snapshot does not
 contain it.
 
 The restoring process supplies the live descriptor, model, tools, and shims.
-The snapshot stores committed run state and logical identity. Use
+The snapshot stores the run state and the logical identity. Use
 `JsonFileStateStore` for the local default, implement `StateStore` for another
 storage system, or persist the value returned by `to_json()` in application-owned
 storage.
@@ -363,7 +373,7 @@ Important details:
 1. `ModelStreamEventKind.COMPLETED` is model-call completion, not whole-run completion
 2. one streamed harness run may emit more than one `COMPLETED` event because of
    tools or first-class handoff
-3. early close or cancellation does not commit partial `RunState`
+3. early close or cancellation does not save a partial `RunState`
 4. first-class handoff continues the outer stream because control transfers
 5. agent-as-tool stays internal in the current streaming contract
 
@@ -432,7 +442,7 @@ persisted primary conversation line.
 
 Simple current behavior:
 
-1. snapshot the current persisted baseline
+1. start from the saved conversation of the agent
 2. run the branch under a fresh runtime agent id
 3. return the branch `RunResult`
 4. keep `DefaultAgent.run_state` unchanged
@@ -455,13 +465,159 @@ After that call:
 
 That path is an explicit resume request. The agent does not combine the passed
 `RunState` with its already saved conversation state. It resumes from the
-provided state only, then stores the returned updated state afterward. When a
-state store is configured, the stored revision remains the durable revision
-baseline for that commit.
+provided state only, then stores the returned updated state afterward. The
+revision of the agent continues: the new conversation replaces the saved one as
+its next revision. A `RunState` has no revision, so to continue the revision of an
+`AgentSnapshot`, restore the agent with `snapshot=`.
+
+If the conversation already ends with the final answer of the model, and no shim
+[adds input](./shims.md#add-input-and-commit-observers), the run returns that answer and does not call the
+model.
 
 `DefaultAgent.fork(...)` also accepts `RunState`. That creates a branch from
 the provided state and still does not write the branch result back into the
 agent's stored primary state.
+
+## Failed Runs
+
+When a run fails, `run(...)`, `fork(...)`, and the streams of `run_stream(...)` and
+`run_events(...)` raise `AgentRunError`, a `RuntimeError` subclass. The agent does not
+save the conversation of the failed run, so its `run_state` and its stored file do not
+change. The error keeps both parts of the failure:
+
+- **`cause`**: the original error, for example `MaxTurnsExceededError`.
+- **`state`**: the `RunState` at the failure, with the input and all finished work.
+
+Pass the state to `run(...)` to continue the work from the failure:
+
+```python
+from agentlane.harness import AgentRunError
+
+try:
+    result = await agent.run("Review semiconductor exposure.")
+except AgentRunError as error:
+    if not is_temporary(error.cause):
+        raise
+
+    result = await agent.run(error.state)
+```
+
+`is_temporary` is your own function. Use it to look at the original error, because a
+permanent error, such as a conversation that is too long, fails again.
+
+The state depends on where the run failed:
+
+- **While the harness prepared a model request:** the state does not have the changes of
+  that turn. The next run prepares the turn again.
+- **After a model response:** the state has the response, also if a hook or a shim fails.
+- **During tool calls:** the state has the results of the calls that finished. Each other
+  call has a note as its result, which tells the model that the tool may have run. The
+  model decides if it calls the tool again. If a second call can cause damage, for example
+  a second payment, the tool itself must prevent it.
+- **After a handoff:** the state has the work of the agent that got control. The next run
+  continues with the instructions of that agent, as after a successful handoff.
+- **After the final answer:** the state has the answer. This occurs when the cleanup of
+  the run fails, when the runtime cannot return the result, or when the agent cannot save
+  the conversation in its state store. `run(error.state)` returns the same answer and
+  does not call the model.
+
+`run(error.state)` replaces the conversation that the agent saved after the failure. If a
+`fork(...)` failed, continue it with `fork(error.state)`.
+
+To change the state before you continue, call `error.state.branch()` and change the
+branch. After a failure that follows the final answer, `error.state` can be a frozen
+state, which does not change.
+
+### Limit the time of a run
+
+To keep the conversation when a run takes too long, cancel the run with a
+`CancellationToken`. The run then raises an `AgentRunError`:
+
+```python
+import asyncio
+
+from agentlane.runtime import CancellationToken
+
+token = CancellationToken()
+timer = asyncio.get_running_loop().call_later(600, token.cancel)
+try:
+    result = await agent.run(task, cancellation_token=token)
+finally:
+    timer.cancel()
+```
+
+The token stops model calls immediately. A tool gets the token and must stop its own work,
+so the run waits for a tool that ignores it. See
+[Cooperative cancellation](./runner.md#cooperative-cancellation-for-blocking-io).
+
+`asyncio.timeout` cancels the task around `run(...)` instead. It raises a `TimeoutError`
+without the conversation. It is the correct choice when you do not continue the run. The
+run ends its tools and helpers before you get the `TimeoutError`.
+
+## Wait For The Next Input
+
+`run(...)` ends with the answer of the agent. To keep the agent alive after its answer,
+use `run_until_stopped(...)`. It runs the agent, waits for the next input, and runs the
+agent again:
+
+```python
+import asyncio
+
+from agentlane.harness import RunResult
+
+inbox: asyncio.Queue[str | None] = asyncio.Queue()
+
+
+async def next_input(result: RunResult) -> str | None:
+    print(result.final_output)
+    return await inbox.get()
+
+
+result = await agent.run_until_stopped(
+    "Review semiconductor exposure.",
+    next_input=next_input,
+)
+```
+
+`next_input` is your own function. It gets the result of the run that ended, and it
+returns the input of the next run. The input can come from a queue, a user, or a
+schedule. The agent does not know its source.
+
+While the agent waits in `next_input`, it is idle:
+
+- **No model calls:** only a run calls the model, and no run is open during the wait.
+- **A saved conversation:** the agent saves the conversation before each wait. Its
+  `run_state`, its state store, and `fork(...)` work as they do after `run(...)`.
+- **No time limit:** the wait ends when `next_input` returns. You own the time limit.
+- **No lock:** other code can use the agent during the wait. A `run(...)` or `reset()` from
+  other code changes the conversation that the next run continues.
+
+Obey these rules in `next_input`:
+
+- Return `None` to stop the agent. `run_until_stopped(...)` then returns the result of
+  the last run.
+- Return only when you have input, because each input starts a run.
+- Do not block the event loop. Await the source, and put a blocking call in
+  `asyncio.to_thread`. A stop ends the wait, but it cannot end a call in a thread. Give
+  that call a time limit, or close its source when the agent stops.
+
+To stop the agent from outside, pass a `CancellationToken` as `cancellation_token` and
+cancel it:
+
+- **During a run:** the run fails as in `run(...)`, and the `AgentRunError` keeps the
+  conversation with the work of that run.
+- **While the agent is idle:** no run is open, so `run_until_stopped(...)` returns the
+  result of the last run, as it does after `None`. An input that `next_input` returns
+  together with the stop, or after it, is not used. If the token is already cancelled
+  when the run ends, `next_input` does not start.
+
+If you cancel the task that awaits `run_until_stopped(...)`, you get
+`asyncio.CancelledError`. An idle agent loses no work, because its conversation is
+already saved. An open run loses its work, as a cancelled `run(...)` does.
+
+If a run fails, `run_until_stopped(...)` raises the `AgentRunError` of that run and does
+not wait again. To continue, call `run_until_stopped(error.state, next_input=next_input)`.
+An error that `next_input` raises reaches you unchanged.
 
 ## Reset
 

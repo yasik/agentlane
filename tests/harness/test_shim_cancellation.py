@@ -3,7 +3,7 @@
 import asyncio
 from contextlib import suppress
 from contextvars import ContextVar, Token
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import anyio
 import pytest
@@ -12,6 +12,7 @@ from anyio.abc import TaskGroup
 from agentlane.harness import (
     Agent,
     AgentDescriptor,
+    AgentRunError,
     RunInput,
     Runner,
     RunnerHooks,
@@ -20,8 +21,7 @@ from agentlane.harness import (
     Task,
 )
 from agentlane.harness.agents import DefaultAgent
-from agentlane.harness.shims import PreparedTurn, Shim
-from agentlane.models.run import RunContext
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 
 from .tools_test_utils import (
@@ -58,15 +58,14 @@ class _LifecycleShim(Shim):
     def name(self) -> str:
         return self._label
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del state, transient_state
+    async def open_run(self, run: ShimRun) -> Shim:
+        del run
         self.tasks.append(asyncio.current_task())
         self._calls.append(f"{self.name}:start")
         await self._wait("start")
         if self._fail_start:
             raise ValueError("primary startup failure")
+        return self
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         del turn
@@ -74,10 +73,8 @@ class _LifecycleShim(Shim):
         self._calls.append(f"{self.name}:prepare")
         await self._wait("prepare")
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
-        del result, transient_state
+    async def on_run_end(self, result: RunResult | None) -> None:
+        del result
         self.tasks.append(asyncio.current_task())
         self._calls.append(f"{self.name}:end")
         await self._wait("end")
@@ -104,24 +101,28 @@ class _ContextShim(_LifecycleShim):
         self._context_token: Token[str] | None = None
         self.values: list[str] = []
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
+    async def open_run(self, run: ShimRun) -> Shim:
         self._context_token = self._value.set("active")
-        await super().on_run_start(state, transient_state)
+        try:
+            return await super().open_run(run)
+        except BaseException:
+            self._reset_context()
+            raise
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         self.values.append(self._value.get())
         await super().prepare_turn(turn)
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
+    async def on_run_end(self, result: RunResult | None) -> None:
+        self._reset_context()
+        await super().on_run_end(result)
+
+    def _reset_context(self) -> None:
         self.values.append(self._value.get())
         assert self._context_token is not None
         self._value.reset(self._context_token)
+        self._context_token = None
         self.values.append(self._value.get())
-        await super().on_run_end(result, transient_state)
 
 
 class _TaskGroupShim(_LifecycleShim):
@@ -131,23 +132,20 @@ class _TaskGroupShim(_LifecycleShim):
         self._child_release = asyncio.Event()
         self.child_closed = False
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        await super().open_run(run)
         self._group = anyio.create_task_group()
         await self._group.__aenter__()
         self._group.start_soon(self._child)
+        return self
 
-    async def on_run_end(
-        self, result: RunResult | None, transient_state: RunContext[Any]
-    ) -> None:
+    async def on_run_end(self, result: RunResult | None) -> None:
         assert self._group is not None
         self._child_release.set()
         try:
             await self._group.__aexit__(None, None, None)
         finally:
-            await super().on_run_end(result, transient_state)
+            await super().on_run_end(result)
 
     async def _child(self) -> None:
         try:
@@ -161,6 +159,10 @@ class _ObserverJoinToken(CancellationToken):
         super().__init__()
         self.observing = asyncio.Event()
         self.joining = asyncio.Event()
+
+    def child(self) -> Self:
+        # Give the run this token, so that the test can observe its waits.
+        return self
 
     async def wait_cancelled(self) -> None:
         self.observing.set()
@@ -177,11 +179,10 @@ class _AwaitObserverShim(_LifecycleShim):
         super().__init__("observer", calls)
         self._token = token
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        await super().on_run_start(state, transient_state)
+    async def open_run(self, run: ShimRun) -> Shim:
+        await super().open_run(run)
         await self._token.observing.wait()
+        return self
 
 
 class _EndHooks(RunnerHooks):
@@ -231,13 +232,11 @@ async def _run(
             await stream.result()
 
 
-async def _assert_cancelled(task: asyncio.Task[RunResult], mode: _RunMode) -> None:
-    if mode == "run":
-        with pytest.raises(RuntimeError, match="delivery status `canceled`"):
-            await asyncio.wait_for(task, 1)
-    else:
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 1)
+async def _assert_cancelled(task: asyncio.Task[RunResult]) -> None:
+    with pytest.raises(AgentRunError, match="canceled") as caught:
+        await asyncio.wait_for(task, 1)
+
+    assert isinstance(caught.value.cause, asyncio.CancelledError)
 
 
 async def _assert_no_task_leaks(before: set[asyncio.Task[Any]]) -> None:
@@ -278,7 +277,7 @@ async def test_shared_runtime_reuses_worker_after_shim_token_cancellation(
             try:
                 await asyncio.wait_for(shim.entered.wait(), 1)
                 token.cancel()
-                await _assert_cancelled(task, "run")
+                await _assert_cancelled(task)
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -290,7 +289,8 @@ async def test_shared_runtime_reuses_worker_after_shim_token_cancellation(
         shim.release.set()
         result = await asyncio.wait_for(agent.run("retry"), 1)
         assert result.final_output == "recovered"
-        assert calls.count("context:end") == 3
+        expected_ends = 1 if phase == "start" else 3
+        assert calls.count("context:end") == expected_ends
         assert shim.values[-1] == "unset"
     finally:
         await runtime.stop()
@@ -318,7 +318,7 @@ async def test_runtime_stop_during_shim_cleanup_resolves_cancelled_delivery() ->
     try:
         await asyncio.wait_for(slow.entered.wait(), 1)
         await asyncio.wait_for(runtime.stop(), 1)
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -358,7 +358,7 @@ async def test_cleanup_cancellation_survives_other_failures_and_runs_later_clean
         ),
         hooks=_EndHooks(calls, error=cancellation if origin == "hook" else None),
     )
-    await _assert_cancelled(asyncio.create_task(_run(agent, mode)), mode)
+    await _assert_cancelled(asyncio.create_task(_run(agent, mode)))
 
     assert calls[-4:] == ["first:end", "second:end", "last:end", "hook:end"]
     assert agent.run_state is None
@@ -395,7 +395,6 @@ async def test_primary_startup_error_survives_nested_cleanup_cancellation(
         "first:start",
         "failed:start",
         "first:end",
-        "failed:end",
         "hook:end",
     ]
     assert not model.calls
@@ -430,14 +429,14 @@ async def test_token_cancellation_interrupts_shim_work_and_waits_for_cleanup(
     try:
         await asyncio.wait_for(blocked.entered.wait(), 1)
         token.cancel()
-        await _assert_cancelled(task, mode)
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
     assert blocked.settled
     assert [call for call in calls if call.endswith(":end")] == (
-        ["first:end", "blocked:end", "hook:end"]
+        ["first:end", "hook:end"]
         if phase == "start"
         else ["first:end", "blocked:end", "last:end", "hook:end"]
     )
@@ -460,7 +459,7 @@ async def test_precancelled_token_skips_shim_startup(mode: _RunMode) -> None:
             name="fixture", model=model, shims=(_LifecycleShim("first", calls),)
         )
     )
-    await _assert_cancelled(asyncio.create_task(_run(agent, mode, token)), mode)
+    await _assert_cancelled(asyncio.create_task(_run(agent, mode, token)))
 
     assert not calls
     assert not model.calls
@@ -493,7 +492,7 @@ async def test_terminal_run_input_shapes_forward_cancellation(input_kind: str) -
     try:
         await asyncio.wait_for(blocked.entered.wait(), 1)
         token.cancel()
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
@@ -505,14 +504,16 @@ async def test_terminal_run_input_shapes_forward_cancellation(input_kind: str) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["stream", "events"])
-async def test_cancelled_drain_resolves_active_and_queued_streams_and_can_restart(
+async def test_cancelled_stream_does_not_affect_the_queued_stream(
     mode: _RunMode,
 ) -> None:
     before = asyncio.all_tasks()
     calls: list[str] = []
     token = CancellationToken()
     blocked = _LifecycleShim("blocked", calls, wait_at="start")
-    model = StreamingSequenceModel([make_assistant_response("recovered")])
+    model = StreamingSequenceModel(
+        [make_assistant_response("second"), make_assistant_response("third")]
+    )
     agent = Agent(
         SingleThreadedRuntimeEngine(),
         Runner(),
@@ -526,32 +527,59 @@ async def test_cancelled_drain_resolves_active_and_queued_streams_and_can_restar
     second = await enqueue("second")
     assert agent.pending_input_count == 1
 
+    blocked.release.set()
     token.cancel()
     try:
-        for stream in (first, second):
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(stream.result(), 1)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first.result(), 1)
 
+        result = await asyncio.wait_for(second.result(), 1)
+        assert result.final_output == "second"
         assert not agent.is_running
         assert agent.pending_input_count == 0
-        assert agent.run_state is None
-        assert not model.calls
 
-        blocked.release.set()
-        recovered = await enqueue("retry")
-        try:
-            result = await asyncio.wait_for(recovered.result(), 1)
-            assert result.final_output == "recovered"
-        finally:
-            await recovered.aclose()
+        # The conversation has the input of the successful run only.
+        assert result.run_state is not None
+        assert result.run_state.history[0] == "second"
+
+        async with await enqueue("third") as third:
+            result = await asyncio.wait_for(third.result(), 1)
+            assert result.final_output == "third"
     finally:
         for stream in (first, second):
             await stream.aclose()
             with suppress(BaseException):
                 await stream.result()
 
-    assert calls.count("blocked:end") == 2
+    # Each of the three runs ends, also the cancelled one.
+    assert calls.count("blocked:end") == 3
     await _assert_no_task_leaks(before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stream", "events"])
+async def test_closed_low_level_stream_does_not_cancel_the_token_of_its_caller(
+    mode: _RunMode,
+) -> None:
+    token = CancellationToken()
+    agent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="fixture",
+            model=StreamingSequenceModel([make_assistant_response("must not run")]),
+        ),
+    )
+    enqueue = (
+        agent.enqueue_input_stream if mode == "stream" else agent.enqueue_input_events
+    )
+    stream = await enqueue("test", cancellation_token=token)
+
+    await stream.aclose()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stream.result()
+    assert not token.is_cancelled
 
 
 @pytest.mark.asyncio
@@ -579,7 +607,7 @@ async def test_shim_lifecycle_keeps_task_and_context(
         if cancel:
             await asyncio.wait_for(shim.entered.wait(), 1)
             token.cancel()
-            await _assert_cancelled(task, mode)
+            await _assert_cancelled(task)
         else:
             result = await asyncio.wait_for(task, 1)
             assert result.final_output == "done"
@@ -605,13 +633,18 @@ async def test_finished_shim_work_does_not_link_cleanup_to_cancelled_token(
     before = asyncio.all_tasks()
     calls: list[str] = []
     token = CancellationToken()
-    shim = _LifecycleShim("cleanup", calls, wait_at="end", fail_start=fail_start)
+    shim = _LifecycleShim("cleanup", calls, wait_at="end")
+    shims: tuple[Shim, ...] = (
+        (shim, _LifecycleShim("failed", calls, fail_start=True))
+        if fail_start
+        else (shim,)
+    )
     model_type = SequenceModel if mode == "run" else StreamingSequenceModel
     agent = DefaultAgent(
         descriptor=AgentDescriptor(
             name="fixture",
             model=model_type([make_assistant_response("done")]),
-            shims=(shim,),
+            shims=shims,
         )
     )
     task = asyncio.create_task(_run(agent, mode, token))
@@ -645,21 +678,21 @@ async def test_owner_cancellation_during_observer_join_is_not_suppressed() -> No
     calls: list[str] = []
     token = _ObserverJoinToken()
     shim = _AwaitObserverShim(calls, token)
-    model = SequenceModel([make_assistant_response("must not run")])
+    model = SequenceModel([make_assistant_response("done")])
     agent = DefaultAgent(
         descriptor=AgentDescriptor(name="fixture", model=model, shims=(shim,))
     )
     task = asyncio.create_task(agent.run("test", cancellation_token=token))
     try:
+        # The run joins its observer after the last turn.
         await asyncio.wait_for(token.joining.wait(), 1)
         owner = shim.tasks[0]
         assert owner is not None
         owner.cancel()
-        await _assert_cancelled(task, "run")
+        await _assert_cancelled(task)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert calls == ["observer:start", "observer:end"]
-    assert not model.calls
+    assert calls == ["observer:start", "observer:prepare", "observer:end"]
     await _assert_no_task_leaks(before)

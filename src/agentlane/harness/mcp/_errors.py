@@ -7,16 +7,33 @@ class MCPFailureKind(LowercaseStrEnum):
     """Failure categories used by MCP connection and discovery policy."""
 
     AUTHORIZATION = "authorization"
+    """Credentials were rejected, expired, or changed incompatibly."""
+
     TRANSPORT = "transport"
+    """Network, subprocess, or session transport failed."""
+
     TIMEOUT = "timeout"
+    """An operation exceeded its configured deadline."""
+
     CAPACITY = "capacity"
+    """The connection pool reached its configured limit."""
+
     PROTOCOL = "protocol"
+    """The server returned malformed data or an unrecoverable protocol error."""
+
+    @property
+    def tool_error_kind(self) -> str:
+        """Return the `ToolError.kind` identifier for this MCP failure category."""
+        if self is MCPFailureKind.TIMEOUT:
+            return str(self.value)
+
+        return f"mcp_{self.value}"
 
 
-MCP_TRANSPORT_TOOL_ERROR_KIND = f"mcp_{MCPFailureKind.TRANSPORT.value}"
+MCP_TRANSPORT_TOOL_ERROR_KIND = MCPFailureKind.TRANSPORT.tool_error_kind
 """Identifies tool failures caused by an unavailable MCP transport."""
 
-MCP_AUTHORIZATION_TOOL_ERROR_KIND = f"mcp_{MCPFailureKind.AUTHORIZATION.value}"
+MCP_AUTHORIZATION_TOOL_ERROR_KIND = MCPFailureKind.AUTHORIZATION.tool_error_kind
 """Identifies tool failures caused by invalid or changed MCP authorization."""
 
 MCP_SERVER_TOOL_ERROR_KIND = "mcp_server"

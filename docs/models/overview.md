@@ -39,13 +39,13 @@ rules.
 
 The models package also exports shared values for tool and stream contracts:
 
-| Enum | Values |
-| --- | --- |
-| `ToolChoice` | `auto`, `required`, `none` |
-| `ToolErrorKind` | `error`, `timeout`, `cancelled`, `nonzero_exit` |
-| `PlanStepState` | `pending`, `in_progress`, `completed` |
-| `SteeringStatus` | `submitted`, `accepted`, `applied`, `failed`, `unknown` |
-| `ModelContinuation` | `automatic`, `explicit` |
+| Enum                | Values                                                  |
+| ------------------- | ------------------------------------------------------- |
+| `ToolChoice`        | `auto`, `required`, `none`                              |
+| `ToolErrorKind`     | `error`, `timeout`, `cancelled`, `nonzero_exit`         |
+| `PlanStepState`     | `pending`, `in_progress`, `completed`                   |
+| `SteeringStatus`    | `submitted`, `accepted`, `applied`, `failed`, `unknown` |
+| `ModelContinuation` | `automatic`, `explicit`                                 |
 
 Use each member's `.value` in existing string fields. `ToolError.kind` also
 accepts custom strings. The `PlanStepStatus` type and the string types for
@@ -110,7 +110,7 @@ returns `True` only for an internal message whose flag is exactly `True`.
 
 The model receives an ephemeral message on each model call of the run that
 contains it, including tool rounds. When the run ends, the harness removes the
-message. `RunResult.run_state`, the committed agent state, `AgentSnapshot`
+message. `RunResult.run_state`, `Agent.run_state`, `AgentSnapshot`
 values, and state stores do not contain it. The next run does not receive it.
 For the harness rules, see
 [Input And Recovery](../harness/agents.md#input-and-recovery).
@@ -176,15 +176,44 @@ position of a parallel batch, so tool results always keep the call order. Only
 `Tools.tool_call_timeout` causes a retry. A `TimeoutError` that the tool raises
 itself is a tool failure.
 
+`Tools.tool_call_timeout` does not stop a helper agent. Pass `timeout_exempt` to
+`ToolExecutor.execute(...)` when a standalone batch includes tools that manage their own
+deadlines.
+
+### Run tools without the harness
+
+[`ToolExecutor`](../../src/agentlane/models/_tool_executor.py) runs tool calls and
+tracks them in a [`ToolCallLedger`](../../src/agentlane/models/_tool_ledger.py). Use one
+executor for one run of your model loop:
+
+```python
+executor = ToolExecutor(on_tool_end=on_tool_end)
+
+# After each model response, add its message to `messages`. Then run its calls.
+executor.add_calls(tool_calls)
+await executor.execute(executor.not_started(), tools=tools)
+messages.extend(executor.take_results())
+```
+
+`take_results()` drains the finished results in the order of the calls and formats them
+with the executor's [`ToolOutputAdapter`](../../src/agentlane/models/_tool_output_adapter.py).
+If `execute` raises, for example because a callback fails, call `executor.close()` to
+drain the remaining open calls with an interruption note for each unfinished call, and
+format each `ToolCallResult` with `executor.format_result(result)`.
+
+To end your loop with the result of a tool, call `executor.finish()` in `on_tool_end`. The
+executor cancels the other calls and starts no other call, and `execute` returns without an
+error. Then await `executor.stop()`, and use `executor.close()` as after an error.
+
 ### Sync and async tools
 
 The event loop is one thread that runs all async work in turn. Choose the
 function type from the code inside the tool:
 
-| Code inside the tool | Function | Where it runs |
-| --- | --- | --- |
-| Awaited I/O, such as an async HTTP client | `async def` | On the event loop |
-| Blocking calls, such as `requests` or `time.sleep` | `def` | In a worker thread |
+| Code inside the tool                               | Function    | Where it runs      |
+| -------------------------------------------------- | ----------- | ------------------ |
+| Awaited I/O, such as an async HTTP client          | `async def` | On the event loop  |
+| Blocking calls, such as `requests` or `time.sleep` | `def`       | In a worker thread |
 
 An `async def` tool gives control back to the event loop each time it awaits
 pending work. A blocking call inside it has no `await`, so it stops all other
@@ -305,15 +334,15 @@ with choice `none` so provider defaults cannot restore disabled functions.
 
 The supported boundaries are:
 
-| Feature | Adapter and harness behavior |
-| --- | --- |
-| Reasoning, cache, diagnostics, tier, and text options | Passed to the SDK; native response metadata is retained. |
-| Hosted search, image generation, code interpreter, and server tool search | Native declarations pass through; returned artifacts and items are retained. |
-| Direct local and MCP function calls | Run through the existing harness executor and prepared tool policies. |
-| Compaction options and items | Passed through and retained; they do not coordinate a second history owner. Select one compaction policy. |
+| Feature                                                                                                                      | Adapter and harness behavior                                                                               |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Reasoning, cache, diagnostics, tier, and text options                                                                        | Passed to the SDK; native response metadata is retained.                                                   |
+| Hosted search, image generation, code interpreter, and server tool search                                                    | Native declarations pass through; returned artifacts and items are retained.                               |
+| Direct local and MCP function calls                                                                                          | Run through the existing harness executor and prepared tool policies.                                      |
+| Compaction options and items                                                                                                 | Passed through and retained; they do not coordinate a second history owner. Select one compaction policy.  |
 | Custom raw-text, computer, local shell, patch, hosted MCP approval, client tool search, and programmatic or namespaced calls | No local execution integration. Unsupported calls raise `ResponseError` with the native response attached. |
-| Steering | Set `websocket=True` and use the active run stream's `steer(...)` method. |
-| Async local and MCP function calls | Select names with `async_tools`; the harness executes complete calls while model output continues. |
+| Steering                                                                                                                     | Set `websocket=True` and use the active run stream's `steer(...)` method.                                  |
+| Async local and MCP function calls                                                                                           | Select names with `async_tools`; the harness executes complete calls while model output continues.         |
 
 `ResponsesClient.handles_retries` is `True`. The adapter owns HTTP retries;
 the SDK and harness do not add retry attempts. Retries honor SDK `Retry-After`
@@ -399,10 +428,10 @@ HTTP streaming or WebSocket runs. The harness dispatches a call after the SDK
 reports a complete output item, reserves its budget, and retains its call ID
 and handler. Ready results continue through the same model loop. Tools use
 the existing hooks, timeouts, authorization, and cleanup. Async calls disable
-timeout retries; a repeated call ID does not execute twice. Cancellation
-stops and joins pending calls before shim cleanup. A handoff fails while async
-results are pending. Pending work is local to the run and cannot resume from
-a saved snapshot.
+timeout retries. A repeated call ID does not execute twice while the call is
+open. Cancellation stops and joins pending calls before shim cleanup. A handoff
+fails while async results are pending. Pending work is local to the run and
+cannot resume from a saved snapshot.
 
 WebSocket mode uses harness runs or `stream_response(...)` inside
 `async with model.open_run() as active_model`. Direct `get_response(...)`
@@ -509,20 +538,17 @@ live run on `context.run_state`, typed as
 [`RunStateView`](../../src/agentlane/models/_tool.py), so a tool can observe the
 run it is executing inside without an app-built side channel:
 
-- `run_state.task_id` — the stable task identity for the run.
-- `run_state.shim_state` — the persisted shim-owned state, read-only.
+- `run_state.shim_state` — the persisted shim-owned state.
 - `run_state.active_skill_names` — the names of skills active for the run.
 
 `run_state` is `None` when a tool runs outside a runner loop (for example a
-direct `tool.run(...)` call). When present, `context.run_id` is guaranteed to
-equal `str(run_state.task_id)`, so per-run stores may be keyed by either field
-consistently. `RunStateView` is a read surface only; a tool that needs to
-persist state should do so through its own shim.
+direct `tool.run(...)` call). To key a per-run store, use `context.run_id`.
+`RunStateView` is a read surface only; a tool that needs to persist state must
+do so through its own shim.
 
-The harness enforces that read surface at the top-level `shim_state` mapping:
-key insertions, replacements, and deletions through `run_state.shim_state` raise
-`TypeError`. Values under those keys are still the shim owner's objects, so shims
-should store immutable values when nested mutation would be unsafe.
+Only the type protects the run. In the harness, `run_state` is the state of the
+run, so no check at run time stops a write through `run_state.shim_state`. Do
+not write to it.
 
 `RunStateView` is a structural protocol defined in the models layer; the
 harness supplies the concrete live implementation. A skills shim records active

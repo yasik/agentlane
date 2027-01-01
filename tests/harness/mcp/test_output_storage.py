@@ -12,9 +12,8 @@ from agentlane.harness.filesystem import FileWriter, LocalFileSystem
 from agentlane.harness.mcp import MCPResultPolicy
 from agentlane.harness.mcp._output import render_mcp_result_with_storage
 from agentlane.harness.mcp._result import (
-    read_result,
+    prepare_mcp_storage_result,
     render_mcp_result,
-    render_mcp_storage_text,
 )
 from agentlane.models import ToolFailure
 
@@ -412,9 +411,10 @@ def test_overflow_preview_is_bounded_before_writing(kind: str, is_error: bool) -
                 )
             )
         ]
-    text, preview, complete = render_mcp_storage_text(
-        read_result(result), MCPResultPolicy(max_text_chars=512), secrets=()
+    prepared = prepare_mcp_storage_result(
+        result, MCPResultPolicy(max_text_chars=512), secrets=()
     )
+    text, preview, complete = prepared.text, prepared.preview, prepared.complete
     assert complete
     assert len(text) > 512
     assert len(preview) <= 512

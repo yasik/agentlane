@@ -2,6 +2,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from agentlane.harness import (
     Agent,
     AgentDescriptor,
@@ -157,7 +159,7 @@ class _PreparedTurnShim(Shim):
         return "prepared-turn"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        turn.run_state.shim_state["prepared-turn"] = turn.run_state.turn_count
+        turn.run_state.shim_state["prepared-turn"] = turn.turn_count
 
 
 class _RecordingHooks(RunnerHooks):
@@ -352,6 +354,12 @@ def test_default_agent_run_events_orders_model_tool_and_state_events() -> None:
         assert snapshots[0].snapshot.response_count == 0
         assert snapshots[0].snapshot.shim_state == {}
         assert snapshots[1].snapshot.shim_state == {"prepared-turn": 1}
+
+        # A snapshot of a prepared turn is of the conversation that has the turn.
+        assert snapshots[1].snapshot.turn_count == 1
+        assert snapshots[1].snapshot.history_length == 1
+        assert snapshots[3].snapshot.turn_count == 2
+        assert snapshots[3].snapshot.history_length == 3
         assert snapshots[2].snapshot.turn_count == 1
         assert snapshots[2].snapshot.history_length == 3
         assert snapshots[2].snapshot.response_count == 1
@@ -641,6 +649,37 @@ def test_runner_run_events_emits_handoff_events() -> None:
         assert events.index(handoff_start) < events.index(handoff_end)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_run_events_report_the_handoff_of_the_root_agent_only() -> None:
+    def transfer(target: str) -> ModelResponse:
+        call = _make_tool_call(tool_id=target, name=target, arguments='{"task":"go"}')
+
+        return _make_assistant_response(content=None, tool_calls=[call])
+
+    model = _StreamingSequenceModel(
+        [
+            transfer("second"),
+            transfer("third"),
+            _make_assistant_response(content="done"),
+        ]
+    )
+    third = AgentDescriptor(name="third", model=model)
+    second = AgentDescriptor(name="second", model=model, handoffs=(third,))
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(name="first", model=model, handoffs=(second,))
+    )
+
+    stream = await agent.run_events("work")
+    events = await _collect_run_events(stream)
+
+    assert (await stream.result()).final_output == "done"
+    assert [
+        event.target_name
+        for event in events
+        if isinstance(event, (RunHandoffStartEvent, RunHandoffEndEvent))
+    ] == ["second", "second"]
 
 
 def test_default_agent_run_events_can_merge_tool_approval_events(

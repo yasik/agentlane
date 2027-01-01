@@ -4,16 +4,14 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from typing import TYPE_CHECKING
 
-from agentlane.models import Model, ModelResponse, ModelStreamEvent, ToolExecutor
 from agentlane.runtime import CancellationToken
 
-from ._cancellation import cancel_task_callback
+from ._agent import Agent
 from ._events import RunEventEmitter, RunEventStream, forward_tool_approval_events
 from ._hooks import RunnerHooks, coerce_runner_hooks
 from ._run import RunResult, RunState
-from ._run_loop import AgentDelegationState, RunLoop, RunnerTask
+from ._run_loop import AgentDelegationState, RunConfig, RunLoop
 from ._stream import RunStream
-from ._task import Task
 
 if TYPE_CHECKING:
     from .tools import ToolApprovalEvent
@@ -22,8 +20,8 @@ if TYPE_CHECKING:
 class Runner:
     """Start agent runs and settle their result or stream.
 
-    One runner can serve multiple agents. Each call creates an isolated loop;
-    tool execution and process-local delegation limits are shared.
+    One runner can serve multiple agents. Each call creates an isolated loop. The
+    loops share the limits, which include the process-local delegation limits.
     """
 
     def __init__(
@@ -43,14 +41,14 @@ class Runner:
                 Each run of a conversation starts a new count. Agents that hand
                 off to each other in one run share its count.
             agent_max_depth: Inclusive process-local recursive depth cap for
-                generic spawned ``agent`` tool calls. A direct child has depth
+                generic spawned `agent` tool calls. A direct child has depth
                 1.
             agent_max_threads: Process-local live-agent cap for generic
-                spawned ``agent`` tool calls. When all slots are busy, a call
+                spawned `agent` tool calls. When all slots are busy, a call
                 from an agent that holds no slot waits for a free slot. A call
                 from a spawned agent returns a thread-limit result at once.
             is_retryable: Optional predicate for retry eligibility. Defaults
-                to the standard HTTP-status-code check in ``retry_on_errors``.
+                to the standard HTTP-status-code check in `retry_on_errors`.
         """
         if max_attempts < 1:
             raise ValueError("Runner.max_attempts must be at least 1.")
@@ -61,20 +59,19 @@ class Runner:
         if agent_max_threads < 1:
             raise ValueError("Runner.agent_max_threads must be at least 1.")
 
-        self._max_attempts = max_attempts
-        self._max_turns = max_turns
-        self._is_retryable = is_retryable
-
-        # Share execution services and delegation limits across this runner's loops.
-        self._tool_executor = ToolExecutor()
-        self._agent_delegation = AgentDelegationState(
-            max_depth=agent_max_depth,
-            max_threads=agent_max_threads,
+        self._config = RunConfig(
+            max_attempts=max_attempts,
+            max_turns=max_turns,
+            is_retryable=is_retryable,
+            delegation=AgentDelegationState(
+                max_depth=agent_max_depth,
+                max_threads=agent_max_threads,
+            ),
         )
 
     async def run(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -82,37 +79,30 @@ class Runner:
     ) -> RunResult:
         """Execute the generic harness loop for the provided run state.
 
-        The lifecycle passes a private working copy of ``state``, so the
-        runner mutates it freely (incrementing ``turn_count``, appending
-        responses) without risking the persisted baseline.
-        """
-        runner_task, model = _resolve_run_dependencies(agent)
+        `agent` must have a configured `model`.
 
+        The run owns `state` and changes it, so `state` must be a working
+        state: for a frozen state, pass `state.branch()`. The lifecycle
+        passes a branch of its baseline, so a failed run does not change the
+        baseline. The result holds the same state object.
+        """
         return await RunLoop(
-            delegate_runner=self,
-            agent_delegation=self._agent_delegation,
-            tool_executor=self._tool_executor,
-            max_attempts=self._max_attempts,
-            max_turns=self._max_turns,
-            is_retryable=self._is_retryable,
-            agent=agent,
-            runner_task=runner_task,
-            model=model,
-            state=state,
+            agent,
+            state,
+            self._config,
             hooks=coerce_runner_hooks(hooks),
             cancellation_token=cancellation_token,
         ).run()
 
     def run_stream(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
         """Execute the generic harness loop with live model streaming."""
-        resolved_hooks = coerce_runner_hooks(hooks)
         stream = RunStream(
             on_close=(
                 cancellation_token.cancel if cancellation_token is not None else None
@@ -125,18 +115,17 @@ class Runner:
                 agent=agent,
                 state=state,
                 stream=stream,
-                emit=stream.emit,
-                hooks=resolved_hooks,
+                hooks=coerce_runner_hooks(hooks),
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.bind_task(stream_task)
 
         return stream
 
     def run_events(
         self,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         *,
         hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
@@ -150,7 +139,7 @@ class Runner:
             )
         )
 
-        # Forward approval and model events through the same run event stream.
+        # Forward approval events through the same run event stream.
         event_emitter = RunEventEmitter(stream.emit)
         if approval_events is not None:
             approval_task = asyncio.create_task(
@@ -159,9 +148,7 @@ class Runner:
                     event_emitter=event_emitter,
                 )
             )
-            stream.add_cleanup(cancel_task_callback(approval_task))
-
-        resolved_hooks = coerce_runner_hooks(hooks, event_emitter.hooks)
+            stream.add_cleanup(approval_task.cancel)
 
         # Start the loop with event hooks and cancel it when the stream closes.
         stream_task = asyncio.create_task(
@@ -169,47 +156,32 @@ class Runner:
                 agent=agent,
                 state=state,
                 stream=stream,
-                emit=event_emitter.model_stream_event,
-                event_emitter=event_emitter,
-                hooks=resolved_hooks,
+                hooks=coerce_runner_hooks(hooks, event_emitter.hooks),
                 cancellation_token=cancellation_token,
             )
         )
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.bind_task(stream_task)
 
         return stream
 
     async def _run_stream_task(
         self,
         *,
-        agent: Task,
+        agent: Agent,
         state: RunState,
         stream: RunStream | RunEventStream,
-        emit: Callable[[ModelStreamEvent], None],
-        event_emitter: RunEventEmitter | None = None,
         hooks: RunnerHooks,
         cancellation_token: CancellationToken | None,
     ) -> None:
         """Drive one streamed run and resolve the provided stream handle."""
         try:
-            # Validate dependencies here so setup failures settle the returned stream.
-            runner_task, model = _resolve_run_dependencies(agent)
             result = await RunLoop(
-                delegate_runner=self,
-                agent_delegation=self._agent_delegation,
-                tool_executor=self._tool_executor,
-                max_attempts=self._max_attempts,
-                max_turns=self._max_turns,
-                is_retryable=self._is_retryable,
-                agent=agent,
-                runner_task=runner_task,
-                model=model,
-                state=state,
-                emit=emit,
-                run_events=event_emitter,
-                control_stream=stream,
+                agent,
+                state,
+                self._config,
                 hooks=hooks,
                 cancellation_token=cancellation_token,
+                stream=stream,
             ).run()
         except Exception as exc:
             stream.fail(exc)
@@ -218,18 +190,3 @@ class Runner:
             raise
         else:
             stream.finish(result)
-
-
-def _resolve_run_dependencies(agent: Task) -> tuple[RunnerTask, Model[ModelResponse]]:
-    if not isinstance(agent, RunnerTask):
-        raise RuntimeError(
-            "Runner requires the task to expose the RunnerTask interface."
-        )
-
-    model = agent.model
-    if model is None:
-        raise RuntimeError(
-            "Runner requires the task to expose a configured 'model' client."
-        )
-
-    return agent, model

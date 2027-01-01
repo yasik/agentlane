@@ -26,7 +26,7 @@ from agentlane.harness.compaction import (
     render_request_messages,
     render_summary_item,
 )
-from agentlane.harness.shims import Shim
+from agentlane.harness.shims import Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, agent_tool
 from agentlane.messaging import AgentId
 from agentlane.models import (
@@ -40,7 +40,6 @@ from agentlane.models import (
     is_internal_message,
     provider_messages,
 )
-from agentlane.models.run import RunContext
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
 from agentlane.tracing import Span
 
@@ -323,11 +322,9 @@ class _ViewContextShim(Shim):
     def name(self) -> str:
         return "ui-view"
 
-    async def on_run_start(
-        self, state: RunState, transient_state: RunContext[Any]
-    ) -> None:
-        del transient_state
-        state.history.append(_view_note())
+    async def open_run(self, run: ShimRun) -> Shim:
+        run.state.append_history_items([_view_note()])
+        return self
 
 
 def test_ephemeral_marker_copies_internal_message_with_lifetime_flag() -> None:
@@ -404,7 +401,7 @@ async def test_ephemeral_context_reaches_each_call_of_its_run_only() -> None:
     assert not _contains(snapshot.to_json(), _VIEW_NOTE)
     assert _contains(snapshot.to_json(), "INVENTORY")
 
-    # The next run continues from the committed state without the note.
+    # The next run continues from the saved state without the note.
     await agent.run("next")
 
     assert not _contains(model.calls[2], _VIEW_NOTE)
@@ -473,23 +470,24 @@ async def test_stream_entry_points_commit_state_without_ephemeral_context() -> N
 
     # Working history holds the note until the run ends; run_end shows the commit.
     assert event_result.run_state is not None
-    committed_length = len(event_result.run_state.history)
+    final_length = len(event_result.run_state.history)
     snapshots = {
         event.boundary: event.snapshot.history_length
         for event in events
         if isinstance(event, RunStateSnapshotEvent)
     }
     assert snapshots[RunStateSnapshotBoundary.RUN_START] == 2
-    assert snapshots[RunStateSnapshotBoundary.RUN_END] == committed_length
+    assert snapshots[RunStateSnapshotBoundary.RUN_END] == final_length
     assert not _contains(event_result.run_state.history, _VIEW_NOTE)
 
 
 @pytest.mark.asyncio
-async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
+async def test_failed_and_closed_runs_keep_a_clean_baseline() -> None:
     model = _FailingModel([make_assistant_response("first answer")])
     agent = _agent(model)
     await agent.run("first")
-    baseline = agent.run_state
+    assert agent.run_state is not None
+    baseline = agent.run_state.branch()
 
     with pytest.raises(RuntimeError, match="model failed"):
         await agent.run(["second", _view_note()])
@@ -502,7 +500,8 @@ async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
     stream_model = _BlockingStreamModel([make_assistant_response("first answer")])
     stream_agent = _agent(stream_model)
     await stream_agent.run("first")
-    baseline = stream_agent.run_state
+    assert stream_agent.run_state is not None
+    baseline = stream_agent.run_state.branch()
 
     stream = await stream_agent.run_stream(["second", _view_note()])
     while not stream_model.calls:
@@ -516,7 +515,7 @@ async def test_failed_and_closed_runs_keep_clean_committed_baseline() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ephemeral_steering_input_is_not_committed() -> None:
+async def test_ephemeral_steering_input_is_not_kept() -> None:
     model = _SteeringModel(
         [_tool_round(), make_assistant_response("done")], steering=[_view_note()]
     )
@@ -535,7 +534,7 @@ async def test_ephemeral_steering_input_is_not_committed() -> None:
 
 
 @pytest.mark.asyncio
-async def test_shim_run_start_context_is_sent_once_per_run_and_not_committed() -> None:
+async def test_shim_run_start_context_is_sent_once_per_run_and_not_kept() -> None:
     model = SequenceModel(
         [_tool_round(), make_assistant_response("done"), make_assistant_response("2")]
     )

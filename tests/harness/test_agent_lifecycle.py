@@ -10,11 +10,13 @@ from agentlane.harness import (
     RunState,
     Task,
 )
-from agentlane.harness._run import RunHistoryItem, copy_run_state
-from agentlane.harness.shims import Shim
+from agentlane.harness._run import RunHistoryItem
+from agentlane.harness.shims import Shim, ShimRun
 from agentlane.messaging import AgentId, DeliveryStatus
-from agentlane.models import ModelResponse
+from agentlane.models import ModelResponse, internal_message
 from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+
+from .tools_test_utils import SequenceModel
 
 
 def make_assistant_response(content: str) -> ModelResponse:
@@ -91,8 +93,9 @@ class _HookShim(Shim):
     def name(self) -> str:
         return "hook-shim"
 
-    def runner_hooks(self) -> tuple[RunnerHooks, ...]:
-        return (self._hook,)
+    async def open_run(self, run: ShimRun) -> Shim:
+        run.add_hook(self._hook)
+        return self
 
 
 class _RecordingRunner(Runner):
@@ -113,9 +116,7 @@ class _RecordingRunner(Runner):
     ) -> RunResult:
         _ = hooks
         _ = cancellation_token
-        copied = copy_run_state(state)
-        assert copied is not None
-        self.calls.append(copied)
+        self.calls.append(state.branch())
 
         if self._block_first_turn and len(self.calls) == 1:
             self.first_turn_started.set()
@@ -129,45 +130,13 @@ class _RecordingRunner(Runner):
         state.turn_count += 1
         reply_text = f"{agent.name}:{_last_user_input(state)}"
         response = make_assistant_response(reply_text)
-        state.responses.append(response)
-        state.history.append(response)
+        state.add_response(response)
+        state.append_history_items([response])
         return RunResult(
             final_output=reply_text,
             responses=list(state.responses),
             turn_count=state.turn_count,
         )
-
-
-class _HookAwareRecordingRunner(_RecordingRunner):
-    def __init__(self) -> None:
-        super().__init__()
-        self.seen_hooks: list[RunnerHooks | None] = []
-
-    async def run(
-        self,
-        agent: Task,
-        state: RunState,
-        *,
-        hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
-        cancellation_token: CancellationToken | None = None,
-    ) -> RunResult:
-        if isinstance(hooks, Sequence):
-            raise AssertionError("Lifecycle should pass one resolved hook object.")
-        self.seen_hooks.append(hooks)
-        if hooks is not None:
-            await hooks.on_agent_start(agent, state)
-        result: RunResult | None = None
-        try:
-            result = await super().run(
-                agent,
-                state,
-                hooks=hooks,
-                cancellation_token=cancellation_token,
-            )
-            return result
-        finally:
-            if hooks is not None:
-                await hooks.on_agent_end(agent, result)
 
 
 class _TestableAgent(Agent):
@@ -262,27 +231,31 @@ def test_agent_continues_existing_run_after_idle() -> None:
         assert agent.run_state.history[0] == "first"
         assert agent.run_state.turn_count == 2
         assert first_result.run_state is not None
-        assert first_result.run_state.revision == 1
-        assert second_result.run_state is not None
-        assert second_result.run_state.revision == 2
-        assert agent.run_state.revision == 2
+        assert first_result.run_state.turn_count == 1
+        assert second_result.run_state is agent.run_state
         assert len(agent.run_state.responses) == 2
 
     asyncio.run(scenario())
 
 
-def test_agent_caches_composed_hooks_from_explicit_and_shim_sources() -> None:
+def test_agent_composes_hooks_from_explicit_and_shim_sources() -> None:
     async def scenario() -> None:
         runtime = SingleThreadedRuntimeEngine()
-        runner = _HookAwareRecordingRunner()
         events: list[tuple[str, str]] = []
+        model = SequenceModel(
+            [
+                make_assistant_response("Planner:first"),
+                make_assistant_response("Planner:second"),
+            ]
+        )
         agent_id = AgentId.from_values("assistant-agent", "session-hooks")
         Agent.bind(
             runtime,
             agent_id,
-            runner=runner,
+            runner=Runner(),
             descriptor=AgentDescriptor(
                 name="Planner",
+                model=model,
                 instructions="You plan carefully.",
                 shims=(_HookShim(_SharedRecordingHooks("shim", events)),),
             ),
@@ -301,8 +274,6 @@ def test_agent_caches_composed_hooks_from_explicit_and_shim_sources() -> None:
         second_result = _require_run_result(second.response_payload)
         assert first_result.final_output == "Planner:first"
         assert second_result.final_output == "Planner:second"
-        assert len(runner.seen_hooks) == 2
-        assert runner.seen_hooks[0] is runner.seen_hooks[1]
         assert events == [
             ("explicit-first", "agent_start"),
             ("explicit-second", "agent_start"),
@@ -400,7 +371,33 @@ def test_agent_continues_from_preloaded_run_state() -> None:
         assert len(agent.run_state.responses) == 2
         assert recovered_state.turn_count == 1
 
+        # The agent and the result hold the same frozen state, not two copies.
+        assert agent.run_state is result.run_state
+        assert agent.run_state.frozen
+
     asyncio.run(scenario())
+
+
+def test_agent_baseline_is_a_frozen_state_without_run_only_messages() -> None:
+    note = internal_message(
+        {"role": "user", "content": "The user views report.csv."},
+        origin="ui_view",
+        ephemeral=True,
+    )
+    preloaded = RunState(instructions=None, history=["before", note], responses=[])
+
+    agent = Agent.bind(
+        SingleThreadedRuntimeEngine(),
+        AgentId.from_values("assistant-agent", "session-preloaded"),
+        runner=_RecordingRunner(),
+        descriptor=AgentDescriptor(name="Preloaded"),
+        run_state=preloaded,
+    )
+
+    # The agent keeps a frozen branch. The state of the caller does not change.
+    assert agent.run_state is not None
+    assert (agent.run_state.history, agent.run_state.frozen) == (["before"], True)
+    assert (preloaded.history, preloaded.frozen) == (["before", note], False)
 
 
 def test_agent_accepts_run_state_as_runtime_input() -> None:

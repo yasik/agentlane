@@ -2,18 +2,11 @@
 
 from collections.abc import Iterable
 
-from .._tooling import filter_tools
-from ._base import (
-    BoundShim,
-    DelegatingBoundShim,
-    DelegatingShim,
-    Shim,
-    ShimBindingContext,
-)
+from ._base import Shim, ShimWrapper
 from ._types import PreparedTurn
 
 
-class LimitToolsShim(DelegatingShim):
+class LimitToolsShim(ShimWrapper):
     """Let another shim add only the named tools.
 
     `RESTRICT_TOOLS` selects from the tools of a descriptor. A shim adds its tools
@@ -23,25 +16,43 @@ class LimitToolsShim(DelegatingShim):
     Args:
         inner: Shim to limit.
         names: Names of the tools that it can add. Other names have no effect.
+
+    Raises:
+        TypeError: If `names` is a bare string or bytes instead of an iterable
+            of tool names.
     """
 
     def __init__(self, inner: Shim, names: Iterable[str]) -> None:
+        if isinstance(names, (str, bytes)):
+            raise TypeError("`names` must be an iterable of tool names, not a string.")
+
         super().__init__(inner)
         self._names = frozenset(names)
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        return _BoundLimitToolsShim(await super().bind(context), self._names)
-
-
-class _BoundLimitToolsShim(DelegatingBoundShim):
-    def __init__(self, inner: BoundShim, names: frozenset[str]) -> None:
-        super().__init__(inner)
-        self._names = names
+    @property
+    def allowed_names(self) -> frozenset[str]:
+        """Return the tool names that the wrapped shim is permitted to add."""
+        return self._names
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        # Tools that the agent has before this shim do not come from it.
-        before = turn.tools.normalized_tools if turn.tools else ()
-        await super().prepare_turn(turn)
+        with turn.limit_added_tools(self._names):
+            await super().prepare_turn(turn)
 
-        names = self._names.union(tool.name for tool in before)
-        turn.tools = filter_tools(turn.tools, names=names)
+    async def prepare_input(self, turn: PreparedTurn) -> None:
+        with turn.limit_added_tools(self._names):
+            await super().prepare_input(turn)
+
+    async def prepare_request(self, turn: PreparedTurn) -> None:
+        with turn.limit_added_tools(self._names):
+            await super().prepare_request(turn)
+
+    def for_child(
+        self,
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        return super().for_child(
+            visible_tools=visible_tools & self._names,
+            inherit_all=inherit_all,
+        )

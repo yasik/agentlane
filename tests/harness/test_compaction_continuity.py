@@ -10,10 +10,10 @@ import pytest
 
 from agentlane.harness import (
     AgentDescriptor,
+    AgentRunError,
     AgentSnapshot,
     RunHistoryItem,
     RunState,
-    Task,
 )
 from agentlane.harness.agents import DefaultAgent
 from agentlane.harness.compaction import (
@@ -30,9 +30,9 @@ from agentlane.harness.compaction import (
     is_summary_item,
     render_request_messages,
 )
-from agentlane.harness.shims import BoundShim, PreparedTurn, ShimBindingContext
-from agentlane.harness.shims._manager import BoundShimManager
+from agentlane.harness.shims import PreparedTurn, Shim, ShimRun
 from agentlane.harness.tools import HarnessToolsShim, plan_tool
+from agentlane.messaging import AgentId
 from agentlane.models import (
     MessageDict,
     ModelResponse,
@@ -44,7 +44,7 @@ from agentlane.models import (
     internal_message,
     is_internal_message,
 )
-from agentlane.runtime import CancellationToken, SingleThreadedRuntimeEngine
+from agentlane.runtime import CancellationToken
 from agentlane.tracing import Span
 
 from .tools_test_utils import (
@@ -56,10 +56,50 @@ from .tools_test_utils import (
 )
 
 
-class _ModelTask(Task):
-    def __init__(self, model: SequenceModel) -> None:
-        super().__init__(SingleThreadedRuntimeEngine())
-        self.model = model
+def _shim_run(model: SequenceModel, state: RunState) -> ShimRun:
+    return ShimRun(
+        agent_id=AgentId.from_values("compaction-continuity", "1"),
+        agent_name="compaction-continuity",
+        model=model,
+        state=state,
+    )
+
+
+async def _open_shims(shims: Sequence[Shim], run: ShimRun) -> tuple[Shim, ...]:
+    return tuple([await shim.open_run(run) for shim in shims])
+
+
+async def _prepare_and_transform(
+    shims: Sequence[Shim],
+    turn: PreparedTurn,
+    *,
+    apply: bool = False,
+) -> list[MessageDict]:
+    for shim in shims:
+        await shim.prepare_turn(turn)
+    for shim in shims:
+        await shim.prepare_request(turn)
+
+    messages = render_request_messages(turn.instructions, turn.history)
+    if turn.request_messages:
+        messages.extend(turn.request_messages)
+
+    try:
+        for shim in shims:
+            updated = await shim.transform_messages(turn, messages)
+            if updated is not None:
+                messages = updated
+        for shim in shims:
+            await shim.validate_request(turn, messages)
+    except BaseException as exc:
+        await turn.notify_prepared(messages, exc)
+        raise
+
+    if apply:
+        turn.run_state.apply(turn)
+        await turn.notify_prepared(messages, None)
+
+    return messages
 
 
 def _token_estimator(messages: Sequence[MessageDict]) -> int:
@@ -148,7 +188,7 @@ async def test_repeated_compaction_and_json_restore_keep_latest_human_request() 
             "role": "user",
             "content": f"Correction {index}: keep approval pending [t=2]",
         }
-        state.history.extend(
+        state.append_history_items(
             [
                 correction,
                 internal_message(
@@ -198,25 +238,20 @@ async def test_shared_definition_keeps_helper_assignment_separate() -> None:
 async def test_required_request_and_tail_leave_nothing_to_summarize() -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")] * 2)
     reports: list[CompactionReport] = []
-    bound = await _compaction(window=90, trigger=70, reports=reports).bind(
-        ShimBindingContext(task=_ModelTask(model))
-    )
-    manager = BoundShimManager((bound,))
     original: list[RunHistoryItem] = [
         {"role": "user", "content": "large request [t=80]"},
         {"role": "assistant", "content": "recent evidence [t=10]"},
     ]
     state = RunState(instructions="system", history=deepcopy(original), responses=[])
-    first = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, first.transient_state)
+    run = _shim_run(model, state)
+    shims = await _open_shims(
+        (_compaction(window=90, trigger=70, reports=reports),), run
+    )
 
     # Required blocks are selected first, so this attempt needs no summary call.
     for _ in range(2):
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await manager.prepare_turn(turn)
-        messages = await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
-        )
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+        messages = await _prepare_and_transform(shims, turn, apply=True)
         assert state.history == original
         assert _token_estimator(messages) == 90
 
@@ -340,7 +375,11 @@ async def test_native_steering_updates_compaction_request_only_after_delivery(
     assert result.run_state.shim_state["compaction:latest-user"] == expected
 
 
-class _InjectedContext(BoundShim):
+class _InjectedContext(Shim):
+    @property
+    def name(self) -> str:
+        return "injected-context"
+
     async def transform_messages(
         self, turn: PreparedTurn, messages: list[MessageDict]
     ) -> list[MessageDict]:
@@ -355,32 +394,28 @@ class _InjectedContext(BoundShim):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact_first", [True, False])
-async def test_final_validation_rolls_back_compaction_and_transformed_history(
+async def test_failed_final_validation_keeps_the_original_history(
     compact_first: bool,
 ) -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")])
-    task = _ModelTask(model)
     reports: list[CompactionReport] = []
-    bound = await _compaction(reports=reports).bind(ShimBindingContext(task=task))
+    compaction = _compaction(reports=reports)
     injection = _InjectedContext()
-    sessions = (bound, injection) if compact_first else (injection, bound)
-    manager = BoundShimManager(sessions)
+    definitions = (compaction, injection) if compact_first else (injection, compaction)
     state = RunState(
         instructions="full system [t=1]",
         history=["request", *_evidence()],
         responses=[],
     )
     original = deepcopy(state.history)
-    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, turn.transient_state)
-    await manager.prepare_turn(turn)
-    assert any(is_summary_item(item) for item in state.history)
+    run = _shim_run(model, state)
+    shims = await _open_shims(definitions, run)
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
 
     with pytest.raises(ContextOverflowError, match="Original history was preserved"):
-        await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
-        )
+        await _prepare_and_transform(shims, turn)
 
+    assert any(is_summary_item(item) for item in turn.history)
     assert state.history == original
     assert state.instructions == "full system [t=1]"
     assert len(model.calls) == 1
@@ -467,34 +502,35 @@ async def test_ordinary_turns_preserve_request_prefix() -> None:
 @pytest.mark.asyncio
 async def test_repeated_compactions_in_one_invocation_keep_captured_request() -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")] * 3)
-    bound = await _compaction().bind(ShimBindingContext(task=_ModelTask(model)))
-    manager = BoundShimManager((bound,))
     request = {"role": "user", "content": "Human correction [t=2]"}
     state = RunState(instructions="system", history=[request], responses=[])
-    first = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, first.transient_state)
+    run = _shim_run(model, state)
+    shims = await _open_shims((_compaction(),), run)
 
     for index in range(3):
-        state.history.extend(_evidence())
-        state.history.append(
-            internal_message(
-                {"role": "user", "content": f"Context {index}"}, origin="test"
-            )
+        state.append_history_items(_evidence())
+        state.append_history_items(
+            [
+                internal_message(
+                    {"role": "user", "content": f"Context {index}"}, origin="test"
+                )
+            ]
         )
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await manager.prepare_turn(turn)
-        messages = await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
-        )
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+        messages = await _prepare_and_transform(shims, turn, apply=True)
         assert messages.count(request) == 1
         assert sum(is_summary_item(message) for message in messages) == 1
 
     assert len(model.calls) == 3
 
 
-class _FailingContext(BoundShim):
+class _FailingContext(Shim):
     def __init__(self, *, during_prepare: bool) -> None:
         self._during_prepare = during_prepare
+
+    @property
+    def name(self) -> str:
+        return "failing-context"
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
         if self._during_prepare:
@@ -511,18 +547,15 @@ class _FailingContext(BoundShim):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("during_prepare", [True, False])
-async def test_preparation_and_transform_errors_restore_original_history(
+async def test_preparation_and_transform_errors_keep_the_original_history(
     during_prepare: bool,
 ) -> None:
-    manager = BoundShimManager((_FailingContext(during_prepare=during_prepare),))
+    shims = (_FailingContext(during_prepare=during_prepare),)
     state = RunState(instructions="system", history=["original"], responses=[])
     turn = PreparedTurn(run_state=state, tools=None, model_args=None)
 
     with pytest.raises(RuntimeError, match="failed"):
-        await manager.prepare_turn(turn)
-        await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
-        )
+        await _prepare_and_transform(shims, turn)
 
     assert state.history == ["original"]
 
@@ -544,19 +577,20 @@ async def test_default_actual_output_cap_normalizes_null_aliases(
     definition = CompactionShim(
         CompactionShimConfig(context_window=32000, default_max_tokens=8192)
     )
-    bound = await definition.bind(ShimBindingContext(task=_ModelTask(model)))
     args: dict[str, object] = {
         key: None
         for key in ("max_tokens", "max_output_tokens", "max_completion_tokens")
     }
     args[alias] = explicit
+    state = RunState(instructions="system", history=["request"], responses=[])
     turn = PreparedTurn(
-        run_state=RunState(instructions="system", history=["request"], responses=[]),
+        run_state=state,
         tools=None,
         model_args=args,
+        run=_shim_run(model, state),
     )
 
-    await bound.prepare_turn(turn)
+    await definition.prepare_turn(turn)
 
     assert turn.model_args == ({alias: explicit} if explicit else {"max_tokens": 8192})
     assert model.calls == []
@@ -571,13 +605,18 @@ async def test_malformed_output_caps_fail_before_summary(
     alias: str, value: object
 ) -> None:
     model = SequenceModel([])
-    bound = await _compaction().bind(ShimBindingContext(task=_ModelTask(model)))
+    shim = _compaction()
     state = RunState(
         instructions="system", history=["request", *_evidence()], responses=[]
     )
-    turn = PreparedTurn(run_state=state, tools=None, model_args={alias: value})
+    turn = PreparedTurn(
+        run_state=state,
+        tools=None,
+        model_args={alias: value},
+        run=_shim_run(model, state),
+    )
     with pytest.raises(ValueError, match="positive integer"):
-        await bound.prepare_turn(turn)
+        await shim.prepare_turn(turn)
     assert model.calls == []
 
 
@@ -589,8 +628,7 @@ async def test_plan_decision_precedes_summary_in_both_shim_orders(
     retain_plan_call: bool,
 ) -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")])
-    context = ShimBindingContext(task=_ModelTask(model))
-    compaction = await CompactionShim(
+    compaction = CompactionShim(
         CompactionShimConfig(context_window=100, trigger_tokens=40, on_failure="skip"),
         DefaultCompactor(
             DefaultCompactorConfig(
@@ -600,10 +638,9 @@ async def test_plan_decision_precedes_summary_in_both_shim_orders(
             )
         ),
         estimator=_token_estimator,
-    ).bind(context)
-    tools = await HarnessToolsShim((plan_tool(),)).bind(context)
-    sessions = (compaction, tools) if compact_first else (tools, compaction)
-    manager = BoundShimManager(sessions)
+    )
+    tools = HarnessToolsShim((plan_tool(),))
+    definitions = (compaction, tools) if compact_first else (tools, compaction)
     plan = {
         "explanation": None,
         "plan": [{"step": "Verify changes", "status": "in_progress"}],
@@ -630,27 +667,34 @@ async def test_plan_decision_precedes_summary_in_both_shim_orders(
         ],
     )
     state.shim_state["harness-tools:plan"] = plan
-    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, turn.transient_state)
-    await manager.prepare_turn(turn)
-    prepared_history = deepcopy(state.history)
-    messages = await manager.transform_messages(
-        turn,
-        render_request_messages(state.instructions, state.history),
-    )
+    run = _shim_run(model, state)
+    shims = await _open_shims(definitions, run)
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+    for shim in shims:
+        await shim.prepare_turn(turn)
+    for shim in shims:
+        await shim.prepare_request(turn)
+    prepared_history = deepcopy(turn.history)
+    messages = render_request_messages(turn.instructions, turn.history)
+    for shim in shims:
+        updated = await shim.transform_messages(turn, messages)
+        if updated is not None:
+            messages = updated
+    for shim in shims:
+        await shim.validate_request(turn, messages)
 
     assert len(model.calls) == 1
-    assert state.history == prepared_history
+    assert turn.history == prepared_history
     projections = [
         item
-        for item in state.history
+        for item in turn.history
         if is_internal_message(item, origin="agentlane.compaction.context")
     ]
     assert len(projections) == (0 if retain_plan_call else 1)
     assert "Verify changes" in str(messages)
-    assert (call in state.history) == retain_plan_call
+    assert (call in turn.history) == retain_plan_call
     if projections:
-        assert state.history.index(projections[0]) < len(state.history) - 1
+        assert turn.history.index(projections[0]) < len(turn.history) - 1
 
 
 @pytest.mark.asyncio
@@ -659,7 +703,6 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
     retain_latest: bool,
 ) -> None:
     model = SequenceModel([make_assistant_response("summary [t=1]")] * 2)
-    context = ShimBindingContext(task=_ModelTask(model))
     history: list[RunHistoryItem] = [*_evidence()]
     for call_id, status in (
         ("first-a", "pending"),
@@ -704,7 +747,7 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
             context=view.default.context,
         )
 
-    compaction = await CompactionShim(
+    compaction = CompactionShim(
         CompactionShimConfig(context_window=100, trigger_tokens=40, on_failure="skip"),
         DefaultCompactor(
             DefaultCompactorConfig(
@@ -713,40 +756,36 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
             selector=select,
         ),
         estimator=_token_estimator,
-    ).bind(context)
-    tools = await HarnessToolsShim((plan_tool(),)).bind(context)
-    manager = BoundShimManager((tools, compaction))
+    )
+    tools = HarnessToolsShim((plan_tool(),))
     state = RunState(instructions="system", history=history, responses=[])
     state.shim_state["harness-tools:plan"] = {
         "explanation": None,
         "plan": [{"step": "Verify changes", "status": "pending"}],
     }
-    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, turn.transient_state)
+    run = _shim_run(model, state)
+    shims = await _open_shims((tools, compaction), run)
 
     # The second attempt must not promote the surviving first A over the later B.
     for attempt in range(2):
-        turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-        await manager.prepare_turn(turn)
-        await manager.transform_messages(
-            turn, render_request_messages(state.instructions, state.history)
-        )
+        turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
+        await _prepare_and_transform(shims, turn, apply=True)
 
         projections = [
             message
-            for message in render_request_messages(None, state.history)
+            for message in render_request_messages(None, turn.history)
             if is_internal_message(message, origin="agentlane.compaction.context")
         ]
         assert len(model.calls) == attempt + 1
         assert len(projections) == (0 if retain_latest else 1)
         assert any(
             isinstance(item, dict) and item.get("tool_call_id") == "b"
-            for item in state.history
+            for item in turn.history
         )
         assert (
             any(
                 isinstance(item, dict) and item.get("tool_call_id") == "last-a"
-                for item in state.history
+                for item in turn.history
             )
             == retain_latest
         )
@@ -756,7 +795,7 @@ async def test_ranked_plan_history_keeps_current_state_across_repeated_compactio
                 projections[0]["content"]
             )
 
-        state.history.extend(_evidence())
+        state.append_history_items(_evidence())
 
 
 @pytest.mark.asyncio
@@ -805,8 +844,7 @@ async def test_run_cancellation_interrupts_compaction_observer(streaming: bool) 
         async with asyncio.timeout(5):
             await entered.wait()
             token.cancel()
-            expected_error = asyncio.CancelledError if streaming else RuntimeError
-            with pytest.raises(expected_error, match=None if streaming else "canceled"):
+            with pytest.raises(AgentRunError, match="canceled"):
                 await running
     finally:
         running.cancel()
@@ -827,11 +865,15 @@ async def test_selector_cancellation_rolls_back_owner_preparation() -> None:
         del request
         raise asyncio.CancelledError()
 
-    class Owner(BoundShim):
+    class Owner(Shim):
+        @property
+        def name(self) -> str:
+            return "owner"
+
         async def prepare_turn(self, turn: PreparedTurn) -> None:
             turn.append_history_item({"role": "assistant", "content": "prepared"})
 
-    bound = await CompactionShim(
+    compaction = CompactionShim(
         CompactionShimConfig(context_window=100, trigger_tokens=40),
         DefaultCompactor(
             DefaultCompactorConfig(
@@ -840,16 +882,16 @@ async def test_selector_cancellation_rolls_back_owner_preparation() -> None:
             selector=cancel,
         ),
         estimator=_token_estimator,
-    ).bind(ShimBindingContext(task=_ModelTask(model)))
-    manager = BoundShimManager((bound, Owner()))
+    )
     state = RunState(
         instructions="system", history=["request", *_evidence()], responses=[]
     )
     original = deepcopy(state.history)
-    turn = PreparedTurn(run_state=state, tools=None, model_args=None)
-    await manager.on_run_start(state, turn.transient_state)
+    run = _shim_run(model, state)
+    shims = await _open_shims((compaction, Owner()), run)
+    turn = PreparedTurn(run_state=state, tools=None, model_args=None, run=run)
 
     with pytest.raises(asyncio.CancelledError):
-        await manager.prepare_turn(turn)
+        await _prepare_and_transform(shims, turn)
     assert state.history == original
     assert model.calls == []

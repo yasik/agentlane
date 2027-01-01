@@ -52,13 +52,11 @@ async def test_server_error_is_visible_in_actual_model_message(limit: int) -> No
             is_error=is_error,
         )
 
-        messages.append(
-            await ToolExecutor().execute(
-                tool_calls=[call],
-                tools=Tools(tools=[native_tool(server, remote_tool, dispatch)]),
-                on_tool_end=on_tool_end,
-            )
+        executor = ToolExecutor(on_tool_end=on_tool_end)
+        await executor.execute(
+            [call], tools=Tools(tools=[native_tool(server, remote_tool, dispatch)])
         )
+        messages.append(executor.take_results())
 
     assert outcomes == [True, False]
     assert messages[0] != messages[1]

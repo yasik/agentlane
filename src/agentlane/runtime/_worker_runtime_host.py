@@ -84,9 +84,28 @@ def _new_subscription_map() -> dict[str, Subscription]:
 class _PendingRpcSession:
     """In-flight direct message tracked by the host."""
 
+    message_id: str
     target_worker_id: str | None
     correlation_id: str | None
     future: asyncio.Future[JsonObject]
+
+    def resolve(self, outcome: JsonObject) -> None:
+        """Give the outcome to the sender, unless the session already has one."""
+        # Shutdown or worker eviction may have resolved the session already.
+        if not self.future.done():
+            self.future.set_result(outcome)
+
+    def fail(self, *, status: DeliveryStatus, message: str, retryable: bool) -> None:
+        """Give a failed outcome to the sender, unless the session already has one."""
+        self.resolve(
+            _failed_outcome_json(
+                status=status,
+                message_id=self.message_id,
+                correlation_id=self.correlation_id,
+                message=message,
+                retryable=retryable,
+            )
+        )
 
 
 @dataclass(slots=True)
@@ -101,7 +120,28 @@ class _WorkerRecord:
     subscriptions: dict[str, Subscription] = field(
         default_factory=_new_subscription_map
     )
-    failed_health_checks: int = 0
+    _failed_health_checks: int = field(default=0, init=False)
+
+    def advertise(
+        self,
+        agent_types: set[AgentType],
+        subscriptions: tuple[Subscription, ...],
+    ) -> None:
+        """Replace the full catalog snapshot of this worker."""
+        self.agent_types = agent_types
+        self.subscriptions = {
+            subscription.id: subscription for subscription in subscriptions
+        }
+
+    def pass_health_check(self) -> None:
+        """Start the count of failures again after a good response."""
+        self._failed_health_checks = 0
+
+    def fail_health_check(self) -> int:
+        """Record one failure and return the number of failures in sequence."""
+        self._failed_health_checks += 1
+
+        return self._failed_health_checks
 
 
 class WorkerAgentRuntimeHost:
@@ -180,20 +220,13 @@ class WorkerAgentRuntimeHost:
             self._health_task = None
 
         async with self._lock:
-            for message_id, session in list(self._pending_sessions.items()):
-                if session.future.done():
-                    continue
-
-                # Resolve every in-flight RPC before tearing down worker channels so
-                # callers never observe a hung session after host shutdown begins.
-                session.future.set_result(
-                    _failed_outcome_json(
-                        status=DeliveryStatus.CANCELED,
-                        message_id=message_id,
-                        correlation_id=session.correlation_id,
-                        message="Distributed runtime host stopped before RPC completion.",
-                        retryable=True,
-                    )
+            # Resolve every in-flight RPC before tearing down worker channels so
+            # callers never observe a hung session after host shutdown begins.
+            for session in self._pending_sessions.values():
+                session.fail(
+                    status=DeliveryStatus.CANCELED,
+                    message="Distributed runtime host stopped before RPC completion.",
+                    retryable=True,
                 )
 
             worker_records = list(self._workers.values())
@@ -294,28 +327,15 @@ class WorkerAgentRuntimeHost:
                         ),
                     }
 
-            for agent_type in record.agent_types:
-                current_owner = self._owners_by_agent_type.get(agent_type)
-                if current_owner == worker_id:
-                    del self._owners_by_agent_type[agent_type]
+            # Remove the previous snapshot first, so that no stale claim or
+            # subscription survives a worker catalog update.
+            self._release_catalog(record)
+            record.advertise(agent_types, subscriptions)
 
-            record.agent_types = set(agent_types)
             # Ownership is exclusive per agent type, so the new snapshot
             # replaces the worker's previous claim set atomically under the lock.
-            for agent_type in record.agent_types:
+            for agent_type in agent_types:
                 self._owners_by_agent_type[agent_type] = worker_id
-
-            for subscription in record.subscriptions.values():
-                try:
-                    self._routing.remove_subscription(subscription.id)
-                except LookupError:
-                    continue
-
-            # Publish routing also uses full replacement so stale subscriptions do
-            # not survive a worker catalog update.
-            record.subscriptions = {
-                subscription.id: subscription for subscription in subscriptions
-            }
             for subscription in subscriptions:
                 self._routing.add_subscription(subscription)
 
@@ -350,19 +370,18 @@ class WorkerAgentRuntimeHost:
 
         recipient = wire_envelope.recipient
         message_id = wire_envelope.message_id
-        session_future: asyncio.Future[JsonObject] = (
-            asyncio.get_running_loop().create_future()
-        )
 
         async with self._lock:
             target_worker_id = self._owners_by_agent_type.get(recipient.type)
             # Record the session before the outbound worker call so shutdown and
             # worker-health transitions can still resolve the RPC consistently.
-            self._pending_sessions[message_id] = _PendingRpcSession(
+            session = _PendingRpcSession(
+                message_id=message_id,
                 target_worker_id=target_worker_id,
                 correlation_id=wire_envelope.correlation_id,
-                future=session_future,
+                future=asyncio.get_running_loop().create_future(),
             )
+            self._pending_sessions[message_id] = session
             target_record = (
                 self._workers.get(target_worker_id)
                 if target_worker_id is not None
@@ -370,17 +389,12 @@ class WorkerAgentRuntimeHost:
             )
 
         if target_record is None:
-            session_future.set_result(
-                _failed_outcome_json(
-                    status=DeliveryStatus.UNDELIVERABLE,
-                    message_id=message_id,
-                    correlation_id=wire_envelope.correlation_id,
-                    message=(
-                        f"No worker is registered for agent type "
-                        f"'{recipient.type.value}'."
-                    ),
-                    retryable=False,
-                )
+            session.fail(
+                status=DeliveryStatus.UNDELIVERABLE,
+                message=(
+                    f"No worker is registered for agent type '{recipient.type.value}'."
+                ),
+                retryable=False,
             )
         else:
             try:
@@ -394,19 +408,16 @@ class WorkerAgentRuntimeHost:
                 )
             except (TimeoutError, grpc_aio.AioRpcError) as exc:
                 await self._mark_worker_unhealthy(target_record.worker_id)
-                outcome = _failed_outcome_json(
+                session.fail(
                     status=DeliveryStatus.TIMEOUT,
-                    message_id=message_id,
-                    correlation_id=wire_envelope.correlation_id,
                     message=f"Distributed RPC failed before completion: {exc}",
                     retryable=True,
                 )
-            # Shutdown or worker eviction may have resolved the session already.
-            if not session_future.done():
-                session_future.set_result(outcome)
+            else:
+                session.resolve(outcome)
 
         try:
-            return await session_future
+            return await session.future
         finally:
             async with self._lock:
                 self._pending_sessions.pop(message_id, None)
@@ -553,7 +564,7 @@ class WorkerAgentRuntimeHost:
         async with self._lock:
             refreshed = self._workers.get(worker_id)
             if refreshed is not None:
-                refreshed.failed_health_checks = 0
+                refreshed.pass_health_check()
 
     async def _mark_worker_unhealthy(self, worker_id: str) -> None:
         """Advance health-failure tracking and remove the worker if needed."""
@@ -561,12 +572,12 @@ class WorkerAgentRuntimeHost:
             record = self._workers.get(worker_id)
             if record is None:
                 return
-            record.failed_health_checks += 1
+
             # Require repeated failures before eviction so one transient transport
             # blip does not immediately reshuffle ownership.
-            should_remove = (
-                record.failed_health_checks >= self._health_check_failure_threshold
-            )
+            failures = record.fail_health_check()
+            should_remove = failures >= self._health_check_failure_threshold
+
         if should_remove:
             await self._remove_worker(worker_id)
 
@@ -577,40 +588,34 @@ class WorkerAgentRuntimeHost:
             if record is None:
                 return
 
-            for agent_type in record.agent_types:
-                current_owner = self._owners_by_agent_type.get(agent_type)
-                if current_owner == worker_id:
-                    del self._owners_by_agent_type[agent_type]
-
-            for subscription in record.subscriptions.values():
-                try:
-                    self._routing.remove_subscription(subscription.id)
-                except LookupError:
-                    continue
-
+            self._release_catalog(record)
             affected_sessions = [
-                (message_id, session)
-                for message_id, session in self._pending_sessions.items()
+                session
+                for session in self._pending_sessions.values()
                 if session.target_worker_id == worker_id
             ]
 
-        for message_id, session in affected_sessions:
-            if session.future.done():
-                continue
-
-            # Resolve outside the lock so callback chains on the session future do
-            # not run while host state is still being mutated.
-            session.future.set_result(
-                _failed_outcome_json(
-                    status=DeliveryStatus.UNDELIVERABLE,
-                    message_id=message_id,
-                    correlation_id=session.correlation_id,
-                    message=(
-                        f"Worker '{worker_id}' became unavailable before "
-                        "RPC completion."
-                    ),
-                    retryable=True,
-                )
+        # Resolve outside the lock so callback chains on the session future do
+        # not run while host state is still being mutated.
+        for session in affected_sessions:
+            session.fail(
+                status=DeliveryStatus.UNDELIVERABLE,
+                message=(
+                    f"Worker '{worker_id}' became unavailable before RPC completion."
+                ),
+                retryable=True,
             )
 
         await record.channel.close()
+
+    def _release_catalog(self, record: _WorkerRecord) -> None:
+        """Remove the agent types and subscriptions of one worker from routing."""
+        for agent_type in record.agent_types:
+            if self._owners_by_agent_type.get(agent_type) == record.worker_id:
+                del self._owners_by_agent_type[agent_type]
+
+        for subscription in record.subscriptions.values():
+            try:
+                self._routing.remove_subscription(subscription.id)
+            except LookupError:
+                continue

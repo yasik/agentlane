@@ -66,7 +66,8 @@ class RuntimeEngine(Engine, abc.ABC):
 
     The base class owns the public contract (`send_message`, `publish_message`,
     registration, subscriptions) and delegates execution details to subclasses via
-    runtime hooks (`_start_runtime`, `_submit`, `_stop_runtime`).
+    runtime hooks (`_start_runtime`, `_stop_runtime`, `_stop_when_idle_runtime`,
+    `_submit`, `_cancel_delivery`).
 
     Concrete runtimes differ in *where/how* tasks execute, while all share:
 
@@ -198,6 +199,10 @@ class RuntimeEngine(Engine, abc.ABC):
         Subclasses implement how tasks are queued/executed, but must preserve
         delivery semantics expected by the shared messaging APIs.
         """
+
+    @abc.abstractmethod
+    async def _cancel_delivery(self, task: DeliveryTask) -> None:
+        """Stop one submitted delivery and wait for the cleanup of its handler."""
 
     def register_factory(
         self,
@@ -599,7 +604,8 @@ class RuntimeEngine(Engine, abc.ABC):
         task = DeliveryTask(
             envelope=envelope,
             recipient=recipient,
-            cancellation_token=cancellation_token,
+            # The end of this delivery must not cancel other work of the caller.
+            cancellation_token=cancellation_token.child(),
             response_future=future,
         )
         try:
@@ -612,7 +618,13 @@ class RuntimeEngine(Engine, abc.ABC):
                 message=str(exc),
                 retryable=False,
             )
-        return cast(DeliveryOutcome, await future)
+
+        try:
+            return cast(DeliveryOutcome, await future)
+        except asyncio.CancelledError:
+            # No one can use the outcome now, so the handler must not continue.
+            await self._cancel_delivery(task)
+            raise
 
     async def _submit_publish_task(
         self,
@@ -627,7 +639,7 @@ class RuntimeEngine(Engine, abc.ABC):
             DeliveryTask(
                 envelope=envelope,
                 recipient=recipient,
-                cancellation_token=cancellation_token,
+                cancellation_token=cancellation_token.child(),
                 response_future=None,
             )
         )
@@ -713,7 +725,7 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         # Any task not yet dispatched is canceled eagerly during shutdown.
         queued_tasks = await self._scheduler.drain()
         for task in queued_tasks:
-            self._cancel_task(task=task, message=_QUEUED_CANCELED)
+            task.cancel(_QUEUED_CANCELED)
 
     async def _stop_when_idle_runtime(self) -> None:
         """Wait for scheduler idle, then perform eager stop cleanup."""
@@ -724,6 +736,22 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
         """Queue one task into scheduler for eventual dispatch."""
         await self._scheduler.enqueue(task)
 
+    async def _cancel_delivery(self, task: DeliveryTask) -> None:
+        """Stop one delivery; the dispatch loop skips it if it did not start yet."""
+        for dispatch, inflight in self._inflight.items():
+            if inflight is not task:
+                continue
+
+            # One token can stop the sender and this handler at the same time. A
+            # second cancellation would then interrupt the cleanup of the handler.
+            is_stopping = task.cancellation_token.is_cancelled and dispatch.cancelling()
+            if not is_stopping:
+                task.cancellation_token.cancel()
+                dispatch.cancel()
+
+            await asyncio.wait((dispatch,))
+            return
+
     async def _run_dispatch_loop(self) -> None:
         """Take deliveries from the scheduler and start each in its own task."""
         while True:
@@ -731,6 +759,13 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
             if self._slots is not None:
                 await self._slots.acquire()
             task = await self._scheduler.pop_next()
+
+            # The caller stopped waiting before its delivery started.
+            if task.response_future is not None and task.response_future.done():
+                if self._slots is not None:
+                    self._slots.release()
+                await self._scheduler.mark_done(task.recipient)
+                continue
 
             # A handler can cancel its own task. A separate task records the
             # result, so the recipient is always released.
@@ -754,14 +789,10 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
                 raise asyncio.CancelledError
 
             # RPC path: complete awaiting caller with terminal delivery outcome.
-            if task.response_future is not None and not task.response_future.done():
-                task.response_future.set_result(outcome)
+            task.resolve(outcome)
         except asyncio.CancelledError:
-            self._cancel_task(
-                task=task,
-                message=(
-                    _IN_FLIGHT_CANCELED if self._is_stopping else _DELIVERY_CANCELED
-                ),
+            task.cancel(
+                _IN_FLIGHT_CANCELED if self._is_stopping else _DELIVERY_CANCELED
             )
         finally:
             del self._inflight[dispatch]
@@ -770,21 +801,3 @@ class SingleThreadedRuntimeEngine(RuntimeEngine):
 
             # Every popped task must decrement pending count exactly once.
             await self._scheduler.mark_done(task.recipient)
-
-    def _cancel_task(self, task: DeliveryTask, message: str) -> None:
-        """Request cancellation and resolve pending response future if present."""
-        # Token cancellation lets cooperative handlers terminate quickly.
-        task.cancellation_token.cancel()
-        if task.response_future is None or task.response_future.done():
-            return
-
-        # Normalize cancellation into DeliveryOutcome so callers get a terminal result.
-        task.response_future.set_result(
-            DeliveryOutcome.failed(
-                status=DeliveryStatus.CANCELED,
-                message_id=task.envelope.message_id,
-                correlation_id=task.envelope.correlation_id,
-                message=message,
-                retryable=True,
-            )
-        )

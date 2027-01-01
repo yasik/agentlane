@@ -11,7 +11,7 @@ from typing import Any, Literal, cast
 import pytest
 from mcp import types
 
-from agentlane.harness import RunState, Task
+from agentlane.harness import RunState
 from agentlane.harness.mcp import (
     MCPAuthorizationContext,
     MCPClientLimits,
@@ -22,16 +22,14 @@ from agentlane.harness.mcp import (
     MCPToolsShim,
 )
 from agentlane.harness.mcp import (
-    _client as mcp_client,  # pyright: ignore[reportPrivateUsage]
+    _shim as mcp_shim,  # pyright: ignore[reportPrivateUsage]
 )
 from agentlane.harness.mcp._connection import MCPConnection
-from agentlane.harness.mcp._shim import (
-    _BoundMCPToolsShim,  # pyright: ignore[reportPrivateUsage]
-)
-from agentlane.harness.shims import ShimBindingContext
-from agentlane.models.run import RunContext
-from agentlane.runtime import SingleThreadedRuntimeEngine
+from agentlane.harness.mcp._shim import _MCPRun  # pyright: ignore[reportPrivateUsage]
+from agentlane.harness.shims import ShimRun
+from agentlane.messaging import AgentId
 
+from ..tools_test_utils import SequenceModel
 from .helpers import acquire_lease
 
 
@@ -78,16 +76,14 @@ def fixture_shutdown_peer(monkeypatch: pytest.MonkeyPatch) -> _ShutdownPeer:
         name = connection.server.name
         peer.connections[name] = connection
         peer.closing[name] = asyncio.Event()
-        connection.client = _ShutdownClient()
         if peer.startup == "ready":
-            connection.ready.set_result(None)
+            connection.become_ready(_ShutdownClient(), None)
         elif peer.startup == "failed":
-            connection.failed = True
-            connection.ready.set_exception(peer.startup_error)
-            connection.ready.exception()
+            connection.fail()
+            connection.fail_startup(peer.startup_error)
         peer.opened.set()
         try:
-            await connection.stop_event.wait()
+            await connection._stop_event.wait()  # pyright: ignore[reportPrivateUsage]
         finally:
             peer.closing[name].set()
             try:
@@ -96,10 +92,8 @@ def fixture_shutdown_peer(monkeypatch: pytest.MonkeyPatch) -> _ShutdownPeer:
             except asyncio.CancelledError:
                 peer.cleanup_cancelled = True
                 raise
-            finally:
-                connection.closing = True
 
-    monkeypatch.setattr(mcp_client, "_run_connection", run_connection)
+    monkeypatch.setattr(MCPConnection, "run", run_connection)
     return peer
 
 
@@ -107,29 +101,37 @@ def _server(name: str = "slow") -> MCPServer:
     return MCPServer(name=name, transport=MCPStdioTransport(command="fixture"))
 
 
+def _shim_run() -> ShimRun:
+    return ShimRun(
+        agent_id=AgentId.from_values("mcp-test", "1"),
+        agent_name="mcp-test",
+        model=SequenceModel([]),
+        state=RunState(instructions=None, history=[], responses=[]),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owns_manager", [False, True])
 async def test_run_cleanup_bounds_failed_owners_and_starts_other_cleanup(
-    shutdown_peer: _ShutdownPeer, owns_manager: bool
+    shutdown_peer: _ShutdownPeer, owns_manager: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = MCPClientManager(MCPClientLimits(shutdown_timeout_seconds=0.02))
-    bound = cast(
-        _BoundMCPToolsShim,
-        await MCPToolsShim(
-            servers=(_server(), _server("fast")), client_manager=manager
-        ).bind(ShimBindingContext(task=Task(engine=SingleThreadedRuntimeEngine()))),
-    )
-    bound.owns_manager = owns_manager
-    context = RunContext[object](context=None)
+    # The shim creates its own manager, so give it one with a short deadline.
+    monkeypatch.setattr(mcp_shim, "MCPClientManager", lambda: manager)
     cleanup: asyncio.Task[None] | None = None
+    bound: _MCPRun | None = None
     try:
-        await bound.on_run_start(
-            RunState(instructions=None, history=[], responses=[]), context
+        bound = cast(
+            _MCPRun,
+            await MCPToolsShim(
+                servers=(_server(), _server("fast")),
+                client_manager=None if owns_manager else manager,
+            ).open_run(_shim_run()),
         )
         for connection in shutdown_peer.connections.values():
-            connection.failed = True
+            connection.fail()
 
-        cleanup = asyncio.create_task(bound.on_run_end(None, context))
+        cleanup = asyncio.create_task(bound.on_run_end(None))
         with pytest.raises(BaseExceptionGroup) as caught:
             await asyncio.wait_for(cleanup, timeout=0.5)
         assert all(
@@ -147,7 +149,7 @@ async def test_run_cleanup_bounds_failed_owners_and_starts_other_cleanup(
         assert bound.sources == ()
         assert bound.tools == ()
         if not owns_manager:
-            await bound.on_run_end(None, context)
+            await bound.on_run_end(None)
     finally:
         shutdown_peer.cleanup_gate.set()
         if cleanup is not None:
@@ -155,7 +157,8 @@ async def test_run_cleanup_bounds_failed_owners_and_starts_other_cleanup(
         await asyncio.wait_for(manager.aclose(), timeout=1)
     assert slow_owner.done()
     assert not shutdown_peer.cleanup_cancelled
-    await bound.on_run_end(None, context)
+    assert bound is not None
+    await bound.on_run_end(None)
 
 
 @pytest.mark.asyncio
@@ -163,19 +166,15 @@ async def test_shared_cleanup_releases_other_leases_before_slow_release_finishes
     shutdown_peer: _ShutdownPeer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager = MCPClientManager()
-    bound = cast(
-        _BoundMCPToolsShim,
-        await MCPToolsShim(
-            servers=(_server(), _server("fast")), client_manager=manager
-        ).bind(ShimBindingContext(task=Task(engine=SingleThreadedRuntimeEngine()))),
-    )
-    context = RunContext[object](context=None)
     release_started = asyncio.Event()
     release_gate = asyncio.Event()
     cleanup: asyncio.Task[None] | None = None
     try:
-        await bound.on_run_start(
-            RunState(instructions=None, history=[], responses=[]), context
+        bound = cast(
+            _MCPRun,
+            await MCPToolsShim(
+                servers=(_server(), _server("fast")), client_manager=manager
+            ).open_run(_shim_run()),
         )
         slow, fast = (source.lease for source in bound.sources)
         assert slow is not None and fast is not None
@@ -187,7 +186,7 @@ async def test_shared_cleanup_releases_other_leases_before_slow_release_finishes
             await release_slow()
 
         monkeypatch.setattr(slow, "release", gated_release)
-        cleanup = asyncio.create_task(bound.on_run_end(None, context))
+        cleanup = asyncio.create_task(bound.on_run_end(None))
         await asyncio.wait_for(release_started.wait(), timeout=1)
         async with asyncio.timeout(1):
             while fast._entry.leases:  # pyright: ignore[reportPrivateUsage]
@@ -212,7 +211,7 @@ async def test_failed_lease_release_timeout_is_idempotent_and_preserves_cleanup(
             manager, _server(), MCPAuthorizationContext(key="u")
         )
         entry = lease._entry  # pyright: ignore[reportPrivateUsage]
-        shutdown_peer.connections["slow"].failed = True
+        shutdown_peer.connections["slow"].fail()
         for _ in range(2):
             with pytest.raises(MCPShutdownTimeoutError):
                 await asyncio.wait_for(lease.release(), timeout=0.5)
@@ -232,38 +231,33 @@ async def test_cancelled_run_cleanup_starts_every_shared_lease_release(
     shutdown_peer: _ShutdownPeer,
 ) -> None:
     manager = MCPClientManager()
-    bound = cast(
-        _BoundMCPToolsShim,
-        await MCPToolsShim(
-            servers=(_server(), _server("fast")), client_manager=manager
-        ).bind(ShimBindingContext(task=Task(engine=SingleThreadedRuntimeEngine()))),
-    )
-    context = RunContext[object](context=None)
-
-    async def cancel_at_cleanup_start() -> None:
-        cleanup = asyncio.current_task()
-        assert cleanup is not None
-        asyncio.get_running_loop().call_soon(cleanup.cancel)
-        await bound.on_run_end(None, context)
 
     try:
-        await bound.on_run_start(
-            RunState(instructions=None, history=[], responses=[]), context
+        bound = cast(
+            _MCPRun,
+            await MCPToolsShim(
+                servers=(_server(), _server("fast")), client_manager=manager
+            ).open_run(_shim_run()),
         )
+
+        async def cancel_at_cleanup_start() -> None:
+            cleanup = asyncio.current_task()
+            assert cleanup is not None
+            asyncio.get_running_loop().call_soon(cleanup.cancel)
+            await bound.on_run_end(None)
+
         leases = tuple(source.lease for source in bound.sources)
-        with pytest.raises(BaseExceptionGroup) as caught:
+        with pytest.raises(asyncio.CancelledError):
             await asyncio.create_task(cancel_at_cleanup_start())
-        assert len(caught.value.exceptions) == 1
-        assert isinstance(caught.value.exceptions[0], asyncio.CancelledError)
         assert bound.sources == ()
         for lease in leases:
             assert lease is not None
-            task = lease._release_task  # pyright: ignore[reportPrivateUsage]
             async with asyncio.timeout(0.5):
-                while task is None:
+                while not lease._released:  # pyright: ignore[reportPrivateUsage]
                     await asyncio.sleep(0)
-                    task = lease._release_task  # pyright: ignore[reportPrivateUsage]
-            await asyncio.wait_for(task, timeout=0.5)
+            task = lease._release_task  # pyright: ignore[reportPrivateUsage]
+            if task is not None:
+                await asyncio.wait_for(task, timeout=0.5)
             assert lease._released  # pyright: ignore[reportPrivateUsage]
             assert lease._entry.leases == 0  # pyright: ignore[reportPrivateUsage]
         assert not manager.closed
@@ -321,7 +315,7 @@ async def test_cancelled_release_observes_its_background_timeout(
         lease = await acquire_lease(
             manager, _server(), MCPAuthorizationContext(key="u")
         )
-        shutdown_peer.connections["slow"].failed = True
+        shutdown_peer.connections["slow"].fail()
         releasing = asyncio.create_task(lease.release())
         await asyncio.wait_for(shutdown_peer.closing["slow"].wait(), timeout=1)
         releasing.cancel()

@@ -2,24 +2,17 @@
 
 import asyncio
 import time
-from dataclasses import dataclass
-from functools import partial
 
 import structlog
 from pydantic import BaseModel
 
 from agentlane.models import Tool
-from agentlane.models.run import RunContext
+from agentlane.util import gather_or_cancel
 
-from .._run import RunResult, RunState
+from .._cancellation import raise_cleanup_errors
+from .._run import RunResult
 from ..filesystem import FilePathResolver, FileWriter, normalize_relative_path
-from ..shims import (
-    BoundShim,
-    PreparedTurn,
-    Shim,
-    ShimBindingContext,
-    ToolSourceBinding,
-)
+from ..shims import PreparedTurn, Shim, ShimRun
 from ._client import MCPClientLease, MCPClientManager
 from ._errors import MCPDiscoveryError
 from ._output import validate_result_storage
@@ -28,43 +21,144 @@ from ._types import MCPAuthorizationContext, MCPServer
 logger = structlog.get_logger(__name__)
 
 
-@dataclass(slots=True)
 class _SourceState:
     """Keep retry and ownership state even before the first successful lease."""
 
-    server: MCPServer
-    lease: MCPClientLease | None = None
-    tools: tuple[Tool[BaseModel, object], ...] = ()
-    failures: int = 0
-    retry_at: float | None = 0.0
+    __slots__ = ("_failures", "_lease", "_retry_at", "_server", "_tools")
 
+    def __init__(self, server: MCPServer) -> None:
+        self._server = server
+        self._lease: MCPClientLease | None = None
+        self._tools: tuple[Tool[BaseModel, object], ...] = ()
+        self._failures = 0
+        self._retry_at: float | None = 0.0
 
-@dataclass(slots=True)
-class _BoundMCPToolsShim(BoundShim):
-    source: object
-    servers: tuple[MCPServer, ...]
-    authorization_context: MCPAuthorizationContext
-    manager: MCPClientManager
-    owns_manager: bool
-    max_concurrent_discoveries: int = 8
-    result_writer: FileWriter | None = None
-    result_directory: str | None = None
-    inherited_names: frozenset[str] | None = None
-    sources: tuple[_SourceState, ...] = ()
-    tools: tuple[Tool[BaseModel, object], ...] = ()
+    @property
+    def server(self) -> MCPServer:
+        """Configured MCP server for this source."""
+        return self._server
 
-    async def on_run_start(
+    @property
+    def lease(self) -> MCPClientLease | None:
+        """Lease of this source, after the first successful connection."""
+        return self._lease
+
+    @property
+    def tools(self) -> tuple[Tool[BaseModel, object], ...]:
+        """Tools of the last refresh, or none if that refresh failed."""
+        return self._tools
+
+    @property
+    def is_due(self) -> bool:
+        """Whether the backoff after a failure permits a refresh now."""
+        return self._retry_at is not None and time.monotonic() >= self._retry_at
+
+    async def refresh(
         self,
-        state: RunState,
-        transient_state: RunContext[object],
+        manager: MCPClientManager,
+        authorization_context: MCPAuthorizationContext,
+        *,
+        result_writer: FileWriter | None,
+        result_directory: str | None,
     ) -> None:
-        del state, transient_state
-        self.sources = tuple(_SourceState(server) for server in self.servers)
-        self.tools = ()
-        if self.owns_manager and self.manager.closed:
-            self.manager = MCPClientManager()
+        """Load the current tools; only a required source raises its failure."""
         try:
-            self.tools = await self._refresh_tools()
+            if self._lease is None:
+                self._lease = (
+                    await manager._acquire(  # pyright: ignore[reportPrivateUsage]
+                        self._server, authorization_context
+                    )
+                )
+            self._tools = await self._lease.tools(
+                result_writer=result_writer, result_directory=result_directory
+            )
+        except Exception as exc:
+            self._tools = ()
+            if self._server.required:
+                raise
+
+            # Wait longer after each failure that a later attempt can recover.
+            retryable = (
+                exc.retryable
+                if isinstance(exc, MCPDiscoveryError)
+                else isinstance(exc, (TimeoutError, ConnectionError))
+            )
+            self._failures += 1
+            self._retry_at = (
+                time.monotonic() + min(2 ** min(self._failures - 1, 5), 30)
+                if retryable
+                else None
+            )
+            logger.warning(
+                "mcp_optional_source_unavailable",
+                server=self._server.name,
+                retryable=retryable,
+            )
+        else:
+            self._failures = 0
+            self._retry_at = 0.0
+
+
+class _MCPRun(Shim):
+    """Per-run MCP discovery session managing leases and tool refreshes."""
+
+    __slots__ = (
+        "_allowed_names",
+        "_authorization_context",
+        "_manager",
+        "_max_concurrent_discoveries",
+        "_owns_manager",
+        "_result_directory",
+        "_result_writer",
+        "_servers",
+        "_sources",
+        "_tools",
+    )
+
+    def __init__(
+        self,
+        *,
+        servers: tuple[MCPServer, ...],
+        authorization_context: MCPAuthorizationContext,
+        manager: MCPClientManager,
+        owns_manager: bool,
+        max_concurrent_discoveries: int = 8,
+        result_writer: FileWriter | None = None,
+        result_directory: str | None = None,
+        allowed_names: frozenset[str] | None = None,
+    ) -> None:
+        self._servers = servers
+        self._authorization_context = authorization_context
+        self._manager = manager
+        self._owns_manager = owns_manager
+        self._max_concurrent_discoveries = max_concurrent_discoveries
+        self._result_writer = result_writer
+        self._result_directory = result_directory
+        self._allowed_names = allowed_names
+        self._sources: tuple[_SourceState, ...] = tuple(
+            _SourceState(server) for server in servers
+        )
+        self._tools: tuple[Tool[BaseModel, object], ...] = ()
+
+    @property
+    def name(self) -> str:
+        """Return the stable shim name (`"mcp-tools"`)."""
+        return "mcp-tools"
+
+    @property
+    def sources(self) -> tuple[_SourceState, ...]:
+        """Active per-server discovery states for the current run."""
+        return self._sources
+
+    @property
+    def tools(self) -> tuple[Tool[BaseModel, object], ...]:
+        """Most recently published native tools across all configured servers."""
+        return self._tools
+
+    async def start(self) -> None:
+        """Run initial discovery, releasing partial resources on any failure."""
+        try:
+            self._tools = await self._refresh_tools()
         except BaseException as exc:
             try:
                 await self._release_resources()
@@ -74,27 +168,18 @@ class _BoundMCPToolsShim(BoundShim):
 
     async def _refresh_tools(self) -> tuple[Tool[BaseModel, object], ...]:
         """Refresh sources with bounded concurrency and publish one snapshot."""
-        semaphore = asyncio.Semaphore(self.max_concurrent_discoveries)
-        refreshes = tuple(
-            asyncio.create_task(self._refresh_source(source, semaphore))
-            for source in self.sources
+        semaphore = asyncio.Semaphore(self._max_concurrent_discoveries)
+        await gather_or_cancel(
+            self._refresh_source(source, semaphore) for source in self._sources
         )
-        try:
-            await asyncio.gather(*refreshes)
-        except BaseException:
-            # A required failure must not wait for all queued server batches.
-            # Drain canceled work before run cleanup releases acquired leases.
-            for refresh in refreshes:
-                refresh.cancel()
-            await asyncio.gather(*refreshes, return_exceptions=True)
-            raise
+
         native_tools: list[Tool[BaseModel, object]] = []
         visible_names: set[str] = set()
-        for source in self.sources:
+        for source in self._sources:
             for tool in source.tools:
                 if (
-                    self.inherited_names is not None
-                    and tool.name not in self.inherited_names
+                    self._allowed_names is not None
+                    and tool.name not in self._allowed_names
                 ):
                     continue
                 if tool.name in visible_names:
@@ -103,89 +188,69 @@ class _BoundMCPToolsShim(BoundShim):
                     )
                 visible_names.add(tool.name)
                 native_tools.append(tool)
+
         return tuple(native_tools)
 
     async def _refresh_source(
         self, source: _SourceState, semaphore: asyncio.Semaphore
     ) -> None:
-        if source.retry_at is None or time.monotonic() < source.retry_at:
+        if not source.is_due:
             return
+
         async with semaphore:
-            try:
-                if source.lease is None:
-                    source.lease = await self.manager._acquire(  # pyright: ignore[reportPrivateUsage]
-                        source.server, self.authorization_context
-                    )
-                source.tools = await source.lease.tools(
-                    result_writer=self.result_writer,
-                    result_directory=self.result_directory,
-                )
-            except Exception as exc:
-                source.tools = ()
-                if source.server.required:
-                    raise
-                retryable = (
-                    exc.retryable
-                    if isinstance(exc, MCPDiscoveryError)
-                    else isinstance(exc, (TimeoutError, ConnectionError))
-                )
-                source.failures += 1
-                source.retry_at = (
-                    time.monotonic() + min(2 ** min(source.failures - 1, 5), 30)
-                    if retryable
-                    else None
-                )
-                logger.warning(
-                    "mcp_optional_source_unavailable",
-                    server=source.server.name,
-                    retryable=retryable,
-                )
-            else:
-                source.failures = 0
-                source.retry_at = 0.0
+            await source.refresh(
+                self._manager,
+                self._authorization_context,
+                result_writer=self._result_writer,
+                result_directory=self._result_directory,
+            )
 
     async def prepare_turn(self, turn: PreparedTurn) -> None:
-        self.tools = await self._refresh_tools()
-        turn.add_tools(self.tools, require_unique_names=True)
+        self._tools = await self._refresh_tools()
+        turn.add_tools(self._tools, require_unique_names=True)
 
-    def inherit_tools(
-        self, names: frozenset[str]
-    ) -> tuple[ToolSourceBinding, ...] | None:
-        allowed_names = names.intersection(tool.name for tool in self.tools)
-        if not allowed_names:
-            return ()
-        bind = partial(
-            _bind_mcp_tools,
-            source=self.source,
-            servers=tuple(
-                source.server
-                for source in self.sources
-                if any(tool.name in allowed_names for tool in source.tools)
-            ),
-            authorization_context=self.authorization_context,
-            client_manager=None if self.owns_manager else self.manager,
-            inherited_names=allowed_names,
-            max_concurrent_discoveries=self.max_concurrent_discoveries,
-            result_writer=self.result_writer,
-            result_directory=self.result_directory,
-        )
-        return (ToolSourceBinding(source=self.source, bind=bind),)
-
-    async def on_run_end(
+    def for_child(
         self,
-        result: RunResult | None,
-        transient_state: RunContext[object],
-    ) -> None:
-        del result, transient_state
+        *,
+        visible_tools: frozenset[str],
+        inherit_all: bool,
+    ) -> Shim | None:
+        """Return a restricted child `MCPToolsShim` for the permitted visible tools."""
+        del inherit_all
+        allowed_names = visible_tools.intersection(tool.name for tool in self._tools)
+        if not allowed_names:
+            return None
+
+        servers = tuple(
+            source.server
+            for source in self._sources
+            if any(tool.name in allowed_names for tool in source.tools)
+        )
+        if not servers:
+            return None
+
+        return MCPToolsShim(
+            servers=servers,
+            authorization_context=self._authorization_context,
+            client_manager=None if self._owns_manager else self._manager,
+            max_concurrent_discoveries=self._max_concurrent_discoveries,
+            result_writer=self._result_writer,
+            result_directory=self._result_directory,
+            _allowed_names=allowed_names,
+        )
+
+    async def on_run_end(self, result: RunResult | None) -> None:
+        del result
         await self._release_resources()
 
     async def _release_resources(self) -> None:
-        sources, self.sources = self.sources, ()
-        self.tools = ()
+        sources, self._sources = self._sources, ()
+        self._tools = ()
         errors: list[BaseException] = []
-        if self.owns_manager:
+
+        if self._owns_manager:
             try:
-                await self.manager.aclose()
+                await self._manager.aclose()
             except BaseException as exc:
                 errors.append(exc)
         else:
@@ -208,8 +273,9 @@ class _BoundMCPToolsShim(BoundShim):
                 errors.extend(
                     result for result in results if isinstance(result, BaseException)
                 )
+
         if errors:
-            raise BaseExceptionGroup("MCP resource cleanup failed.", errors)
+            raise_cleanup_errors("MCP resource cleanup failed.", errors)
 
 
 class MCPToolsShim(Shim):
@@ -224,11 +290,25 @@ class MCPToolsShim(Shim):
         max_concurrent_discoveries: int = 8,
         result_writer: FileWriter | None = None,
         result_directory: str | None = None,
+        _allowed_names: frozenset[str] | None = None,
     ) -> None:
+        """Initialize one MCP tools shim for a tuple of servers.
+
+        Args:
+            servers: One or more configured MCP servers to discover.
+            authorization_context: Optional caller identity isolating pooled
+                connections. Defaults to key `"anonymous"`.
+            client_manager: Optional shared pool manager; when omitted, each
+                run owns a private manager.
+            max_concurrent_discoveries: Maximum simultaneous server refreshes.
+            result_writer: Optional file writer for saving oversized outputs.
+            result_directory: Optional directory paired with `result_writer`.
+        """
         if not servers:
             raise ValueError("MCPToolsShim requires at least one server.")
+
         if (
-            isinstance(max_concurrent_discoveries, bool)
+            type(max_concurrent_discoveries) is not int
             or max_concurrent_discoveries < 1
         ):
             raise ValueError("max_concurrent_discoveries must be a positive integer.")
@@ -254,51 +334,30 @@ class MCPToolsShim(Shim):
         self._max_concurrent_discoveries = max_concurrent_discoveries
         self._result_writer = result_writer
         self._result_directory = result_directory
+        self._allowed_names = _allowed_names
 
     @property
     def name(self) -> str:
+        """Return the stable shim name (`"mcp-tools"`)."""
         return "mcp-tools"
 
-    async def bind(self, context: ShimBindingContext) -> BoundShim:
-        for binding in context.tool_source_bindings:
-            if binding.source is self:
-                return await binding.bind(context)
-        if context.tool_source_bindings:
-            return BoundShim()
-        return await _bind_mcp_tools(
-            context,
-            source=self,
+    async def open_run(self, run: ShimRun) -> Shim:
+        """Start a fresh per-run MCP discovery session."""
+        del run
+        session = _MCPRun(
             servers=self._servers,
             authorization_context=self._authorization_context,
-            client_manager=self._client_manager,
+            manager=(
+                self._client_manager
+                if self._client_manager is not None
+                else MCPClientManager()
+            ),
+            owns_manager=self._client_manager is None,
             max_concurrent_discoveries=self._max_concurrent_discoveries,
             result_writer=self._result_writer,
             result_directory=self._result_directory,
+            allowed_names=self._allowed_names,
         )
+        await session.start()
 
-
-async def _bind_mcp_tools(
-    context: ShimBindingContext,
-    *,
-    source: object,
-    servers: tuple[MCPServer, ...],
-    authorization_context: MCPAuthorizationContext,
-    client_manager: MCPClientManager | None,
-    max_concurrent_discoveries: int,
-    result_writer: FileWriter | None = None,
-    result_directory: str | None = None,
-    inherited_names: frozenset[str] | None = None,
-) -> BoundShim:
-    """Create a fresh source session with its complete inheritance limits."""
-    del context
-    return _BoundMCPToolsShim(
-        source=source,
-        servers=servers,
-        authorization_context=authorization_context,
-        manager=client_manager if client_manager is not None else MCPClientManager(),
-        owns_manager=client_manager is None,
-        max_concurrent_discoveries=max_concurrent_discoveries,
-        result_writer=result_writer,
-        result_directory=result_directory,
-        inherited_names=inherited_names,
-    )
+        return session

@@ -117,10 +117,8 @@ def _execute_echo(tracing: ModelTracing) -> None:
 
     async def _run() -> None:
         with trace("tool_tracing_test"):
-            await ToolExecutor().execute(
-                tool_calls=[_echo_call()],
-                tools=Tools(tools=[_echo_tool()]),
-                tracing=tracing,
+            await ToolExecutor(tracing=tracing).execute(
+                [_echo_call()], tools=Tools(tools=[_echo_tool()])
             )
 
     asyncio.run(_run())
@@ -202,10 +200,8 @@ def test_contained_exception_is_recorded_within_data_policy(
 
     async def _run() -> None:
         with trace("tool_tracing_test"):
-            await ToolExecutor().execute(
-                tool_calls=[_echo_call()],
-                tools=Tools(tools=[echo]),
-                tracing=tracing,
+            await ToolExecutor(tracing=tracing).execute(
+                [_echo_call()], tools=Tools(tools=[echo])
             )
 
     asyncio.run(_run())

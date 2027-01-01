@@ -93,7 +93,6 @@ def make_run_result(model_response: ModelResponse) -> RunResult:
         ],
         responses=[model_response],
         turn_count=1,
-        revision=2,
     )
     state.shim_state["progress"] = {"items": list(range(1000)), "note": "x" * 6000}
     return RunResult(

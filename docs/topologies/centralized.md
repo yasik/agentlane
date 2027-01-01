@@ -118,10 +118,11 @@ A topology does not retry model calls. The OpenAI and LiteLLM clients retry fail
 requests, and `max_retries` in their `Config` sets the total number of attempts. A
 WebSocket connection or your own `Model` must handle its own errors.
 
-If the coordinator fails, `run` raises a `RuntimeError`, and the helpers stop. To keep
-the partial work of an agent, implement the `on_agent_error` hook. In a hook,
-`task.parent_task_id` is `None` for the coordinator. For the error text that the
-coordinator gets, see
+If the coordinator fails, `run` raises an `AgentRunError`, and the helpers stop. The
+error keeps the conversation of the coordinator, and you can continue it. See
+[Failed runs](../harness/default-agents.md#failed-runs). To keep the partial work of a
+helper, implement the `on_agent_error` hook. In a hook, `task.parent_task_id` is `None`
+for the coordinator. For the error text that the coordinator gets, see
 [Failed helper runs](../harness/tools/agent.md#failed-helper-runs).
 
 ## Continue the work
@@ -150,8 +151,8 @@ The coordinator saves its conversation after each completed `run`. Helpers are
 temporary, so their conversations are not saved. For a different storage, such as a
 database, implement a [`StateStore`](../harness/default-agents.md#persistent-state-path).
 
-After a timeout, an error, or a crash, the coordinator does not keep its interrupted
-task, so give that task to `run` again. A saved conversation includes the instructions
+After a timeout or a crash, the coordinator does not keep its interrupted task, so give
+that task to `run` again. A saved conversation includes the instructions
 of the agent. If you change them, use a new store.
 
 ## Stream the events
@@ -164,12 +165,10 @@ from agentlane.harness.agents import DefaultAgent
 
 async def follow(agent: DefaultAgent) -> object:
     stream = await agent.run_events("Check the proposed fix again.")
-    try:
+    async with stream:
         async for event in stream:
             print(event.kind)
         result = await stream.result()
-    finally:
-        await stream.aclose()
 
     return result.final_output
 ```

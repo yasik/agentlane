@@ -6,7 +6,7 @@ from ._snapshot import AgentSnapshot
 
 
 class StateStore(ABC):
-    """Store committed snapshots for one persistent agent."""
+    """Store the snapshot of one persistent agent."""
 
     @abstractmethod
     def load(self) -> AgentSnapshot | None:

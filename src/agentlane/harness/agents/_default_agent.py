@@ -6,8 +6,8 @@ branch execution on top of the runtime-facing harness ``Agent``.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
-from dataclasses import replace
+from collections.abc import AsyncIterator, Generator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 from uuid import uuid4
@@ -22,17 +22,21 @@ from agentlane.runtime import (
 )
 
 from .._agent import Agent as RuntimeAgent
-from .._cancellation import cancel_task_callback, cancellation_relay_task
+from .._errors import AgentRunError
 from .._events import RunEventStream
 from .._hooks import RunnerHooks
 from .._json_file_state_store import JsonFileStateStore
 from .._lifecycle import AgentDescriptor
-from .._run import RunInput, RunResult, RunState, copy_run_state, durable_run_state
+from .._run import (
+    RunFailure,
+    RunInput,
+    RunResult,
+    RunState,
+)
 from .._runner import Runner
 from .._snapshot import AgentSnapshot
 from .._state_store import StateStore
 from .._stream import RunStream
-from .._stream_base import close_stream_callback
 from ._base import AgentBase
 from .definitions import (
     AgentFileError,
@@ -149,12 +153,20 @@ class DefaultAgent(AgentBase):
             if restored_snapshot is not None
             else agent_id or _default_agent_id(self._descriptor)
         )
-        # A baseline never holds ephemeral context. Snapshots are already clean.
-        self._run_state: RunState | None = None
+
+        # A baseline is a frozen state, so it holds no ephemeral context. A
+        # state that is not frozen stays with the caller, unchanged.
         if restored_snapshot is not None:
-            self._run_state = restored_snapshot.to_run_state()
-        elif run_state is not None:
-            self._run_state = durable_run_state(run_state)
+            run_state = restored_snapshot.to_run_state()
+        self._run_state: RunState | None = (
+            run_state.as_frozen() if run_state is not None else None
+        )
+
+        # The revision belongs to the saved conversation, not to the run state. A
+        # state store uses it to reject a save over the work of another agent.
+        self._revision = (
+            restored_snapshot.revision if restored_snapshot is not None else 0
+        )
 
         # The agent persists one resumable state value and one stable runtime
         # identity locally. Concurrent ``run(...)`` calls on the same agent
@@ -226,7 +238,7 @@ class DefaultAgent(AgentBase):
         )
 
         if model is not None:
-            descriptor = replace(descriptor, model=model)
+            descriptor = descriptor.with_model(model)
 
         if descriptor.model is None:
             raise AgentFileError(
@@ -257,14 +269,19 @@ class DefaultAgent(AgentBase):
 
     @property
     def run_state(self) -> RunState | None:
-        """Return a defensive copy of the latest persisted run state."""
-        return copy_run_state(self._run_state)
+        """Return the frozen state of the last successful run.
+
+        The state is the object that the agent keeps, not a copy. It does not
+        change: a later run keeps a new state. To continue the conversation in
+        another place, pass it as run input or call `branch()`.
+        """
+        return self._run_state
 
     def snapshot(self) -> AgentSnapshot | None:
-        """Return the latest committed state as a portable snapshot.
+        """Return the state of the last successful run as a portable snapshot.
 
         An agent with no completed run has no state to snapshot. While a run is
-        active, this returns the prior committed baseline rather than the
+        active, this returns the prior baseline rather than the
         private working state. Snapshots never contain ephemeral messages.
         """
         if self._run_state is None:
@@ -272,6 +289,7 @@ class DefaultAgent(AgentBase):
         return AgentSnapshot.capture(
             agent_id=self._agent_id,
             run_state=self._run_state,
+            revision=self._revision,
         )
 
     async def run(
@@ -290,17 +308,21 @@ class DefaultAgent(AgentBase):
 
         Returns:
             RunResult: Final result from the low-level harness run.
+
+        Raises:
+            AgentRunError: If the run fails, if `cancellation_token` cancels it, or
+                if the agent cannot save the conversation.
         """
         async with self._run_lock:
             effective_runner = self._resolved_runner()
-            run_input, initial_state = self._prepare_primary_run(input)
+            initial_state = self._baseline_for(input)
 
             if self._runtime is None:
                 async with single_threaded_runtime() as runtime:
                     result = await self._run_once(
                         runtime=runtime,
                         runner=effective_runner,
-                        input=run_input,
+                        input=input,
                         initial_state=initial_state,
                         agent_id=self._agent_id,
                         cancellation_token=cancellation_token,
@@ -310,7 +332,7 @@ class DefaultAgent(AgentBase):
                     result = await self._run_once(
                         runtime=runtime,
                         runner=effective_runner,
-                        input=run_input,
+                        input=input,
                         initial_state=initial_state,
                         agent_id=self._agent_id,
                         cancellation_token=cancellation_token,
@@ -327,7 +349,7 @@ class DefaultAgent(AgentBase):
     ) -> RunResult:
         """Run one branch without mutating the agent's persisted main state.
 
-        This method snapshots the current persisted baseline, if any, runs the
+        This method starts from the baseline, if any, runs the
         branch under a fresh runtime agent id, and returns the branch result
         without storing it back onto internal run state.
 
@@ -339,6 +361,9 @@ class DefaultAgent(AgentBase):
 
         Returns:
             RunResult: Final result for the forked branch run.
+
+        Raises:
+            AgentRunError: If the run fails or `cancellation_token` cancels it.
         """
         async with self._run_lock:
             # Wait for any active primary run to commit its latest baseline,
@@ -346,9 +371,7 @@ class DefaultAgent(AgentBase):
             # released before the branch executes because forked runs do not
             # write back into the agent's primary conversation line.
             effective_runner = self._resolved_runner()
-            initial_state = (
-                None if isinstance(input, RunState) else copy_run_state(self._run_state)
-            )
+            initial_state = self._baseline_for(input)
 
         fork_agent_id = _fork_agent_id(self._agent_id)
 
@@ -387,10 +410,8 @@ class DefaultAgent(AgentBase):
             raise RuntimeError("Cannot reset while a primary run is active.")
 
         if self._state_store is not None:
-            expected_revision = (
-                self._run_state.revision if self._run_state is not None else None
-            )
-            self._state_store.delete(expected_revision=expected_revision)
+            self._state_store.delete(expected_revision=self._stored_revision())
+
         self._run_state = None
 
     async def run_stream(
@@ -400,14 +421,9 @@ class DefaultAgent(AgentBase):
         cancellation_token: CancellationToken | None = None,
     ) -> RunStream:
         """Execute one primary-line run with live model streaming."""
-        stream_token = CancellationToken()
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=stream_token,
-        )
+        # The end of the stream must not cancel other work of the caller.
+        stream_token = (cancellation_token or CancellationToken()).child()
         stream = RunStream(on_close=stream_token.cancel)
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         stream_task = asyncio.create_task(
             self._run_stream_task(
@@ -418,7 +434,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.bind_task(stream_task)
         return stream
 
     async def run_events(
@@ -429,14 +445,9 @@ class DefaultAgent(AgentBase):
         cancellation_token: CancellationToken | None = None,
     ) -> RunEventStream:
         """Execute one primary-line run with high-level run events."""
-        stream_token = CancellationToken()
-        relay_task = cancellation_relay_task(
-            source=cancellation_token,
-            target=stream_token,
-        )
+        # The end of the stream must not cancel other work of the caller.
+        stream_token = (cancellation_token or CancellationToken()).child()
         stream = RunEventStream(on_close=stream_token.cancel)
-        if relay_task is not None:
-            stream.add_cleanup(cancel_task_callback(relay_task))
 
         stream_task = asyncio.create_task(
             self._run_events_task(
@@ -448,7 +459,7 @@ class DefaultAgent(AgentBase):
         )
         self._primary_stream_tasks.add(stream_task)
         stream_task.add_done_callback(self._primary_stream_tasks.discard)
-        stream.add_cleanup(cancel_task_callback(stream_task))
+        stream.bind_task(stream_task)
         return stream
 
     def _resolved_runner(self) -> Runner:
@@ -481,18 +492,24 @@ class DefaultAgent(AgentBase):
             recipient=agent_id,
             cancellation_token=cancellation_token,
         )
-        result = _require_run_result(outcome)
-        if result.run_state is not None:
-            return result
 
-        # Custom runners may omit ``run_state`` on the returned result even
-        # though the low-level lifecycle still persisted the completed state.
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
+        # The outcome has only the text of an error. The agent has the error itself.
+        if outcome.status != DeliveryStatus.DELIVERED:
+            failure = runtime_agent.run_failure
+            if failure is None:
+                # The runtime did not start the run, or it did not return the result.
+                state = runtime_agent.run_state
+                if state is None or state is initial_state:
+                    state = RunState.for_input(
+                        initial_state,
+                        input,
+                        initial_instructions=self._descriptor.instructions,
+                    )
+                failure = RunFailure(error=_delivery_error(outcome), state=state)
+
+            raise _agent_run_error(failure) from failure.error
+
+        return _require_run_result(outcome)
 
     async def _run_stream_task(
         self,
@@ -505,14 +522,14 @@ class DefaultAgent(AgentBase):
         try:
             async with self._run_lock:
                 effective_runner = self._resolved_runner()
-                run_input, initial_state = self._prepare_primary_run(input)
+                initial_state = self._baseline_for(input)
 
                 if self._runtime is None:
                     async with single_threaded_runtime() as runtime:
                         result = await self._run_stream_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -523,7 +540,7 @@ class DefaultAgent(AgentBase):
                         result = await self._run_stream_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -551,14 +568,14 @@ class DefaultAgent(AgentBase):
         try:
             async with self._run_lock:
                 effective_runner = self._resolved_runner()
-                run_input, initial_state = self._prepare_primary_run(input)
+                initial_state = self._baseline_for(input)
 
                 if self._runtime is None:
                     async with single_threaded_runtime() as runtime:
                         result = await self._run_events_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -570,7 +587,7 @@ class DefaultAgent(AgentBase):
                         result = await self._run_events_once(
                             runtime=runtime,
                             runner=effective_runner,
-                            input=run_input,
+                            input=input,
                             initial_state=initial_state,
                             agent_id=self._agent_id,
                             stream=stream,
@@ -612,64 +629,47 @@ class DefaultAgent(AgentBase):
             cancellation_token=cancellation_token,
         )
 
-        # Forward controls and closure to the active runtime stream.
-        stream.bind_steering(low_level_stream.steer)
-        stream.add_cleanup(close_stream_callback(low_level_stream))
-
-        try:
-            async for event in low_level_stream:
-                stream.emit(event)
-
-            result = await low_level_stream.result()
-        finally:
-            await low_level_stream.aclose()
-
-        # Keep a handoff's final state; otherwise use the local runtime state.
-        if result.run_state is not None:
-            return result
-
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
+        with _raise_agent_run_error(low_level_stream):
+            return await stream.relay(low_level_stream)
 
     def _commit_run_state(self, run_state: RunState | None) -> None:
-        """Keep and, when configured, durably save one committed state."""
-        committed_state = copy_run_state(run_state)
-        if self._state_store is None or committed_state is None:
-            self._run_state = committed_state
-            return
+        """Keep and, when configured, durably save the state of one finished run."""
+        revision = self._revision + 1
 
-        snapshot = AgentSnapshot.capture(
-            agent_id=self._agent_id,
-            run_state=committed_state,
-        )
-        expected_revision = (
-            self._run_state.revision if self._run_state is not None else None
-        )
-        self._state_store.save(
-            snapshot,
-            expected_revision=expected_revision,
-        )
-        self._run_state = committed_state
+        # A runtime that rebuilds the result from its wire format returns a state
+        # that is not frozen.
+        if run_state is not None:
+            run_state = run_state.as_frozen()
 
-    def _prepare_primary_run(
-        self,
-        run_input: RunInput,
-    ) -> tuple[RunInput, RunState | None]:
-        """Prepare one primary input against the durable revision baseline."""
-        if not isinstance(run_input, RunState):
-            return run_input, self._run_state
-        if self._state_store is None or self._run_state is None:
-            return run_input, None
+        if self._state_store is not None and run_state is not None:
+            try:
+                snapshot = AgentSnapshot.capture(
+                    agent_id=self._agent_id, run_state=run_state, revision=revision
+                )
+                self._state_store.save(
+                    snapshot, expected_revision=self._stored_revision()
+                )
+            except Exception as exc:
+                # The run is complete, so the caller must not lose its conversation.
+                raise AgentRunError(
+                    f"DefaultAgent could not save the conversation: {exc}",
+                    cause=exc,
+                    state=run_state,
+                ) from exc
 
-        # Use the persisted revision when a resumed run later saves its state.
-        resumed_state = copy_run_state(run_input)
-        resumed_state.revision = self._run_state.revision
+        self._run_state = run_state
+        self._revision = revision
 
-        return resumed_state, None
+    def _stored_revision(self) -> int | None:
+        """Return the revision that the state store must have before a change."""
+        return self._revision if self._run_state is not None else None
+
+    def _baseline_for(self, run_input: RunInput) -> RunState | None:
+        """Return the conversation that this input continues.
+
+        A `RunState` input brings its own conversation, so it has no baseline.
+        """
+        return None if isinstance(run_input, RunState) else self._run_state
 
     async def _run_events_once(
         self,
@@ -698,28 +698,8 @@ class DefaultAgent(AgentBase):
             cancellation_token=cancellation_token,
         )
 
-        # Forward controls and closure to the active runtime stream.
-        stream.bind_steering(low_level_stream.steer)
-        stream.add_cleanup(close_stream_callback(low_level_stream))
-
-        try:
-            async for event in low_level_stream:
-                stream.emit(event)
-
-            result = await low_level_stream.result()
-        finally:
-            await low_level_stream.aclose()
-
-        # Keep a handoff's final state; otherwise use the local runtime state.
-        if result.run_state is not None:
-            return result
-
-        return RunResult(
-            final_output=result.final_output,
-            responses=list(result.responses),
-            turn_count=result.turn_count,
-            run_state=runtime_agent.run_state,
-        )
+        with _raise_agent_run_error(low_level_stream):
+            return await stream.relay(low_level_stream)
 
 
 def _coerce_subagents(
@@ -776,18 +756,45 @@ def _fork_agent_id(agent_id: AgentId) -> AgentId:
     )
 
 
-def _require_run_result(outcome: DeliveryOutcome) -> RunResult:
-    """Return the delivered run result or raise a useful runtime error."""
-    if outcome.status != DeliveryStatus.DELIVERED:
-        if outcome.error is None:
-            detail = "missing runtime error details"
-        else:
-            detail = outcome.error.message
-        raise RuntimeError(
-            "DefaultAgent run failed with delivery status "
-            f"`{outcome.status.value}`: {detail}"
-        )
+def _delivery_error(outcome: DeliveryOutcome) -> BaseException:
+    """Return the error of an input that did not reach the agent."""
+    if outcome.status == DeliveryStatus.CANCELED:
+        return asyncio.CancelledError()
 
+    return RuntimeError(
+        outcome.error.message if outcome.error else outcome.status.value
+    )
+
+
+def _agent_run_error(failure: RunFailure) -> AgentRunError:
+    """Describe the failure of one run."""
+    detail = str(failure.error) or type(failure.error).__name__
+    if isinstance(failure.error, asyncio.CancelledError):
+        detail = "the run was canceled"
+
+    return AgentRunError(
+        f"DefaultAgent run failed: {detail}", cause=failure.error, state=failure.state
+    )
+
+
+@contextmanager
+def _raise_agent_run_error(
+    source: RuntimeAgent | RunStream | RunEventStream,
+) -> Generator[None]:
+    """Raise the failure of one streamed run as an `AgentRunError`."""
+    try:
+        yield
+    except (Exception, asyncio.CancelledError):
+        # Without a failure, the caller closed the stream before the run.
+        failure = source.run_failure
+        if failure is None:
+            raise
+
+        raise _agent_run_error(failure) from failure.error
+
+
+def _require_run_result(outcome: DeliveryOutcome) -> RunResult:
+    """Return the run result of a delivered input."""
     if not isinstance(outcome.response_payload, RunResult):
         raise TypeError(
             "Expected the harness runtime delivery to return a `RunResult` "

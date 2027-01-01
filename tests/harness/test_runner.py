@@ -27,6 +27,7 @@ from agentlane.harness._handoff import (
     delegated_result_text,
     normalize_delegation_tool_name,
 )
+from agentlane.harness.agents import DefaultAgent
 from agentlane.messaging import AgentId, DeliveryOutcome, DeliveryStatus, MessageId
 from agentlane.models import (
     MessageDict,
@@ -623,6 +624,46 @@ def test_runner_records_each_model_round_under_the_agent_span(streaming: bool) -
     )
     assert first_tool.parent_id == first_model.span_id
     assert next_tool.parent_id == next_model.span_id
+
+
+def test_call_of_a_helper_agent_has_a_tool_span() -> None:
+    async def scenario() -> None:
+        helper = AgentDescriptor(
+            name="helper",
+            model=_SequenceModel(
+                [make_assistant_response("found")], tracing=ModelTracing.ENABLED
+            ),
+        )
+        call = _make_tool_call(tool_id="call_1", name="helper", arguments="{}")
+        agent = DefaultAgent(
+            descriptor=AgentDescriptor(
+                name="caller",
+                model=_SequenceModel(
+                    [
+                        make_assistant_response(None, tool_calls=[call]),
+                        make_assistant_response("done"),
+                    ],
+                    tracing=ModelTracing.ENABLED,
+                ),
+                tools=Tools(tools=[helper.as_tool()]),
+            )
+        )
+        with trace("helper"):
+            await agent.run("work")
+
+    recorder = _CollectingTracingProcessor()
+    provider = DefaultTraceProvider()
+    provider.register_processor(recorder)
+    set_trace_provider(provider)
+    try:
+        asyncio.run(scenario())
+    finally:
+        set_trace_provider(DefaultTraceProvider())
+
+    [call_span] = [span for span in recorder.spans if span.span_data.type == "function"]
+
+    assert call_span.span_data.tool_call_id == "call_1"
+    assert call_span.span_data.output == "found"
 
 
 def test_runner_tool_spans_absent_when_model_tracing_disabled() -> None:
@@ -1511,6 +1552,60 @@ def test_agent_tool_resolution_supports_restrict_and_add() -> None:
     assert _tool_names(restricted_class_tools) == ["third", "child"]
 
 
+def test_agent_child_inherits_tools_and_settings_but_no_handoffs() -> None:
+    parent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="Parent",
+            tools=Tools(tools=[_named_tool("read")], parallel_tool_calls=True),
+            handoffs=(AgentDescriptor(name="Returns"),),
+            default_handoff=DefaultHandoff(),
+        ),
+    )
+
+    child = parent.bind_child(
+        AgentId.from_values("child", "one"),
+        AgentDescriptor(name="Child"),
+        visible_tools=cast(Tools, parent.tools),
+        hooks=RunnerHooks(),
+    )
+
+    assert _tool_names(parent.tools) == ["read", "returns", "handoff"]
+    assert _tool_names(child.tools) == ["read"]
+    assert child.tools is not None
+    assert child.tools.parallel_tool_calls
+    assert child.parent_task_id == parent.id
+
+
+def test_child_keeps_its_tool_settings_when_the_parent_has_only_handoffs() -> None:
+    parent = Agent(
+        SingleThreadedRuntimeEngine(),
+        Runner(),
+        descriptor=AgentDescriptor(
+            name="Parent", tools=None, default_handoff=DefaultHandoff()
+        ),
+    )
+    child_id = AgentId.from_values("child", "one")
+    own_tools = Tools(tools=[_named_tool("read")], tool_choice="required")
+
+    child = parent.bind_child(
+        child_id,
+        AgentDescriptor(name="Child", tools=INHERIT_TOOLS.with_tools(own_tools)),
+        visible_tools=cast(Tools, parent.tools),
+        hooks=RunnerHooks(),
+    )
+    child_without_tools = parent.bind_child(
+        child_id,
+        AgentDescriptor(name="Child"),
+        visible_tools=cast(Tools, parent.tools),
+        hooks=RunnerHooks(),
+    )
+
+    assert child.tools == own_tools
+    assert child_without_tools.tools is None
+
+
 def test_agent_exposes_predefined_handoffs_as_declarative_tools() -> None:
     runtime = SingleThreadedRuntimeEngine()
     runner = Runner()
@@ -1584,6 +1679,9 @@ def test_runner_transfers_handoff_to_specialist_and_returns_child_result() -> No
 
         result = await runner.run(agent, state)
 
+        # The result of the parent holds the state of the parent run, which has the
+        # conversation of the child. The frozen state of the child stays with it.
+        assert result.run_state is state
         assert result.final_output == "refund approved"
         assert len(result.responses) == 2
         assert result.turn_count == 2
@@ -2098,7 +2196,7 @@ def test_runner_rejects_mixed_handoff_and_other_tool_calls() -> None:
 
         with pytest.raises(
             ModelBehaviorError,
-            match="First-class handoff must be the only tool call in the turn.",
+            match="First-class handoff must be the only open tool call.",
         ):
             await runner.run(agent, state)
 
@@ -2220,9 +2318,8 @@ def test_runner_run_exposes_live_run_state_to_tool_handler() -> None:
         assert len(seen) == 1
         context = seen[0]
         assert context.run_state is not None
-        # run_id is the documented str(task_id); the view confirms it.
+        assert context.run_state is state
         assert context.run_id == str(agent.task_id)
-        assert context.run_state.task_id == context.run_id
         assert context.run_state.active_skill_names == ("alpha", "beta")
         assert context.run_state.shim_state.get("skills:active-skill-names") == [
             "alpha",
@@ -2269,10 +2366,41 @@ def test_runner_run_stream_exposes_live_run_state_to_tool_handler() -> None:
         context = seen[0]
         assert context.run_state is not None
         assert context.run_id == str(agent.task_id)
-        assert context.run_state.task_id == context.run_id
         assert context.run_state.active_skill_names == ("alpha", "beta")
 
     asyncio.run(scenario())
+
+
+@pytest.mark.asyncio
+async def test_handoff_keeps_the_result_of_a_custom_runner() -> None:
+    class CachedResult(RunResult):
+        def __init__(self, answer: str) -> None:
+            super().__init__(final_output=answer, responses=[], turn_count=7)
+            self.source = "cache"
+
+    class CachingRunner(Runner):
+        async def run(self, agent: Agent, state: RunState, **options: Any) -> RunResult:
+            if agent.name == "specialist":
+                return CachedResult("cached")
+            return await super().run(agent, state, **options)
+
+    call = _make_tool_call(tool_id="call-1", name="specialist", arguments="{}")
+    model = _SequenceModel([make_assistant_response(content=None, tool_calls=[call])])
+    agent = DefaultAgent(
+        descriptor=AgentDescriptor(
+            name="Manager",
+            model=model,
+            handoffs=(AgentDescriptor(name="specialist"),),
+        ),
+        runner=CachingRunner(),
+    )
+
+    result = await agent.run("go")
+
+    assert isinstance(result, CachedResult)
+    assert (result.final_output, result.turn_count) == ("cached", 7)
+    assert result.source == "cache"
+    assert result.run_state is agent.run_state
 
 
 def test_handoff_inherits_resolved_parent_model() -> None:

@@ -1,6 +1,7 @@
 """Native SPACE command records."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +25,10 @@ class CommandIdentity:
     idempotency_key: str
     process_id: str | None = None
     session_id: str | None = None
+
+    def accepted(self, *, process_id: str | None, session_id: str | None) -> Self:
+        """Return the identity with the IDs that the server gave to the command."""
+        return replace(self, process_id=process_id, session_id=session_id)
 
 
 class AttachInfo(BaseModel):

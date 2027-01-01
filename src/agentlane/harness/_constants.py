@@ -78,9 +78,6 @@ MISSING_MODEL_CHOICE = (
 )
 """Used in model-behavior errors when a response contains no choice to process."""
 
-CHANGED_TOOL_CALL_ARGUMENTS = "Repeated call ID changed its arguments."
-"""Used in model-behavior errors when a repeated call ID changes its arguments."""
-
 INVALID_DIRECTORY_ENTRY = "Directory entries must contain one child name"
 """Used in errors when a directory entry is not a single normalized child name."""
 

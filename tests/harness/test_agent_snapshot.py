@@ -30,7 +30,7 @@ class _StructuredContent(BaseModel):
 _AGENT_ID = AgentId.from_values("assistant", "main")
 
 
-def _snapshot(run_state: RunState | None = None) -> AgentSnapshot:
+def _snapshot(run_state: RunState | None = None, *, revision: int = 0) -> AgentSnapshot:
     return AgentSnapshot.capture(
         agent_id=_AGENT_ID,
         run_state=(
@@ -38,6 +38,7 @@ def _snapshot(run_state: RunState | None = None) -> AgentSnapshot:
             if run_state is not None
             else RunState(instructions=None, history=[], responses=[])
         ),
+        revision=revision,
     )
 
 
@@ -65,10 +66,9 @@ def test_agent_snapshot_round_trip_preserves_canonical_state() -> None:
         ],
         responses=[response],
         turn_count=2,
-        revision=4,
     )
     state.shim_state["skills:active-skill-names"] = ["triage"]
-    snapshot = _snapshot(state)
+    snapshot = _snapshot(state, revision=4)
 
     encoded = snapshot.to_json()
     decoded = AgentSnapshot.from_json(json.loads(json.dumps(encoded)))
@@ -86,7 +86,6 @@ def test_agent_snapshot_round_trip_preserves_canonical_state() -> None:
     assert restored.responses == [response]
     assert restored.shim_state == {"skills:active-skill-names": ["triage"]}
     assert restored.turn_count == 2
-    assert restored.revision == 4
 
 
 def test_agent_snapshot_renders_structured_content_for_model_reuse() -> None:
@@ -124,7 +123,6 @@ def test_agent_snapshot_decode_defaults_missing_revision() -> None:
     decoded = AgentSnapshot.from_json(payload)
 
     assert decoded.revision == 0
-    assert decoded.to_run_state().revision == 0
 
 
 def test_agent_snapshot_decode_rejects_unsupported_version() -> None:
@@ -165,7 +163,7 @@ def test_agent_snapshot_isolates_captured_state() -> None:
     state.shim_state["nested"] = ["original"]
     snapshot = _snapshot(state)
 
-    state.history.append({"role": "user", "content": "later"})
+    state.append_history_items([{"role": "user", "content": "later"}])
     nested = state.shim_state["nested"]
     assert isinstance(nested, list)
     cast(list[object], nested).append("later")
@@ -174,7 +172,7 @@ def test_agent_snapshot_isolates_captured_state() -> None:
     assert restored.history == [{"role": "user", "content": "original"}]
     assert restored.shim_state == {"nested": ["original"]}
 
-    restored.history.append({"role": "user", "content": "restored mutation"})
+    restored.append_history_items([{"role": "user", "content": "restored mutation"}])
     assert snapshot.to_run_state().history == [{"role": "user", "content": "original"}]
 
 
@@ -290,7 +288,7 @@ class _BlockingSequenceModel(SequenceModel):
         )
 
 
-def test_default_agent_snapshot_during_run_returns_committed_baseline() -> None:
+def test_default_agent_snapshot_during_run_returns_the_baseline() -> None:
     async def scenario() -> None:
         first_model = SequenceModel([make_assistant_response("first reply")])
         agent = DefaultAgent(
@@ -300,7 +298,7 @@ def test_default_agent_snapshot_during_run_returns_committed_baseline() -> None:
         await agent.run("first question")
         before = agent.snapshot()
         if before is None:
-            raise AssertionError("Expected a committed baseline.")
+            raise AssertionError("Expected a baseline.")
 
         blocking_model = _BlockingSequenceModel()
         agent.resolved_descriptor.model = blocking_model

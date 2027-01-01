@@ -20,6 +20,83 @@ fix into unrelated refactoring.
 - Give each mutable state value one authoritative owner. Pass required context
   explicitly instead of introducing ambient state to avoid a contract.
 
+## State changes
+
+- Change the state of an object only through a method of that object. Code that
+  uses the object does not assign its fields and does not change its
+  collections in place, for example with `append`, `extend`, or a slice
+  assignment.
+- A field can hold a state object that has its own methods. Change that object
+  through its methods. For example, a shim writes its keys to
+  `RunState.shim_state` with the methods of `ShimState`.
+- Give each method the name of one transition, for example `apply`, `freeze`,
+  or `adopt`. Keep the full effect of the transition in the method. A
+  transition that changes more than one field is one method, so that no caller
+  can do a part of it.
+- A draft, an event, or a request is a container. It holds proposed values and
+  has no method that writes to a different object. The owner of the state
+  applies it.
+- Do not keep an alias of a mutable field of a state object and then change the
+  alias. A search for the writes of the state does not find such a change.
+- To make a different state object, use its constructor or a method of the type
+  that returns a new object. Do not call `dataclasses.replace` on the object of a
+  different class: it hides a change of state in the caller, and the result shares
+  each mutable field that the caller does not replace. For the full Python rule and
+  its exception, see [State of entities](./python/python.md#state-of-entities).
+- Before the handoff, search outside the module of the type for an assignment
+  to one of its fields and for a change of one of its collections in place.
+  Search the tests also. Each result is a method that the type does not have.
+
+```python
+# Wrong: the caller does the transition, field by field.
+state.instructions = turn.instructions
+state.history = list(turn.history)
+state.turn_count = turn.turn_count
+
+# Wrong: the draft writes to the state of a different object.
+turn.accept()
+
+# Right: the owner of the state applies the draft.
+state.apply(turn)
+```
+
+## State ownership
+
+- Give each state object one owner at a time. Write down the owner before you
+  write the code. The owner changes the object. Other code reads it.
+- Use the object directly. Do not copy a state from one layer to the next so
+  that each layer has its own. A copy in two layers of one path shows that the
+  owner is not clear.
+- When an operation ends, give its state to the next owner. A state that is
+  finished does not change. The next operation works on a new object that
+  continues it, for example `state.branch()`. Thus a failed operation does not
+  change the finished state, and no caller needs a defensive copy.
+- Let the object refuse a change that its phase does not permit. For example,
+  each change method of a frozen `RunState` raises an error.
+- Copy a value only where it enters from the application, one time.
+- A function, a view, or a filter of a state is a method of its type. A module
+  function whose main argument is the state, such as `copy_state(state)` or
+  `without_x(state.items)`, is a method that the type does not have. A wrapper
+  class that gives a view of a state shows that the state does not implement
+  the protocol itself.
+- Before you add a copy function, compare it with `copy.deepcopy` and with no
+  copy. Keep a hand-made copy only for a reason that a test or a measurement
+  shows, and put the reason in its docstring.
+- Before the handoff, count the copies of the state on one full operation.
+  Measure them. Do not estimate.
+
+```python
+# Wrong: each layer protects itself with a copy.
+baseline = copy_run_state(run_state)
+working = copy_run_state(baseline)
+result.run_state = copy_run_state(working)
+
+# Right: one owner at a time, and one object.
+working = baseline.branch()
+working.freeze()
+result = result.with_state(working)
+```
+
 ## Simplicity and client setup
 
 - Check the smallest realistic caller, including configuration and result

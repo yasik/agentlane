@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Self
 
@@ -11,12 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from agentlane.harness import (
     INHERIT_TOOLS,
     AgentDescriptor,
+    AgentRunError,
+    RunInput,
     RunnerHooks,
     RunResult,
-    RunState,
     StateStore,
-    Task,
-    coerce_runner_hooks,
     inherited_tool_names,
     resolve_tools,
 )
@@ -71,8 +69,6 @@ class _Manager:
         self._descriptors = {descriptor.name: descriptor}
         self._subordinates: dict[str, list[str]] = {descriptor.name: []}
 
-        # Set when it is too late to add roles: another agent already took over the
-        # roles of this one, or the first run created the agents.
         self._is_fixed = False
 
     def add_role(
@@ -126,13 +122,21 @@ class _Manager:
             # between it and this one has a model.
             model = self._descriptors[self._name].model
             for name, agent in role._descriptors.items():
-                self._descriptors[name] = replace(agent, model=agent.model or model)
+                self._descriptors[name] = agent.with_model(agent.model or model)
 
             self._subordinates |= role._subordinates
             self._subordinates[self._name].append(role._name)
-            role._is_fixed = True
+            role._fix_roles()
 
         return self
+
+    def _fix_roles(self) -> None:
+        """Permit no more roles.
+
+        Another agent took over the roles of this one, or the first run created the
+        agents.
+        """
+        self._is_fixed = True
 
 
 class Role(_Manager):
@@ -204,8 +208,7 @@ class Hierarchy(_Manager):
         self._communication = communication
         self._max_turns = max_turns
         self._state_store_factory = state_store_factory
-        self._failures = _LastFailures()
-        self._hooks = coerce_runner_hooks(self._failures, hooks)
+        self._hooks = hooks
 
         # The first run creates the agents, and later runs continue with them.
         self._agents: dict[str, DefaultAgent] = {}
@@ -213,7 +216,7 @@ class Hierarchy(_Manager):
         # Roles whose results each agent waits for, one entry for each task.
         self._waits: defaultdict[str, list[str]] = defaultdict(list)
 
-    async def run(self, task: str) -> RunResult:
+    async def run(self, task: RunInput) -> RunResult:
         """Give a task to the coordinator and return its result.
 
         The first call creates the agents. Each agent keeps its conversation, so
@@ -225,7 +228,8 @@ class Hierarchy(_Manager):
         ends, also by an error or a cancellation, no agent continues to work.
 
         Args:
-            task: Task of the coordinator. The roles do not see it.
+            task: Task of the coordinator. The roles do not see it. To continue
+                after a failure, use the `state` of the `AgentRunError`.
 
         Returns:
             Result of the coordinator. `final_output` is the answer of the team.
@@ -235,13 +239,13 @@ class Hierarchy(_Manager):
                 author, if two of the shared tools, the tools of a role, and
                 `delegate` have the same name, or if a shim is a
                 `CommunicationShim`.
-            RuntimeError: If the run of the coordinator fails.
+            agentlane.harness.AgentRunError: If the run of the coordinator fails.
             agentlane.topologies.communication.Error: If the call cannot create
                 a channel.
         """
         if not self._agents:
             self._agents = self._create_agents()
-            self._is_fixed = True
+            self._fix_roles()
 
         # Finish the setup before the first model call.
         await create_channels(self._communication, subscribers=list(self._agents))
@@ -282,14 +286,12 @@ class Hierarchy(_Manager):
             shared_shims = tuple(LimitToolsShim(shim, allowed) for shim in shared_shims)
 
         own_tools = resolve_tools(agent.tools) or Tools(tools=())
-        tools = replace(
-            own_tools,
-            tools=(
+        tools = own_tools.with_parallel_calls().with_tools(
+            (
                 *shared_tools,
                 *own_tools.normalized_tools,
                 *([self._delegate_tool(agent.name, targets)] if targets else []),
-            ),
-            parallel_tool_calls=True,
+            )
         )
         tool_names = [tool.name for tool in tools.normalized_tools]
         if len(set(tool_names)) != len(tool_names):
@@ -308,12 +310,9 @@ class Hierarchy(_Manager):
         )
 
         return create_team_agent(
-            replace(
-                agent,
-                instructions=instructions,
-                tools=tools,
-                shims=(*shared_shims, *(agent.shims or ())),
-            ),
+            agent.with_instructions(instructions)
+            .with_tools(tools)
+            .with_shims((*shared_shims, *(agent.shims or ()))),
             communication=self._communication,
             known_agents=list(self._descriptors),
             max_turns=self._max_turns,
@@ -357,7 +356,7 @@ class Hierarchy(_Manager):
                 result = await self._agents[args.role].run(args.task)
             except Exception as error:
                 # Other error text can contain private data, so give only the type.
-                cause = self._failures.errors.pop(args.role, error)
+                cause = error.cause if isinstance(error, AgentRunError) else error
                 return _failure(
                     f"Error: `{args.role}` did not complete the task.\n"
                     f"Error type: {type(cause).__name__}\n"
@@ -391,23 +390,6 @@ class Hierarchy(_Manager):
                 pending.extend(self._waits[agent])
 
         return False
-
-
-class _LastFailures(RunnerHooks):
-    """Keep the last error of each agent by name, without cancellations.
-
-    The error of `DefaultAgent.run` has only text, not the original type.
-    """
-
-    def __init__(self) -> None:
-        self.errors: dict[str, Exception] = {}
-
-    async def on_agent_error(
-        self, task: Task, state: RunState, error: BaseException
-    ) -> None:
-        del state
-        if isinstance(error, Exception):
-            self.errors[task.task_id.type.value] = error
 
 
 def create_role(

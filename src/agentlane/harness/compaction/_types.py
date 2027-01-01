@@ -1,8 +1,8 @@
 """Public type contracts for harness conversation compaction."""
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, Protocol, TypedDict, runtime_checkable
+from dataclasses import dataclass, replace
+from typing import Any, Literal, Protocol, Self, TypedDict, runtime_checkable
 
 from agentlane.models import MessageDict, Model, ModelResponse
 
@@ -133,6 +133,17 @@ class PreservationSelection:
 
     context: tuple[PreservedContext, ...]
     """Explicit state choice; copy the default context or pass `()` to omit it."""
+
+    def with_block(self, block_id: int) -> Self:
+        """Return a selection that also retains this block."""
+        return replace(self, block_ids=(*self.block_ids, block_id))
+
+    def without_block(self, block_id: int) -> Self:
+        """Return a selection that does not retain this block."""
+        return replace(
+            self,
+            block_ids=tuple(item for item in self.block_ids if item != block_id),
+        )
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -284,3 +295,32 @@ class CompactionReport:
 
     error: str | None = None
     """Failure message when the attempt was skipped instead of raised."""
+
+    def accepted(self, *, items_after: int, estimated_tokens_after: int) -> Self:
+        """Return the report after the conversation got the complete request."""
+        return replace(
+            self,
+            items_after=items_after,
+            estimated_tokens_after=estimated_tokens_after,
+        )
+
+    def rejected(
+        self,
+        error: BaseException,
+        *,
+        items_after: int,
+        estimated_tokens_after: int,
+    ) -> Self:
+        """Return the report after an error stopped the request.
+
+        The conversation keeps its history, so the report has no rewrite and no
+        dropped items.
+        """
+        return replace(
+            self,
+            compacted=False,
+            items_after=items_after,
+            estimated_tokens_after=estimated_tokens_after,
+            dropped_items=(),
+            error=str(error),
+        )

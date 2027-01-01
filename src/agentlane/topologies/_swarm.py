@@ -1,81 +1,22 @@
 """Run equal peers on one goal with existing harness and channel primitives."""
 
-import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
-
-from strenum import LowercaseStrEnum
 
 from agentlane.harness import (
     AgentDescriptor,
-    MaxTurnsExceededError,
-    ModelCallLimitError,
+    RunInput,
     RunnerHooks,
-    RunResult,
     RunState,
     StateStore,
-    Task,
     coerce_runner_hooks,
-    copy_run_state,
 )
 from agentlane.harness.agents import DefaultAgent
 
 from ._prompt import render_peer_instructions
+from ._swarm_execution import OnFailure, Peer, Review, SwarmResult, run_peers
 from ._team import create_channels, create_team_agent
 from .communication import CommunicationConfig
-
-
-class SwarmStatus(LowercaseStrEnum):
-    """Reasons why a swarm run ended."""
-
-    COMPLETED = "completed"
-    """Every peer gave its final answer."""
-
-    LIMIT_REACHED = "limit_reached"
-    """The timeout, `max_turns`, or a `ModelCallLimit` hook stopped the peers."""
-
-    FAILED = "failed"
-    """One peer failed, and the swarm stopped the other peers."""
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PeerResult:
-    """Outcome of one peer.
-
-    A peer that the swarm stopped has no `output` and no `error`.
-    """
-
-    output: object | None
-    """Final answer, or `None` when the peer did not finish or gave an empty one."""
-
-    error: BaseException | None
-    """Exception that ended the peer's own run, if it failed.
-
-    A peer has an answer and an error when its cleanup failed after the answer.
-    """
-
-    state: RunState | None
-    """Conversation of the peer, or its partial work when it did not finish.
-
-    The value is `None` only when the peer ended before its run started.
-    """
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SwarmResult:
-    """Outcome of one swarm run.
-
-    The swarm does not combine or compare the peers' answers.
-    """
-
-    status: SwarmStatus
-    """Reason why the run ended."""
-
-    peers: Mapping[str, PeerResult]
-    """Outcome of each peer by name."""
-
-    error: BaseException | None
-    """Error that ended the run: a peer's error, or `TimeoutError`."""
+from .communication._shim import read_mentioned
 
 
 async def run_swarm(
@@ -83,10 +24,13 @@ async def run_swarm(
     peers: Sequence[AgentDescriptor],
     *,
     communication: CommunicationConfig,
+    review: Review | None = None,
     timeout: float = 900,
     max_turns: int | None = None,
     hooks: RunnerHooks | Sequence[RunnerHooks] | None = None,
     state_store_factory: Callable[[str], StateStore] | None = None,
+    on_failure: OnFailure | None = None,
+    poll_interval: float = 1.0,
 ) -> SwarmResult:
     """Run equal peers on one goal at the same time and return their answers.
 
@@ -97,8 +41,7 @@ async def run_swarm(
     The call has two stages. The setup checks the arguments, builds all peers,
     and creates the channels on the server. If the setup fails, the call raises
     and no peer starts. Then all peers start with the goal, and each one works
-    in one run until it gives its final answer. No peer leads or starts other
-    peers:
+    until it gives its answer. No peer leads or starts other peers:
 
     ```python
     peers = [
@@ -123,17 +66,39 @@ async def run_swarm(
     its channels, and the names of new channels. Peers can open a channel for
     one issue and mention the peers that they need.
 
-    A peer that finishes early does not stop the others. A peer that fails, the
-    timeout, or a `ModelCallLimit` stops all peers that still work. These
-    endings return a result with the finished answers and the partial work.
-    Cancellation of this call stops all peers and propagates.
+    A peer is idle after its answer: it makes no model call, and the other
+    peers continue. A message that mentions an idle peer starts it again. The
+    peer gets the new messages and gives a new answer, which replaces the
+    earlier one. An empty answer does not replace it. The call returns when all
+    peers are idle and no mention waits, or when `review` accepts a result.
+
+    By default, a peer that fails stops all other peers. The timeout, a
+    `ModelCallLimit`, and a `TokenLimit` always stop them. These endings return a
+    result with the answers and the partial work. Cancellation of this call stops all
+    peers and propagates.
+
+    To continue after a failed peer, give `on_failure`. The other peers then
+    continue, and the function decides what the failed peer does next. This one
+    continues each peer two times and then loses it:
+
+    ```python
+    attempts: Counter[str] = Counter()
+
+
+    async def on_failure(name: str, error: AgentRunError) -> RunInput | None:
+        attempts[name] += 1
+        if attempts[name] > 2:
+            return None
+
+        return error.state
+    ```
 
     Only the timeout applies by default, because the work of a peer can take many
-    steps. To limit the model calls of the full swarm, put a new `ModelCallLimit`
-    in `hooks` for each run.
+    steps. To limit the model calls or the tokens of the full swarm, put a new
+    `ModelCallLimit` or `TokenLimit` in `hooks` for each run.
 
-    The swarm has no completion protocol: describe rules such as proposals or
-    votes in the instructions, or supply tools for them. Messages stay in the
+    Only `review` checks results. Describe other rules, such as proposals or
+    votes, in the instructions, or supply tools for them. Messages stay in the
     database of the channel server, so use a new database for a run that must
     not see them.
 
@@ -149,94 +114,104 @@ async def run_swarm(
         communication: Channel server and shared channels of the swarm. The setup
             creates the channels and subscribes all peers. A channel that already
             exists keeps its messages.
-        timeout: Maximum time in seconds that the peers work.
+        review: Optional callback that checks or records results submitted by
+            peers through `submit_result`. Return `ReviewResult.accept(output=...)`
+            to stop the swarm with `SwarmStatus.COMPLETED`,
+            `ReviewResult.reject(feedback)` to return feedback and keep working,
+            or `ReviewResult.record(feedback, output=...)` to save divided work
+            or open-ended checkpoints without stopping the swarm. If `review`
+            raises, the swarm stops with `SwarmStatus.FAILED`. When omitted,
+            peers have no `submit_result` tool and the swarm ends when all peers
+            are idle.
+        timeout: Maximum time in seconds that the peers work. The time that
+            peers are idle counts.
         max_turns: Maximum model turns of each agent in one run. The default is no
-            limit. A peer that reaches it stops the swarm.
-        hooks: Runner hooks that all peers share, so one `ModelCallLimit` counts
-            the calls of the full swarm. Put it before other hooks. Each
+            limit. A peer that reaches it stops the swarm. A peer that starts
+            again counts its turns from zero.
+        hooks: Runner hooks that all peers share, so one `ModelCallLimit` or
+            `TokenLimit` counts for the full swarm. Put it before other hooks. Each
             callback receives the task that runs it, and
             `task.task_id.type.value` is the peer name.
         state_store_factory: Function that gets the name of a peer and returns the
             store for its conversation. Return a different store for each name.
-            Each peer saves its conversation after its final answer, and a later
+            Each peer saves its conversation after each answer, and a later
             swarm with the same peers and stores continues it with a new goal. A
             restored peer also keeps its saved instructions, so use new stores
             after you change the peers, the channels, or the instructions. Keep
             the database of the channel server together with the stores.
+        on_failure: Function that decides what a failed peer does next. It gets
+            the name of the peer and the `AgentRunError` of its run. Return
+            `error.state` to continue the peer from the failure. A text or a
+            list starts a new run on the last saved conversation, which does
+            not have the failed run. Return `None` to lose the peer: its result
+            keeps the error and the conversation. The swarm does not limit the
+            number of new runs and does not wait between them, so count the
+            attempts in the function. Each run counts its turns from zero, so
+            `max_turns` does not limit the total turns of a peer that continues.
+            The swarm does not call the function for a limit or the timeout. If
+            the function raises, the swarm stops, and its error is the error of
+            the result. The default stops the swarm at the first failed peer.
+        poll_interval: Seconds between two checks for mentions of idle peers. A
+            mentioned peer starts again up to this time later, and the call
+            returns up to this time after the last answer.
 
     Returns:
         SwarmResult: Status of the run and the outcome of each peer.
 
     Raises:
         ValueError: If there are fewer than 2 peers, if two peers have the same
-            name, if a name is not a valid message author, or if `timeout` is not
-            positive.
+            name, if a name is not a valid message author, or if `timeout` or
+            `poll_interval` is not positive.
         agentlane.topologies.communication.Error: If the setup cannot create a
-            channel.
+            channel, or if the channel server refuses the request for mentions.
     """
     if not timeout > 0:
         raise ValueError("timeout must be positive")
+    if not poll_interval > 0:
+        raise ValueError("poll_interval must be positive")
     if len(peers) < 2:
         raise ValueError("a swarm needs at least 2 peers")
 
-    captures = {peer.name: _PeerCapture() for peer in peers}
-    agents = {
-        peer.name: create_peer(
+    has_review = review is not None
+
+    def create_agent(peer: AgentDescriptor, peer_hooks: RunnerHooks) -> DefaultAgent:
+        return _create_peer(
             peer,
             peers=peers,
             communication=communication,
             max_turns=max_turns,
-            hooks=coerce_runner_hooks(captures[peer.name], hooks),
+            hooks=coerce_runner_hooks(peer_hooks, hooks),
             state_store=(
                 state_store_factory(peer.name) if state_store_factory else None
             ),
+            mention_starts_agents=True,
+            has_submit_tool=has_review,
         )
-        for peer in peers
-    }
 
     # Finish the setup before the first model call.
-    await create_channels(communication, subscribers=list(agents))
+    swarm_peers = [Peer(peer, create_agent, enable_submit=has_review) for peer in peers]
+    await create_channels(communication, subscribers=[peer.name for peer in peers])
 
-    # Wait until all peers finish, one peer fails, or the time is over.
-    runs = {
-        name: asyncio.create_task(agent.run(goal)) for name, agent in agents.items()
-    }
-    try:
-        settled, active = await asyncio.wait(
-            runs.values(),
-            timeout=timeout,
-            return_when=asyncio.FIRST_EXCEPTION,
-        )
-    finally:
-        # A peer owns its runtime, so its task ends only after its cleanup.
-        for run in runs.values():
-            run.cancel()
-        await asyncio.gather(*runs.values(), return_exceptions=True)
+    async def new_inputs(
+        idle: Mapping[str, RunState],
+    ) -> Mapping[str, RunInput] | None:
+        mentioned = await read_mentioned(communication.client, idle)
+        if mentioned is None:
+            return None
 
-    results = {
-        name: _peer_result(run, captures[name], settled=run in settled)
-        for name, run in runs.items()
-    }
+        # The shim of a peer adds the new messages to its run, so the input of
+        # that run is empty.
+        return {name: [] for name in mentioned}
 
-    # A failed peer explains why other peers were still active. If peers failed
-    # for different reasons, the cap is the least informative one.
-    failed = [name for name, result in results.items() if result.error is not None]
-    error: BaseException | None = None
-    if failed:
-        cause = min(failed, key=lambda name: captures[name].limit_reached)
-        error = results[cause].error
-        status = (
-            SwarmStatus.LIMIT_REACHED
-            if captures[cause].limit_reached
-            else SwarmStatus.FAILED
-        )
-    elif active:
-        error = TimeoutError(f"The swarm reached its timeout of {timeout} seconds.")
-        status = SwarmStatus.LIMIT_REACHED
-    else:
-        status = SwarmStatus.COMPLETED
-
-    return SwarmResult(status=status, peers=results, error=error)
+    return await run_peers(
+        goal,
+        swarm_peers,
+        timeout=timeout,
+        on_failure=on_failure,
+        new_inputs=new_inputs,
+        poll_interval=poll_interval,
+        review=review,
+    )
 
 
 def create_peer(
@@ -252,8 +227,8 @@ def create_peer(
 
     Use this function only when each peer runs in its own process, container, or
     host. The channel server is then the only connection between the peers. In
-    all other cases, use `run_swarm`, which calls this function for each peer.
-    Do not use both for the same swarm.
+    all other cases, use `run_swarm`, which creates its own peers. Do not use
+    both for the same swarm.
 
     This function creates only the agent. It does not create channels or contact
     the server, because no single peer can do the setup for the others. The
@@ -290,7 +265,8 @@ def create_peer(
 
     The application also gives the same goal to each peer. It owns the timeout,
     the reaction to a failed peer, and the collection of the answers. The peer
-    has no limit by default, so set a timeout or a `ModelCallLimit`.
+    has no limit by default, so set a timeout, a `ModelCallLimit`, or a
+    `TokenLimit`.
 
     Args:
         peer: Description of the peer. Its name must be unique in the swarm and
@@ -306,8 +282,8 @@ def create_peer(
             channels for each peer.
         max_turns: Maximum model turns of the peer in one run. The default is no
             limit. At the limit, the run of the peer fails.
-        hooks: Runner hooks for this peer. A `ModelCallLimit` counts only the
-            calls in this process, so it does not include peers in other
+        hooks: Runner hooks for this peer. A `ModelCallLimit` or `TokenLimit` counts
+            only the calls in this process, so it does not include peers in other
             processes.
         state_store: Store for the conversation of the peer. The agent loads it at
             construction and saves it after each successful run.
@@ -320,6 +296,30 @@ def create_peer(
             name, if `peers` does not include this peer, if the peer has its own
             `CommunicationShim`, or if the name is not a valid message author.
     """
+    return _create_peer(
+        peer,
+        peers=peers,
+        communication=communication,
+        max_turns=max_turns,
+        hooks=hooks,
+        state_store=state_store,
+        # The peer ends after its answer, because no process starts it again.
+        mention_starts_agents=False,
+    )
+
+
+def _create_peer(
+    peer: AgentDescriptor,
+    *,
+    peers: Sequence[AgentDescriptor],
+    communication: CommunicationConfig,
+    max_turns: int | None,
+    hooks: RunnerHooks | Sequence[RunnerHooks] | None,
+    state_store: StateStore | None,
+    mention_starts_agents: bool,
+    has_submit_tool: bool = False,
+) -> DefaultAgent:
+    """Create one peer, and tell it whether a mention starts a peer again."""
     names = [other.name for other in peers]
     if len(names) < 2:
         raise ValueError("a swarm needs at least 2 peers")
@@ -329,74 +329,18 @@ def create_peer(
         raise ValueError("peers must include the peer itself")
 
     instructions = render_peer_instructions(
-        peer, peers=peers, channels=communication.channels
+        peer,
+        peers=peers,
+        channels=communication.channels,
+        mention_starts_agents=mention_starts_agents,
+        has_submit_tool=has_submit_tool,
     )
 
     return create_team_agent(
-        replace(peer, instructions=instructions),
+        peer.with_instructions(instructions),
         communication=communication,
         known_agents=names,
         max_turns=max_turns,
         hooks=hooks,
         state_store=state_store,
     )
-
-
-class _PeerCapture(RunnerHooks):
-    """Keep the outcome of one peer, which a failed agent run discards.
-
-    Agents that the peer starts also use these hooks. Only the peer itself has
-    no parent task.
-    """
-
-    def __init__(self) -> None:
-        self.output: object | None = None
-        self.error: BaseException | None = None
-        self.state: RunState | None = None
-        self.limit_reached = False
-
-    async def on_agent_error(
-        self, task: Task, state: RunState, error: BaseException
-    ) -> None:
-        # A sub-agent's turn limit fails only that sub-agent. A shared call limit
-        # also rejects the peer's own next call.
-        if task.parent_task_id is not None:
-            return
-
-        # A failed handoff has the error of its target as the cause. An error can
-        # also be its own cause, so stop at an error that is already in the list.
-        causes: list[BaseException] = []
-        cause: BaseException | None = error
-        while cause is not None and cause not in causes:
-            causes.append(cause)
-            cause = cause.__cause__
-
-        self.limit_reached = any(
-            isinstance(cause, (MaxTurnsExceededError, ModelCallLimitError))
-            for cause in causes
-        )
-
-        self.error = error
-        self.state = copy_run_state(state)
-
-    async def on_agent_end(self, task: Task, result: RunResult | None) -> None:
-        if result is None or task.parent_task_id is not None:
-            return
-
-        # The run can still fail after this answer, during its cleanup.
-        self.output = result.final_output
-        self.state = copy_run_state(result.run_state)
-
-
-def _peer_result(
-    run: asyncio.Task[RunResult], capture: _PeerCapture, *, settled: bool
-) -> PeerResult:
-    """Describe one ended peer; `settled` means that it ended by itself."""
-
-    # The run exception keeps only text, so prefer the original error. An error
-    # of a peer that the swarm stopped is only the result of that stop.
-    error: BaseException | None = None
-    if settled and not run.cancelled() and run.exception() is not None:
-        error = capture.error or run.exception()
-
-    return PeerResult(output=capture.output, error=error, state=capture.state)

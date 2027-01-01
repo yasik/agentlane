@@ -6,11 +6,12 @@ import inspect
 import json
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from typing import (
     Annotated,
     Any,
     Protocol,
+    Self,
     cast,
     get_args,
     get_origin,
@@ -19,12 +20,14 @@ from typing import (
     runtime_checkable,
 )
 
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, ValidationError, create_model
 
 from ..runtime import CancellationToken
+from ._exceptions import ModelBehaviorError
 from ._strict_schema import ensure_strict_json_schema
 
 _FRAMEWORK_TOOL_PARAMETERS = frozenset(("cancellation_token", "context"))
+"""Parameter names injected by the framework and excluded from tool schemas."""
 
 
 def _empty_execution_metadata() -> dict[str, object]:
@@ -36,30 +39,22 @@ def _empty_execution_metadata() -> dict[str, object]:
 class RunStateView(Protocol):
     """Read-only view of the live run a tool is executing inside.
 
-    Tools receive this through ``ToolExecutionContext.run_state`` so a handler
+    Tools receive this through `ToolExecutionContext.run_state` so a handler
     can observe the run without an app-built side channel: which skills are
-    active, what shim-owned state has accumulated, and the stable task identity
-    used to key per-run stores. The view is read-only; tools that need to
-    persist state should do so through their own shim, not by mutating the run.
+    active and what shim-owned state has accumulated. Read the view only:
+    tools that need to persist state should do so through their own shim, not
+    by mutating the run. To key a per-run store, use
+    `ToolExecutionContext.run_id`.
 
-    The harness supplies the concrete implementation. This protocol lives in
-    ``models`` so the tool primitive can carry it without depending on the
-    harness package.
+    The harness `RunState` implements this protocol, so the view is the state
+    of the run and not a copy. Only this type protects the state: no check at
+    run time stops a write. This protocol lives in `models` so the tool
+    primitive can carry it without depending on the harness package.
     """
 
     @property
-    def task_id(self) -> str:
-        """Return the stable task identity for this run.
-
-        This equals ``ToolExecutionContext.run_id`` for the same execution:
-        the harness derives ``run_id`` as ``str(task_id)``. Tools may key
-        per-run stores by this value and match them back from either field.
-        """
-        ...
-
-    @property
     def shim_state(self) -> Mapping[str, object]:
-        """Return the persisted shim-owned state for this run, read-only."""
+        """Return the persisted shim-owned state for this run. Do not change it."""
         ...
 
     @property
@@ -77,14 +72,13 @@ class RunStateView(Protocol):
 class ToolExecutionContext:
     """Framework correlation context for one tool execution.
 
-    Carries correlation identity plus an optional read-only view of the live
-    run (``run_state``). ``run_id`` is the harness-stamped run identity and is
-    guaranteed to equal ``str(run_state.task_id)`` when ``run_state`` is
-    present, so per-run stores may be keyed by either consistently.
+    Carries correlation identity plus an optional view of the live run
+    (`run_state`). `run_id` is the harness-stamped run identity: the task id of
+    the agent that runs the tool, as a string. Use it to key a per-run store.
     """
 
     run_id: str | None = None
-    """Stable run identity; equals ``str(run_state.task_id)`` when set."""
+    """Stable run identity: the task id of the running agent, as a string."""
 
     agent_name: str | None = None
     """Name of the agent that issued this tool call."""
@@ -96,7 +90,11 @@ class ToolExecutionContext:
     """Host-application correlation data; never framework-populated."""
 
     run_state: RunStateView | None = None
-    """Read-only view of the live run, or ``None`` outside a runner loop."""
+    """View of the live run, or `None` outside a runner loop. Do not change it."""
+
+    def for_call(self, call_id: str) -> Self:
+        """Return this context with the identifier of one tool call."""
+        return replace(self, tool_call_id=call_id)
 
 
 type ToolHandler[ArgsT: BaseModel, ResultT] = Callable[
@@ -110,9 +108,6 @@ type ToolFormatter[ResultT] = Callable[[ResultT], str]
 
 type ToolFunction = Callable[..., Any | Awaitable[Any]]
 """Developer-facing callable used to define a tool ergonomically."""
-
-type ToolDecorator = Callable[[ToolFunction], "Tool[BaseModel, Any]"]
-"""Decorator that turns one typed Python callable into a native Tool."""
 
 
 class ToolSpec[ArgsT: BaseModel]:
@@ -137,10 +132,10 @@ class ToolSpec[ArgsT: BaseModel]:
             strict: Provider schema enforcement. None preserves adapter defaults.
                 False keeps inferred optional fields and open objects unchanged.
         """
-        self.name = name
-        self.description = description
+        self._name = name
+        self._description = description
         self._args_model = args_model
-        self.strict = strict
+        self._strict = strict
         if parameters_schema is not None:
             self._parameters_schema = parameters_schema
         elif strict is False:
@@ -149,6 +144,98 @@ class ToolSpec[ArgsT: BaseModel]:
             self._parameters_schema = ensure_strict_json_schema(
                 args_model.model_json_schema()
             )
+
+    @property
+    def name(self) -> str:
+        """Return the stable tool name exposed to the model."""
+        return self._name
+
+    @property
+    def description(self) -> str:
+        """Return the human-readable tool description for the model."""
+        return self._description
+
+    @property
+    def strict(self) -> bool | None:
+        """Return the provider schema enforcement setting."""
+        return self._strict
+
+    @property
+    def schema(self) -> dict[str, Any]:
+        """Return the model-facing function schema."""
+        schema: dict[str, Any] = {
+            "name": self._name,
+            "description": self._description,
+            "parameters": self._parameters_schema,
+        }
+        if self._strict is not None:
+            schema["strict"] = self._strict
+        return schema
+
+    def args_type(self) -> type[ArgsT]:
+        """Return the pydantic arguments model type for the tool."""
+        return self._args_model
+
+    def parse_arguments(self, arguments: str | None) -> ArgsT:
+        """Validate the JSON arguments of one tool call.
+
+        Args:
+            arguments: Arguments as the model wrote them. An empty value means no
+                arguments.
+
+        Raises:
+            ModelBehaviorError: If the tool cannot accept the arguments. The message
+                is for the model, so that it can correct the call.
+        """
+        try:
+            values = json.loads(arguments or "{}")
+        except json.JSONDecodeError as exc:
+            raise ModelBehaviorError(
+                f"Invalid arguments for {self._name}. "
+                f"Please call {self._name} with the required parameters."
+            ) from exc
+
+        try:
+            return self.args_type().model_validate(values)
+        except ValidationError as exc:
+            raise ModelBehaviorError(
+                f"Invalid arguments for {self._name}: {exc}. "
+                f"Please retry with valid parameters."
+            ) from exc
+
+
+class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
+    """Framework-native executable tool primitive."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        description: str,
+        args_model: type[ArgsT],
+        handler: ToolHandler[ArgsT, ResultT],
+        formatter: ToolFormatter[ResultT] | None = None,
+        parameters_schema: dict[str, Any] | None = None,
+        strict: bool | None = None,
+        retry_on_timeout: bool = True,
+    ) -> None:
+        """Initialize one callable tool definition.
+
+        `retry_on_timeout` applies to async handlers only. It is always False
+        for a sync handler, which runs in a worker thread.
+        """
+        super().__init__(
+            name=name,
+            description=description,
+            args_model=args_model,
+            parameters_schema=parameters_schema,
+            strict=strict,
+        )
+        self._handler = handler
+        self._formatter = formatter
+        # A timeout cannot stop a worker thread. A retry of a sync handler could
+        # overlap the first attempt and duplicate its side effects.
+        self._retry_on_timeout = retry_on_timeout and _is_async_callable(handler)
 
     @staticmethod
     def from_function(
@@ -206,8 +293,6 @@ class ToolSpec[ArgsT: BaseModel]:
                 kwargs["cancellation_token"] = cancellation_token
             if has_context_support:
                 kwargs["context"] = context
-            else:
-                del context
 
             return await _call_off_loop_if_sync(func, **kwargs)
 
@@ -224,109 +309,64 @@ class ToolSpec[ArgsT: BaseModel]:
         )
 
     @property
-    def schema(self) -> dict[str, Any]:
-        """Return the model-facing function schema."""
-        schema: dict[str, Any] = {
-            "name": self.name,
-            "description": self.description,
-            "parameters": self._parameters_schema,
-        }
-        if self.strict is not None:
-            schema["strict"] = self.strict
-        return schema
-
-    def args_type(self) -> type[ArgsT]:
-        """Return the pydantic arguments model type for the tool."""
-        return self._args_model
-
-
-class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
-    """Framework-native executable tool primitive."""
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        description: str,
-        args_model: type[ArgsT],
-        handler: ToolHandler[ArgsT, ResultT],
-        formatter: ToolFormatter[ResultT] | None = None,
-        parameters_schema: dict[str, Any] | None = None,
-        strict: bool | None = None,
-        retry_on_timeout: bool = True,
-    ) -> None:
-        """Initialize one callable tool definition.
-
-        `retry_on_timeout` applies to async handlers only. It is always False
-        for a sync handler, which runs in a worker thread.
-        """
-        super().__init__(
-            name=name,
-            description=description,
-            args_model=args_model,
-            parameters_schema=parameters_schema,
-            strict=strict,
-        )
-        self._handler = handler
-        self._formatter = formatter
-        # A timeout cannot stop a worker thread. A retry of a sync handler could
-        # overlap the first attempt and duplicate its side effects.
-        self.retry_on_timeout = retry_on_timeout and _is_async_callable(handler)
-
-    @property
     def handler(self) -> ToolHandler[ArgsT, ResultT]:
         """Return the callable that executes this tool.
 
         Exposed so wrappers can compose the existing handler (for example to
         intercept arguments before execution) without reaching into private
-        attributes. Use ``with_handler`` for the common wrapping case.
+        attributes. Use `with_handler` for the common wrapping case.
         """
         return self._handler
 
     @property
     def formatter(self) -> ToolFormatter[ResultT] | None:
-        """Return the result formatter, or ``None`` when the default is used."""
+        """Return the result formatter, or `None` when the default is used."""
         return self._formatter
+
+    @property
+    def retry_on_timeout(self) -> bool:
+        """Return whether timeout retries are permitted for this tool."""
+        return self._retry_on_timeout
 
     def _construction_kwargs(self) -> dict[str, Any]:
         """Return the full keyword set needed to rebuild this exact tool.
 
-        Every ``Tool.__init__`` keyword maps to a resolved current value here,
-        including the already-resolved ``parameters_schema``. ``replace`` and
-        ``with_handler`` rebuild through this single mapping so adding a new
-        ``Tool`` field cannot be silently dropped by a copy: the
-        ``test_tool_replace`` drift guard asserts these keys stay aligned with
+        Every `Tool.__init__` keyword maps to a resolved current value here,
+        including the already-resolved `parameters_schema`. `replace` and
+        `with_handler` rebuild through this single mapping so adding a new
+        `Tool` field cannot be silently dropped by a copy: the
+        `test_tool_replace` drift guard asserts these keys stay aligned with
         the constructor signature.
         """
         return {
-            "name": self.name,
-            "description": self.description,
+            "name": self._name,
+            "description": self._description,
             "args_model": self._args_model,
             "handler": self._handler,
             "formatter": self._formatter,
             # Forward the resolved schema, not None, so an explicit
             # parameters_schema override survives the copy unchanged.
             "parameters_schema": self._parameters_schema,
-            "strict": self.strict,
-            "retry_on_timeout": self.retry_on_timeout,
+            "strict": self._strict,
+            "retry_on_timeout": self._retry_on_timeout,
         }
 
     def replace(self, **overrides: Any) -> "Tool[Any, Any]":
         """Return a copy of this tool with selected fields overridden.
 
-        All fields not named in ``overrides`` are preserved by construction
-        from the live tool, so a future ``Tool`` field cannot be silently lost
+        All fields not named in `overrides` are preserved by construction
+        from the live tool, so a future `Tool` field cannot be silently lost
         by callers that only meant to change one thing. This mirrors
-        ``dataclasses.replace`` for the non-dataclass ``Tool`` primitive.
+        `dataclasses.replace` for the non-dataclass `Tool` primitive.
 
         Args:
-            **overrides: Any subset of ``Tool`` constructor keyword arguments
-                (``name``, ``description``, ``args_model``, ``handler``,
-                ``formatter``, ``parameters_schema``, `strict`,
+            **overrides: Any subset of `Tool` constructor keyword arguments
+                (`name`, `description`, `args_model`, `handler`,
+                `formatter`, `parameters_schema`, `strict`,
                 `retry_on_timeout`).
 
         Returns:
-            A new ``Tool`` carrying the merged fields.
+            A new `Tool` carrying the merged fields.
 
         Raises:
             TypeError: If an override names a non-constructor field.
@@ -348,7 +388,7 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
     ) -> "Tool[ArgsT, NewResultT]":
         """Return a copy whose handler is built from the current handler.
 
-        The ``wrapper`` receives this tool's existing handler and returns a new
+        The `wrapper` receives this tool's existing handler and returns a new
         handler, which is the standard shape for argument interception, result
         post-processing, sandboxing, or redaction. Every other field is
         preserved by construction.
@@ -358,7 +398,7 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
                 replacement handler.
 
         Returns:
-            A new ``Tool`` whose handler is ``wrapper(self.handler)`` and whose
+            A new `Tool` whose handler is `wrapper(self.handler)` and whose
             remaining fields are copied unchanged.
         """
         wrapped = wrapper(self._handler)
@@ -392,6 +432,10 @@ class Tool[ArgsT: BaseModel, ResultT](ToolSpec[ArgsT]):
         if self._formatter is not None:
             return self._formatter(value)
         return _default_tool_formatter(value)
+
+
+type ToolDecorator = Callable[[ToolFunction], Tool[BaseModel, Any]]
+"""Decorator that turns one typed Python callable into a native Tool."""
 
 
 @overload
@@ -433,9 +477,9 @@ def as_tool(
     strict: bool | None = None,
     retry_on_timeout: bool = True,
 ) -> Tool[BaseModel, Any] | ToolDecorator:
-    """Decorate one typed callable and return a native ``Tool``.
+    """Decorate one typed callable and return a native `Tool`.
 
-    This is a thin wrapper around ``Tool.from_function(...)``. Use it when the
+    This is a thin wrapper around `Tool.from_function(...)`. Use it when the
     function is meant to exist only as a tool definition and you want that
     intent to be visible at the function declaration site.
     """

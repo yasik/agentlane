@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cache
 from typing import cast
 
@@ -48,6 +48,11 @@ class _HistoryBlock:
             len(self.items) == 1
             and is_internal_message(self.items[0], origin=_CONTEXT_ORIGIN)
         )
+
+    def append(self, item: RunHistoryItem, messages: list[MessageDict]) -> None:
+        """Add one history item and its rendered messages to the block."""
+        self.items.append(item)
+        self.messages.extend(messages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,8 +145,7 @@ def _history_blocks(history: tuple[RunHistoryItem, ...]) -> list[_HistoryBlock]:
         # Keep calls, intervening steering, and results together. Extra results
         # stay with the preceding block so a retained tail cannot orphan them.
         if blocks and (pending_tool_ids or result_ids):
-            blocks[-1].items.append(item)
-            blocks[-1].messages.extend(messages)
+            blocks[-1].append(item, messages)
         else:
             blocks.append(_HistoryBlock(items=[item], messages=messages))
 
@@ -300,10 +304,7 @@ async def select_preservation(
         if estimate_tokens(default) <= budget:
             break
         if index not in required_ids:
-            default = replace(
-                default,
-                block_ids=tuple(item for item in default.block_ids if item != index),
-            )
+            default = default.without_block(index)
 
     selection = default
     if selector is not None:

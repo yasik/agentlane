@@ -12,6 +12,7 @@ import pytest
 from mcp import types
 
 from agentlane.harness.mcp import (
+    MCPAccessToken,
     MCPAuthorizationContext,
     MCPAuthorizationError,
     MCPClientManager,
@@ -20,6 +21,7 @@ from agentlane.harness.mcp import (
     MCPResultPolicy,
     MCPServer,
     MCPStdioTransport,
+    MCPStreamableHTTPTransport,
     MCPToolFilter,
 )
 from agentlane.runtime import CancellationToken
@@ -55,10 +57,7 @@ def fixture_fake_mcp(install_connection: ConnectionInstaller) -> _FakeState:
         state.opened.append(connection)
         if state.gate is not None:
             await state.gate.wait()
-        connection.client = SimpleNamespace(
-            list_tools=state.list_tools,
-            session=SimpleNamespace(protocol_version="test"),
-        )
+        connection.become_ready(SimpleNamespace(list_tools=state.list_tools), None)
 
     install_connection(prepare)
     return state
@@ -67,6 +66,33 @@ def fixture_fake_mcp(install_connection: ConnectionInstaller) -> _FakeState:
 def _server(**kwargs: Any) -> MCPServer:
     return MCPServer(
         name="notes", transport=MCPStdioTransport(command="fixture"), **kwargs
+    )
+
+
+class _TokenProvider:
+    def __init__(self, token: str) -> None:
+        self._token = MCPAccessToken(token)
+
+    async def get_access_token(
+        self, server: MCPServer, context: MCPAuthorizationContext
+    ) -> MCPAccessToken:
+        del server, context
+        return self._token
+
+    async def invalidate_access_token(
+        self,
+        server: MCPServer,
+        context: MCPAuthorizationContext,
+        token: MCPAccessToken,
+    ) -> None:
+        raise AssertionError("The controlled peer does not reject a token.")
+
+
+def _authorized_server(token: str) -> MCPServer:
+    return MCPServer(
+        name="notes",
+        transport=MCPStreamableHTTPTransport(url="https://notes.example/mcp"),
+        authorization=_TokenProvider(token),
     )
 
 
@@ -91,7 +117,7 @@ async def test_long_tool_aliases_fit_provider_limits_and_call_original_names(
         lease = await acquire_lease(
             manager, _server(), MCPAuthorizationContext(key="user")
         )
-        fake_mcp.opened[0].client.call_tool = call_tool
+        fake_mcp.opened[0].get_client().call_tool = call_tool
         tools = await lease.tools()
         names = [tool.name for tool in tools]
         assert all(len(name) <= 64 for name in names)
@@ -165,7 +191,7 @@ async def test_acquire_cancel_one_waiter_preserves_other_waiter(
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
-        assert not fake_mcp.opened[0].ready.cancelled()
+        assert not fake_mcp.opened[0].startup_finished
         fake_mcp.gate.set()
         lease = await asyncio.wait_for(second, 1)
         assert len(fake_mcp.opened) == 1
@@ -208,7 +234,7 @@ async def test_catalog_invalidation_refreshes_same_lease(fake_mcp: _FakeState) -
         )
         assert [tool.name for tool in await lease.tools()] == ["notes__read"]
         fake_mcp.tools = [types.Tool(name="updated", input_schema={"type": "object"})]
-        fake_mcp.opened[0].catalog_revision += 1
+        fake_mcp.opened[0].invalidate_catalog()
         assert [tool.name for tool in await lease.tools()] == ["notes__updated"]
         assert fake_mcp.list_calls == 2
         await lease.release()
@@ -227,10 +253,10 @@ async def test_catalog_notification_during_refresh_remains_invalidated(
 
         async def changing_list(**kwargs: object) -> types.ListToolsResult:
             result = await original(**kwargs)
-            connection.catalog_revision += 1
+            connection.invalidate_catalog()
             return result
 
-        monkeypatch.setattr(connection.client, "list_tools", changing_list)
+        monkeypatch.setattr(connection.get_client(), "list_tools", changing_list)
         await lease.tools()
         await lease.tools()
         assert fake_mcp.list_calls == 2
@@ -245,7 +271,7 @@ async def test_catalog_transient_fallback_belongs_only_to_existing_lease(
         server, context = _server(), MCPAuthorizationContext(key="u")
         first = await acquire_lease(manager, server, context)
         await first.tools()
-        fake_mcp.opened[0].catalog_revision += 1
+        fake_mcp.opened[0].invalidate_catalog()
         fake_mcp.list_error = OSError("disconnected")
         assert [tool.name for tool in await first.tools()] == ["notes__read"]
         second = await acquire_lease(manager, server, context)
@@ -264,7 +290,7 @@ async def test_catalog_authorization_failure_does_not_reuse_stale_tools(
             manager, _server(), MCPAuthorizationContext(key="u")
         )
         await lease.tools()
-        fake_mcp.opened[0].catalog_revision += 1
+        fake_mcp.opened[0].invalidate_catalog()
         fake_mcp.list_error = MCPAuthorizationError("revoked")
         with pytest.raises(MCPAuthorizationError):
             await lease.tools()
@@ -379,7 +405,7 @@ async def test_tool_timeout_and_cancellation_stop_one_call(
             finally:
                 finished.set()
 
-        fake_mcp.opened[0].client.call_tool = wait
+        fake_mcp.opened[0].get_client().call_tool = wait
         tool = (await lease.tools())[0]
         token = CancellationToken()
         call = asyncio.create_task(tool.run(tool.args_type()(), token))
@@ -482,9 +508,8 @@ async def test_catalog_token_redaction_preserves_schema_property_names(
     ]
     async with MCPClientManager() as manager:
         lease = await acquire_lease(
-            manager, _server(), MCPAuthorizationContext(key="u")
+            manager, _authorized_server(canary), MCPAuthorizationContext(key="u")
         )
-        fake_mcp.opened[0].secrets.add(canary)
         tool = (await lease.tools())[0]
         assert canary not in str(tool.schema)
         assert (
@@ -511,9 +536,8 @@ async def test_catalog_credential_in_tool_or_schema_name_is_rejected(
     ]
     async with MCPClientManager() as manager:
         lease = await acquire_lease(
-            manager, _server(), MCPAuthorizationContext(key="u")
+            manager, _authorized_server(canary), MCPAuthorizationContext(key="u")
         )
-        fake_mcp.opened[0].secrets.add(canary)
         with pytest.raises(MCPDiscoveryError, match="credential") as error:
             await lease.tools()
         assert canary not in str(error.value)
