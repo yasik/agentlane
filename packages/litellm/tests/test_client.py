@@ -104,6 +104,77 @@ async def test_litellm_delegates_through_sdk3_http_client(
     assert ("_agentlane" in messages[0]) is internal
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "include_usage"),
+    [({}, True), ({"stream_options": {"include_usage": False}}, False)],
+)
+async def test_litellm_stream_reports_the_usage_of_the_provider(
+    options: dict[str, Any], include_usage: bool
+) -> None:
+    """LiteLLM alone requests the usage of a stream only from OpenAI itself."""
+    base_url = "https://provider.example/v1"
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        chunks: list[dict[str, Any]] = [
+            json.loads(chunk.model_dump_json())
+            for chunk in (
+                _make_stream_chunk(content="ok"),
+                _make_stream_chunk(finish_reason="stop"),
+            )
+        ]
+        for chunk in chunks:
+            chunk.pop("usage", None)
+        if body.get("stream_options", {}).get("include_usage"):
+            usage = {
+                "prompt_tokens": 5000,
+                "completion_tokens": 7,
+                "total_tokens": 5007,
+            }
+            chunks.append({**chunks[0], "choices": [], "usage": usage})
+
+        lines = [f"data: {json.dumps(chunk)}\n\n" for chunk in chunks]
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join([*lines, "data: [DONE]\n\n"]),
+        )
+
+    async with openai.AsyncOpenAI(
+        api_key="test",
+        base_url=base_url,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as native:
+        client = Client(
+            Config(
+                api_key="test",
+                model="openai/gpt-4o",
+                base_url=base_url,
+                max_retries=0,
+            )
+        )
+        events = [
+            event
+            async for event in client.stream_response(
+                [{"role": "user", "content": "hello"}],
+                extra_call_args={"client": native, **options},
+            )
+        ]
+
+    assert requests[0]["stream_options"] == {"include_usage": include_usage}
+    assert "".join(event.text or "" for event in events) == "ok"
+
+    response = events[-1].response
+    assert response is not None
+    if include_usage:
+        assert response.usage is not None
+        assert response.usage.prompt_tokens == 5000
+        assert response.usage.total_tokens == 5007
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_litellm_rejects_native_responses_history(streaming: bool) -> None:
     client = Client(Config(api_key="test-key", model="openai/test"))

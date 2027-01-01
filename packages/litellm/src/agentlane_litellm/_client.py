@@ -435,6 +435,9 @@ class Client(Model[TResponseType]):
                 )
                 call_args["stream"] = True
 
+                # LiteLLM requests the usage of a stream only from OpenAI itself.
+                call_args.setdefault("stream_options", {"include_usage": True})
+
                 LOGGER.debug(
                     "LLM stream started",
                     messages=messages,
